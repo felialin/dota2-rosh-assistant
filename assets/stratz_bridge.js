@@ -18,8 +18,30 @@
   let lastDesiredKey = "";
   let lastRequestId = 0;
 
+  // STRATZ currently exposes few stable data attributes. Keep its styled-component
+  // selectors in one place and prefer semantic attributes whenever the page provides them.
+  const DOM = {
+    teams: '[data-team], [data-team-id], .sc-10beb4fb-0',
+    columns: '[data-slot], [data-position], .sc-b6df28a4-0',
+    heroRows: ".sc-474f537c-1",
+    heroScore: '[data-score], span.sc-752b6164-0',
+    slotHeader: '[data-slot-header], .sc-b6df28a4-1',
+    pickedHero: 'img[data-hero-id], img.sc-9f181667-0',
+    avatarTarget: '[data-hero-avatar], .sc-9f181667-2',
+    modeButton: 'button[data-mode-toggle], button.hitagi__sc-t22b45-0',
+    pickerButton: '.hitagi__sc-18l00mf-2',
+  };
+
+  function queryFirst(root, selector) {
+    return root ? root.querySelector(selector) : null;
+  }
+
+  function queryAll(root, selector) {
+    return root ? Array.from(root.querySelectorAll(selector)) : [];
+  }
+
   function getTeamContainers() {
-    const all = Array.from(document.querySelectorAll('[data-team], [data-team-id], .sc-10beb4fb-0'));
+    const all = queryAll(document, DOM.teams);
     if (all.length === 2) return all;
     // Fallback heuristic if styled-components hash changes
     const radImg = document.querySelector('img[alt="天辉"], img[alt="Radiant"]');
@@ -42,7 +64,7 @@
 
   function getColumns(teamEl) {
     if (!teamEl) return [];
-    const cols = Array.from(teamEl.querySelectorAll('[data-slot], [data-position], .sc-b6df28a4-0'));
+    const cols = queryAll(teamEl, DOM.columns);
     if (cols.length === 5) return cols;
     const fallback = Array.from(teamEl.children).filter((el) => {
       const text = (el.textContent || "").trim();
@@ -52,7 +74,7 @@
   }
 
   function heroRows(root = document) {
-    const hashed = Array.from(root.querySelectorAll(".sc-474f537c-1"));
+    const hashed = queryAll(root, DOM.heroRows);
     if (hashed.length > 0) return hashed;
     return Array.from(root.querySelectorAll("div")).filter((el) => {
       const img = el.querySelector(':scope > img, :scope img');
@@ -111,7 +133,9 @@
         if (comp.includes("grayscale")) qualified = false;
       }
     }
-    const scoreEl = row.querySelector("span.sc-752b6164-0");
+    const scoreEl = queryFirst(row, DOM.heroScore) || queryAll(row, "span").find((el) =>
+      /^[+-]?\d+(\.\d+)?$/.test((el.textContent || "").trim())
+    );
     const scoreText = scoreEl ? (scoreEl.textContent || "").trim() : "";
     const score = parseFloat(scoreText);
     const banned = !!row.querySelector('[data-banned="true"]');
@@ -152,9 +176,10 @@
   }
 
   function detectPickedInCol(colEl, shortToId) {
-    const header = colEl.querySelector(".sc-b6df28a4-1");
-    if (!header) return null;
-    const pickedImg = header.querySelector("img.sc-9f181667-0");
+    const header = queryFirst(colEl, DOM.slotHeader) || colEl;
+    const pickedImg = queryFirst(header, DOM.pickedHero) || queryAll(header, "img").find((img) =>
+      /\/heroes\/[^/]+_horz\./i.test(img.getAttribute("src") || "")
+    );
     if (!pickedImg) return null;
     const wrap = pickedImg.closest("[data-banned]");
     if (wrap && wrap.getAttribute("data-banned") === "true") {
@@ -353,7 +378,7 @@
   }
 
   async function ensurePickMode(teamEl) {
-    const btn = teamEl.querySelector("button.hitagi__sc-t22b45-0");
+    const btn = queryFirst(teamEl, DOM.modeButton);
     if (!btn) return;
     const text = (btn.textContent || "").trim();
     // When in ban mode, button says "选择选择" or "Select Picks"
@@ -364,7 +389,7 @@
   }
 
   async function ensureBanMode(teamEl) {
-    const btn = teamEl.querySelector("button.hitagi__sc-t22b45-0");
+    const btn = queryFirst(teamEl, DOM.modeButton);
     if (!btn) return false;
     const text = (btn.textContent || "").trim();
     // When in pick mode, button says "选择禁用" or "Select Bans"
@@ -393,9 +418,9 @@
   }
 
   async function clearSlot(colEl) {
-    const header = colEl.querySelector(".sc-b6df28a4-1");
+    const header = queryFirst(colEl, DOM.slotHeader) || colEl;
     if (!header) return false;
-    const target = header.querySelector(".sc-9f181667-2") || header;
+    const target = queryFirst(header, DOM.avatarTarget) || header;
     target.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
     target.dispatchEvent(new PointerEvent("pointerenter", { bubbles: true }));
     target.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
@@ -404,9 +429,9 @@
     target.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
     await sleep(60);
     const buttons = Array.from(header.querySelectorAll("button"));
-    // Pick remove button (not the grid-picker button which sits inside .hitagi__sc-18l00mf-2)
+    // Pick remove button while skipping the grid picker control.
     for (const btn of buttons) {
-      if (!btn.closest(".hitagi__sc-18l00mf-2")) {
+      if (!btn.closest(DOM.pickerButton)) {
         btn.click();
         await sleep(80);
         return true;
@@ -417,10 +442,11 @@
 
   async function pickHeroInSlot(colEl, pos1to5, isRadiant, heroId, shortName) {
     const className = `heroId-${pos1to5}-${isRadiant ? "1" : "0"}${heroId}`;
-    let row = colEl.querySelector(`.sc-474f537c-1.${className}`);
+    let row = queryAll(colEl, `${DOM.heroRows}, [data-hero-row]`)
+      .find((candidate) => candidate.classList.contains(className));
     if (!row && shortName) {
       const img = colEl.querySelector(`img[src*="/${shortName}_horz."]`);
-      if (img) row = img.closest(".sc-474f537c-1");
+      if (img) row = img.closest("[data-hero-row]") || img.closest(DOM.heroRows) || img.parentElement;
     }
     if (!row) {
       return false;
@@ -519,11 +545,12 @@
           const activeCol = refreshedCols[target.colIdx] || target.colEl;
           for (const hid of toBan) {
             const className = `heroId-${target.colIdx + 1}-${target.isRadiant ? "1" : "0"}${hid}`;
-            let row = activeCol.querySelector(`.sc-474f537c-1.${className}`);
+            let row = queryAll(activeCol, `${DOM.heroRows}, [data-hero-row]`)
+              .find((candidate) => candidate.classList.contains(className));
             const sn = shortMap[String(hid)] || "";
             if (!row && sn) {
               const img = activeCol.querySelector(`img[src*="/${sn}_horz."]`);
-              if (img) row = img.closest(".sc-474f537c-1");
+              if (img) row = img.closest("[data-hero-row]") || img.closest(DOM.heroRows) || img.parentElement;
             }
             if (row && !row.querySelector('[data-banned="true"]')) {
               row.click();
@@ -612,8 +639,10 @@
       let okAll = true;
       for (const cols of [radCols, direCols]) {
         for (let i = 0; i < 5; i++) {
-          const header = cols[i].querySelector(".sc-b6df28a4-1");
-          if (header && header.querySelector("img.sc-9f181667-0")) {
+          const header = queryFirst(cols[i], DOM.slotHeader) || cols[i];
+          if (header && (queryFirst(header, DOM.pickedHero) || queryAll(header, "img").some((img) =>
+            /\/heroes\/[^/]+_horz\./i.test(img.getAttribute("src") || "")
+          ))) {
             const ok = await clearSlot(cols[i]);
             if (!ok) okAll = false;
           }

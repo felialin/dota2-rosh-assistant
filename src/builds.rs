@@ -902,22 +902,20 @@ pub fn build_matchup_tips(
             cc_c,
             "敌方团控/法术爆发多，提高 BKB 顺位",
             cc_c >= 2,
+        ) && !push_tip(
+            "eternal_shroud",
+            cc_m.clone(),
+            cc_c,
+            "抗敌方持续法术爆发",
+            false,
         ) {
-            if !push_tip(
-                "eternal_shroud",
+            push_tip(
+                "mage_slayer",
                 cc_m.clone(),
                 cc_c,
-                "抗敌方持续法术爆发",
+                "削减敌方法核技能伤害",
                 false,
-            ) {
-                push_tip(
-                    "mage_slayer",
-                    cc_m.clone(),
-                    cc_c,
-                    "削减敌方法核技能伤害",
-                    false,
-                );
-            }
+            );
         }
     }
 
@@ -947,16 +945,16 @@ pub fn build_matchup_tips(
         .iter()
         .filter(|id| e_set.contains(id))
         .count();
-    if !push_tip("manta", sr_m.clone(), sr_c, "弱驱散解沉默/禁锢", false) {
-        if !push_tip(
+    if !push_tip("manta", sr_m.clone(), sr_c, "弱驱散解沉默/禁锢", false)
+        && !push_tip(
             "cyclone",
             sr_m.clone(),
             sr_c,
             "风杖自保并驱散沉默/突脸",
             false,
-        ) {
-            push_tip("disperser", sr_m, sr_c, "驱散减速/沉默并提速追击", false);
-        }
+        )
+    {
+        push_tip("disperser", sr_m, sr_c, "驱散减速/沉默并提速追击", false);
     }
 
     // 4. High mobility / slippery enemies
@@ -971,24 +969,20 @@ pub fn build_matchup_tips(
         mob_c,
         "先手变羊抓高机动核心",
         false,
+    ) && !push_tip(
+        "orchid",
+        mob_m.clone(),
+        mob_c,
+        "沉默限制高机动英雄切入",
+        false,
+    ) && !push_tip(
+        "bloodthorn",
+        mob_m.clone(),
+        mob_c,
+        "血棘克制高机动与闪避",
+        false,
     ) {
-        if !push_tip(
-            "orchid",
-            mob_m.clone(),
-            mob_c,
-            "沉默限制高机动英雄切入",
-            false,
-        ) {
-            if !push_tip(
-                "bloodthorn",
-                mob_m.clone(),
-                mob_c,
-                "血棘克制高机动与闪避",
-                false,
-            ) {
-                push_tip("gungir", mob_m, mob_c, "范围缠绕抓高机动英雄", false);
-            }
-        }
+        push_tip("gungir", mob_m, mob_c, "范围缠绕抓高机动英雄", false);
     }
 
     // 5. Evasion
@@ -997,16 +991,16 @@ pub fn build_matchup_tips(
         .iter()
         .filter(|id| e_set.contains(id))
         .count();
-    if !is_support {
-        if !push_tip(
+    if !is_support
+        && !push_tip(
             "monkey_king_bar",
             ev_m.clone(),
             ev_c,
             "必中克制高闪避目标",
             false,
-        ) {
-            push_tip("bloodthorn", ev_m, ev_c, "沉默+必中克制高闪避", false);
-        }
+        )
+    {
+        push_tip("bloodthorn", ev_m, ev_c, "沉默+必中克制高闪避", false);
     }
 
     // 6. Strong passives (Break)
@@ -1025,16 +1019,16 @@ pub fn build_matchup_tips(
         .iter()
         .filter(|id| e_set.contains(id))
         .count();
-    if !push_tip("skadi", hl_m.clone(), hl_c, "压制高回复/吸血前排", false) {
-        if !push_tip(
+    if !push_tip("skadi", hl_m.clone(), hl_c, "压制高回复/吸血前排", false)
+        && !push_tip(
             "shivas_guard",
             hl_m.clone(),
             hl_c,
             "减治疗+减攻速压制回复阵容",
             false,
-        ) {
-            push_tip("spirit_vessel", hl_m, hl_c, "大骨灰强力压制回血核心", false);
-        }
+        )
+    {
+        push_tip("spirit_vessel", hl_m, hl_c, "大骨灰强力压制回血核心", false);
     }
 
     // 8. Saves & Ghost
@@ -1069,16 +1063,14 @@ pub fn build_matchup_tips(
         ph_c,
         "缴械克制物理站桩核心",
         false,
+    ) && !push_tip(
+        "shivas_guard",
+        ph_m.clone(),
+        ph_c,
+        "高护甲+减攻速抗物理爆发",
+        false,
     ) {
-        if !push_tip(
-            "shivas_guard",
-            ph_m.clone(),
-            ph_c,
-            "高护甲+减攻速抗物理爆发",
-            false,
-        ) {
-            push_tip("butterfly", ph_m, ph_c, "闪避对拼物理核心", false);
-        }
+        push_tip("butterfly", ph_m, ph_c, "闪避对拼物理核心", false);
     }
 
     let il_m = names_of(ILLUSION_SUMMON);
@@ -1202,18 +1194,32 @@ fn is_boots_item(slug: &str) -> bool {
 /// 2. Live D2PT `vs <enemy>` high-MMR purchase-rate & timing deltas (Empirical Bayes smoothed)
 /// 3. Direct lane opponent(s) early-game counters (using solved enemy Pos 1..5)
 /// 4. Ally team synergy (hard-control gap boost & team-aura deduplication)
+pub struct MatchPlanInputs<'a> {
+    pub my_hero_id: u32,
+    pub position: Position,
+    pub ally_ids: &'a [u32],
+    pub enemy_ids: &'a [u32],
+    pub enemy_positions: &'a [(u32, u8)],
+    pub d2pt: Option<&'a D2ptBuildReport>,
+    pub vs_stats: Option<&'a D2ptVsStatsReport>,
+    pub tips: &'a [MatchupTip],
+}
+
 pub fn synthesize_match_plan(
-    my_hero_id: u32,
-    position: Position,
-    ally_ids: &[u32],
-    enemy_ids: &[u32],
-    enemy_positions: &[(u32, u8)],
-    d2pt: Option<&D2ptBuildReport>,
-    vs_stats: Option<&D2ptVsStatsReport>,
-    tips: &[MatchupTip],
+    input: MatchPlanInputs<'_>,
     item_db: &ItemDb,
     hero_name_fn: impl Fn(u32) -> String,
 ) -> MatchBuildPlan {
+    let MatchPlanInputs {
+        my_hero_id,
+        position,
+        ally_ids,
+        enemy_ids,
+        enemy_positions,
+        d2pt,
+        vs_stats,
+        tips,
+    } = input;
     let is_support = matches!(position, Position::SoftSupport | Position::HardSupport);
     let e_set: HashSet<u32> = enemy_ids.iter().copied().filter(|&x| x > 0).collect();
     let other_allies: Vec<u32> = ally_ids
@@ -1359,14 +1365,14 @@ pub fn synthesize_match_plan(
         if let Some(rep) = d2pt {
             for st in &rep.stats {
                 let norm = normalize_item_slug(&st.slug);
-                if !base_map.contains_key(&norm) {
+                base_map.entry(norm).or_insert_with(|| {
                     let pct = st
                         .buy_rate
                         .trim_end_matches('%')
                         .parse::<f32>()
                         .unwrap_or(if st.is_core { 65.0 } else { 5.0 });
-                    base_map.insert(norm, (pct, parse_min_str(&st.avg_time)));
-                }
+                    (pct, parse_min_str(&st.avg_time))
+                });
             }
         }
 
@@ -1903,11 +1909,7 @@ pub fn synthesize_match_plan(
 
     counter_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let mut inserted = 0usize;
-    for (_, slug, avg_min, reason) in counter_candidates {
-        if inserted >= 2 {
-            break;
-        }
+    for (_, slug, avg_min, reason) in counter_candidates.into_iter().take(2) {
         // If already >= 7 steps, replace the LOWEST winrate-lift non-CORE late item!
         let mut replaces_zh: Option<String> = None;
         if steps_raw.len() >= 7 {
@@ -1954,7 +1956,6 @@ pub fn synthesize_match_plan(
                 reason,
             },
         );
-        inserted += 1;
     }
 
     // Cap to clean 7-step progression (Boots + 6 major items)
@@ -2168,14 +2169,16 @@ mod tests {
             }],
         };
         let plan = synthesize_match_plan(
-            76,
-            Position::Mid,
-            &[76, 8, 53, 45, 85],
-            &[8, 13, 29, 26, 5],
-            &[(8, 1), (13, 2), (29, 3), (26, 4), (5, 5)],
-            Some(&d2pt_od),
-            Some(&vs_rep),
-            &tips,
+            MatchPlanInputs {
+                my_hero_id: 76,
+                position: Position::Mid,
+                ally_ids: &[76, 8, 53, 45, 85],
+                enemy_ids: &[8, 13, 29, 26, 5],
+                enemy_positions: &[(8, 1), (13, 2), (29, 3), (26, 4), (5, 5)],
+                d2pt: Some(&d2pt_od),
+                vs_stats: Some(&vs_rep),
+                tips: &tips,
+            },
             &db,
             |id| format!("H{id}"),
         );

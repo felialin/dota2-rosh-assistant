@@ -19,7 +19,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Install Node.js
         uses: actions/setup-node@v4
@@ -32,6 +32,9 @@ jobs:
       - name: Check Rust build
         run: cargo check --locked
 
+      - name: Check Clippy warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
       - name: Run Rust tests
         run: cargo test --locked
 
@@ -40,3 +43,13 @@ jobs:
         run: |
           node --check assets/stratz_bridge.js
           node --check assets/d2pt_bridge.js
+
+      - name: Check embedded HUD script syntax
+        shell: pwsh
+        run: |
+          $html = Get-Content assets/hud.html -Raw
+          $match = [regex]::Match($html, '<script>([\s\S]*)</script>')
+          if (-not $match.Success) { throw 'HUD script block not found' }
+          $script = $match.Groups[1].Value
+          Set-Content -Path "$env:RUNNER_TEMP\hud-script.js" -Value $script -Encoding utf8
+          node --check "$env:RUNNER_TEMP\hud-script.js"

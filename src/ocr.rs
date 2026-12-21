@@ -287,7 +287,7 @@ pub fn match_hero_name_in_text(raw: &str, zh_heroes: &[(u32, String)]) -> Option
         .filter(|(_, nm)| nm.chars().count() >= 1)
         .collect();
     // Longest hero name first so multi-char names win over single-char names like "獸".
-    candidates.sort_by(|a, b| b.1.chars().count().cmp(&a.1.chars().count()));
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.1.chars().count()));
     for (id, nm) in candidates {
         let clean: String = nm
             .chars()

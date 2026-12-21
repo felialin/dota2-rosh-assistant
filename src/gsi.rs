@@ -423,13 +423,15 @@ mod tests {
 
     #[test]
     fn empty_draft_object_clears_previous_picks_and_bans() {
-        let mut snap = GsiSnapshot::default();
-        snap.last_seen = Some(Instant::now());
-        snap.game_state = "DOTA_GAMERULES_STATE_HERO_SELECTION".to_string();
-        snap.match_id = "100".to_string();
-        snap.draft_rad_picks = vec![1, 2];
-        snap.draft_dire_picks = vec![3];
-        snap.draft_bans = vec![4];
+        let mut snap = GsiSnapshot {
+            last_seen: Some(Instant::now()),
+            game_state: "DOTA_GAMERULES_STATE_HERO_SELECTION".to_string(),
+            match_id: "100".to_string(),
+            draft_rad_picks: vec![1, 2],
+            draft_dire_picks: vec![3],
+            draft_bans: vec![4],
+            ..Default::default()
+        };
         let map = HashMap::new();
         let raw: Value = serde_json::json!({
             "map": { "game_state": "DOTA_GAMERULES_STATE_HERO_SELECTION", "matchid": "100" },

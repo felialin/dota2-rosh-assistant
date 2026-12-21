@@ -90,7 +90,7 @@ impl SelTemplate {
                 g_sum += l;
                 rgb_sum += r + g + b;
 
-                if x >= 2 && x < SW - 2 && y >= 2 && y < SH - 2 {
+                if (2..SW - 2).contains(&x) && (2..SH - 2).contains(&y) {
                     let rn = r / 255.0;
                     let gn = g / 255.0;
                     let bn = b / 255.0;
@@ -127,7 +127,7 @@ impl SelTemplate {
             g_sum += l;
             rgb_sum += r + g + b;
 
-            if x >= 2 && x < SW - 2 && y >= 2 && y < SH - 2 {
+            if (2..SW - 2).contains(&x) && (2..SH - 2).contains(&y) {
                 let rn = r / 255.0;
                 let gn = g / 255.0;
                 let bn = b / 255.0;
@@ -588,8 +588,9 @@ impl HeroGridScanner {
                 for &sx in &[0.94f32, 0.98, 1.02, 1.06] {
                     for ox in [32.0f32, 44.0, 56.0, 68.0, 80.0, 96.0] {
                         for oy in [108.0f32, 120.0, 132.0, 144.0, 156.0, 170.0] {
+                            let transform = LayoutTransform { ox, oy, sx, sy };
                             let (hits, mean_s) =
-                                self.eval_sample(grid_crop, crop_rect, &sample, ox, oy, sx, sy);
+                                self.eval_sample(grid_crop, crop_rect, &sample, transform);
                             if hits >= 6 {
                                 let combined = hits as f32 * 0.1 + mean_s;
                                 if combined > best_score {
@@ -618,8 +619,14 @@ impl HeroGridScanner {
                         let c_oy = base_oy + d_oy;
                         let c_sx = base_sx + d_sx;
                         let c_sy = base_sy + d_sy;
+                        let transform = LayoutTransform {
+                            ox: c_ox,
+                            oy: c_oy,
+                            sx: c_sx,
+                            sy: c_sy,
+                        };
                         let (hits, mean_s) =
-                            self.eval_sample(grid_crop, crop_rect, &sample, c_ox, c_oy, c_sx, c_sy);
+                            self.eval_sample(grid_crop, crop_rect, &sample, transform);
                         let combined = hits as f32 * 0.1 + mean_s;
                         if hits >= 8 && combined > fine_best {
                             fine_best = combined;
@@ -634,21 +641,21 @@ impl HeroGridScanner {
         }
 
         // Require strong confirmation (>= 10 matched cards & mean score >= 0.62) before locking.
-        let (final_hits, final_mean) =
-            self.eval_sample(grid_crop, crop_rect, &sample, ox, oy, sx, sy);
+        let transform = LayoutTransform { ox, oy, sx, sy };
+        let (final_hits, final_mean) = self.eval_sample(grid_crop, crop_rect, &sample, transform);
         if final_hits < 10 || final_mean < 0.62 {
             return None;
         }
 
         let mut hero_rects: HashMap<u32, Vec<NormRect>> = HashMap::new();
         for c in &cand.cards {
-            let nr = card_to_norm_rect(c, ox, oy, sx, sy);
+            let nr = card_to_norm_rect(c, transform);
             hero_rects.entry(c.hero_id).or_default().push(nr);
         }
         let verify_sample: Vec<(u32, NormRect)> = sample
             .iter()
             .take(16)
-            .map(|c| (c.hero_id, card_to_norm_rect(c, ox, oy, sx, sy)))
+            .map(|c| (c.hero_id, card_to_norm_rect(c, transform)))
             .collect();
 
         Some(LockedLayout {
@@ -663,15 +670,12 @@ impl HeroGridScanner {
         grid_crop: &RgbaImage,
         crop_rect: NormRect,
         sample: &[GridCardBox],
-        ox: f32,
-        oy: f32,
-        sx: f32,
-        sy: f32,
+        transform: LayoutTransform,
     ) -> (usize, f32) {
         let mut hits = 0usize;
         let mut sum = 0.0f32;
         for c in sample {
-            let nr = card_to_norm_rect(c, ox, oy, sx, sy);
+            let nr = card_to_norm_rect(c, transform);
             let Some((x0, y0, cw, ch)) = crop_rect_bounds(grid_crop, nr, crop_rect) else {
                 continue;
             };
@@ -686,12 +690,20 @@ impl HeroGridScanner {
     }
 }
 
-fn card_to_norm_rect(c: &GridCardBox, ox: f32, oy: f32, sx: f32, sy: f32) -> NormRect {
+#[derive(Clone, Copy)]
+struct LayoutTransform {
+    ox: f32,
+    oy: f32,
+    sx: f32,
+    sy: f32,
+}
+
+fn card_to_norm_rect(c: &GridCardBox, transform: LayoutTransform) -> NormRect {
     NormRect::new(
-        (ox + c.x * sx) / 1920.0,
-        (oy + c.y * sy) / 1080.0,
-        (c.w * sx) / 1920.0,
-        (c.h * sy) / 1080.0,
+        (transform.ox + c.x * transform.sx) / 1920.0,
+        (transform.oy + c.y * transform.sy) / 1080.0,
+        (c.w * transform.sx) / 1920.0,
+        (c.h * transform.sy) / 1080.0,
     )
 }
 
@@ -1071,7 +1083,7 @@ fn layout_custom_config(cfg: &CustomHeroGridConfig) -> Vec<GridCardBox> {
         let mut best_cols = 1usize;
         let mut best_scale = 0.0f32;
         for cols in 1..=n {
-            let rows = (n + cols - 1) / cols;
+            let rows = n.div_ceil(cols);
             let sw = list_w / (cols as f32 * BASE_CARD_W);
             let sh = list_h / (rows as f32 * BASE_CARD_H);
             let s = sw.min(sh).min(1.0);

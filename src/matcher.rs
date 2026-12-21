@@ -27,16 +27,14 @@ fn hud_clutter_mask() -> &'static [f32] {
             let fy = y as f32 / (TH - 1) as f32;
             for x in 0..TW {
                 let fx = x as f32 / (TW - 1) as f32;
-                let keep = fy >= 0.09
-                    && fy <= 0.70
-                    && fx >= 0.06
-                    && fx <= 0.94
+                let keep = (0.09..=0.70).contains(&fy)
+                    && (0.06..=0.94).contains(&fx)
                     // Exclude bottom-right Dota+ hero level badge
                     && !(fx >= 0.72 && fy >= 0.44);
                 // Slightly emphasize center face/torso region
                 let w = if !keep {
                     0.0
-                } else if fx >= 0.22 && fx <= 0.76 && fy >= 0.14 && fy <= 0.64 {
+                } else if (0.22..=0.76).contains(&fx) && (0.14..=0.64).contains(&fy) {
                     1.25
                 } else {
                     1.0
@@ -349,7 +347,7 @@ impl PortraitMatcher {
         for (x, y, p) in small.enumerate_pixels() {
             let fx = x as f32 / 23.0;
             let fy = y as f32 / 13.0;
-            if !(fy >= 0.09 && fy <= 0.68 && fx >= 0.08 && fx <= 0.90) {
+            if !((0.09..=0.68).contains(&fy) && (0.08..=0.90).contains(&fx)) {
                 continue;
             }
             if fx >= 0.72 && fy >= 0.45 {
@@ -386,8 +384,8 @@ impl PortraitMatcher {
         for (x, y, p) in small.enumerate_pixels() {
             let fx = x as f32 / 23.0;
             let fy = y as f32 / 13.0;
-            let in_side = (fx >= 0.12 && fx <= 0.28) || (fx >= 0.72 && fx <= 0.88);
-            if !in_side || fy < 0.12 || fy > 0.58 {
+            let in_side = (0.12..=0.28).contains(&fx) || (0.72..=0.88).contains(&fx);
+            if !in_side || !(0.12..=0.58).contains(&fy) {
                 continue;
             }
             let r = p[0] as f32 / 255.0;

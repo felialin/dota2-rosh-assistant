@@ -7,6 +7,7 @@ mod diagnostics;
 mod grid_scanner;
 mod gsi;
 mod heroes;
+mod ipc_handlers;
 mod matcher;
 mod ocr;
 mod solver;
@@ -26,6 +27,7 @@ use grid_scanner::{HeroGridScanner, GRID_CAPTURE_RECT};
 use gsi::SharedGsi;
 use heroes::HeroDb;
 use image::RgbaImage;
+use ipc_handlers::{handle_cal_ipc, handle_d2pt_ipc, handle_hud_ipc, handle_stratz_ipc};
 use matcher::{MatchOutcome, PortraitMatcher, SlotDebouncer};
 use ocr::{DraftPhase, RoleOcr};
 use serde::{Deserialize, Serialize};
@@ -143,6 +145,12 @@ struct ScanTick {
     ocr_lang: String,
 }
 
+struct DesiredTeams {
+    rad: [Option<u32>; 5],
+    dire: [Option<u32>; 5],
+    enemy_assigned: [Option<AssignedHero>; 5],
+}
+
 #[derive(Debug)]
 enum UserEvent {
     HudIpc(String),
@@ -182,7 +190,7 @@ enum UserEvent {
 }
 
 enum WorkerCmd {
-    UpdateConfig(AppConfig),
+    UpdateConfig(Box<AppConfig>),
     SetMonitoring(bool),
     ScanOnce,
     ReloadMatcher,
@@ -411,7 +419,7 @@ fn spawn_vision_worker(
             let mut gsi_woke = false;
             for cmd in pending_cmds {
                 match cmd {
-                    WorkerCmd::UpdateConfig(new_cfg) => cfg = new_cfg,
+                    WorkerCmd::UpdateConfig(new_cfg) => cfg = *new_cfg,
                     WorkerCmd::SetMonitoring(m) => {
                         monitoring = m;
                         if !m {
@@ -552,11 +560,11 @@ fn spawn_vision_worker(
                         let event_proxy = proxy.clone();
                         thread::spawn(move || {
                             let mut items = ItemDb::load_from_cache();
-                            if !ItemDb::is_cache_fresh() || items.by_id.len() < 150 {
-                                if items.refresh_from_valve(false).is_ok() {
-                                    let _ = event_proxy
-                                        .send_event(UserEvent::ItemsUpdated(items.clone()));
-                                }
+                            if (!ItemDb::is_cache_fresh() || items.by_id.len() < 150)
+                                && items.refresh_from_valve(false).is_ok()
+                            {
+                                let _ =
+                                    event_proxy.send_event(UserEvent::ItemsUpdated(items.clone()));
                             }
                             let result = builds::fetch_opendota_matchup_builds(
                                 hero_id, position, &enemy_ids, &items,
@@ -874,9 +882,9 @@ fn run_one_scan(
     let mut match_outcomes: [MatchOutcome; 10] = std::array::from_fn(|_| MatchOutcome::Empty);
     let mut raw_crops: Vec<RgbaImage> = Vec::with_capacity(10);
 
-    for i in 0..5 {
+    for (i, outcome) in match_outcomes.iter_mut().take(5).enumerate() {
         let crop = capture::crop_norm_inside_strip(&strip, cfg.radiant_portraits[i], strip_rect);
-        match_outcomes[i] = matcher.match_slot(
+        *outcome = matcher.match_slot(
             &crop,
             cfg.inner_crop_ratio,
             cfg.match_threshold,
@@ -885,9 +893,10 @@ fn run_one_scan(
         raw_crops.push(crop);
     }
 
-    for i in 0..5 {
-        let crop = capture::crop_norm_inside_strip(&strip, cfg.dire_portraits[i], strip_rect);
-        match_outcomes[5 + i] = matcher.match_slot(
+    for (i, outcome) in match_outcomes.iter_mut().enumerate().skip(5).take(5) {
+        let slot = i - 5;
+        let crop = capture::crop_norm_inside_strip(&strip, cfg.dire_portraits[slot], strip_rect);
+        *outcome = matcher.match_slot(
             &crop,
             cfg.inner_crop_ratio,
             cfg.match_threshold,
@@ -1145,19 +1154,19 @@ fn run_one_scan(
         rad_raw_roles = r_raw;
         dire_raw_roles = d_raw;
 
-        if r_hits >= 2 || r_hits > *last_rad_hits {
-            if r_roles != *last_rad_roles || r_hits != *last_rad_hits {
-                *last_rad_roles = r_roles;
-                *last_rad_hits = r_hits;
-                roles_changed = true;
-            }
+        if (r_hits >= 2 || r_hits > *last_rad_hits)
+            && (r_roles != *last_rad_roles || r_hits != *last_rad_hits)
+        {
+            *last_rad_roles = r_roles;
+            *last_rad_hits = r_hits;
+            roles_changed = true;
         }
-        if d_hits >= 2 || d_hits > *last_dire_hits {
-            if d_roles != *last_dire_roles || d_hits != *last_dire_hits {
-                *last_dire_roles = d_roles;
-                *last_dire_hits = d_hits;
-                roles_changed = true;
-            }
+        if (d_hits >= 2 || d_hits > *last_dire_hits)
+            && (d_roles != *last_dire_roles || d_hits != *last_dire_hits)
+        {
+            *last_dire_roles = d_roles;
+            *last_dire_hits = d_hits;
+            roles_changed = true;
         }
     }
 
@@ -1325,7 +1334,7 @@ impl WebViewHost {
         else {
             return false;
         };
-        capture::exclude_window_from_capture(window.hwnd() as isize);
+        capture::exclude_window_from_capture(window.hwnd());
 
         let mut web_ctx = WebContext::new(Some(AppConfig::webview_profile_dir()));
         let ipc_proxy = proxy.clone();
@@ -1775,12 +1784,17 @@ impl AppState {
                 out[empty_idx] = Some(hero_id);
             }
         }
-        for p in 0..5 {
-            if self.manual_ally_cleared[p] {
+        for (p, (cleared, manual)) in self
+            .manual_ally_cleared
+            .iter()
+            .zip(self.manual_ally_slots.iter())
+            .enumerate()
+        {
+            if *cleared {
                 out[p] = None;
             }
-            if let Some(h) = self.manual_ally_slots[p] {
-                out[p] = Some(h);
+            if let Some(h) = manual {
+                out[p] = Some(*h);
             }
         }
         out
@@ -1812,11 +1826,9 @@ impl AppState {
             Side::Dire => &self.detected_dire,
         };
         let mut list = Vec::with_capacity(5);
-        for h_opt in det_heroes {
-            if let Some(h) = h_opt {
-                if !self.manual_enemy_removed.contains(h) && !list.contains(h) {
-                    list.push(*h);
-                }
+        for h in det_heroes.iter().flatten() {
+            if !self.manual_enemy_removed.contains(h) && !list.contains(h) {
+                list.push(*h);
             }
         }
         for &h in &self.manual_enemy_added {
@@ -1864,13 +1876,7 @@ impl AppState {
         out
     }
 
-    fn desired_teams(
-        &self,
-    ) -> (
-        [Option<u32>; 5],
-        [Option<u32>; 5],
-        [Option<AssignedHero>; 5],
-    ) {
+    fn desired_teams(&self) -> DesiredTeams {
         let ally = self.effective_ally_slots();
         let enemy_assigned = self.solve_enemy_slots();
         let enemy_ids: [Option<u32>; 5] =
@@ -1879,7 +1885,11 @@ impl AppState {
             Side::Radiant => (ally, enemy_ids),
             Side::Dire => (enemy_ids, ally),
         };
-        (rad, dire, enemy_assigned)
+        DesiredTeams {
+            rad,
+            dire,
+            enemy_assigned,
+        }
     }
 
     fn push_hud_heroes(&self, host: &mut WebViewHost) {
@@ -1913,7 +1923,11 @@ impl AppState {
             self.push_hud_heroes(host);
         }
 
-        let (rad, dire, enemy_assigned) = self.desired_teams();
+        let DesiredTeams {
+            rad,
+            dire,
+            enemy_assigned,
+        } = self.desired_teams();
         let ally_ids = match self.ally_side {
             Side::Radiant => rad,
             Side::Dire => dire,
@@ -2033,7 +2047,7 @@ impl AppState {
         if !self.stratz_ready || !self.config.auto_sync_stratz {
             return;
         }
-        let (rad, dire, _) = self.desired_teams();
+        let DesiredTeams { rad, dire, .. } = self.desired_teams();
         let banned = self.effective_banned_heroes();
         let sig = serde_json::json!({
             "b": self.config.bracket_id,
@@ -2127,14 +2141,16 @@ impl AppState {
                     hero_db.hero_name(id)
                 });
             adv.custom_plan = Some(builds::synthesize_match_plan(
-                adv.hero_id,
-                pos,
-                &adv.ally_ids,
-                &adv.enemy_ids,
-                &adv.enemy_positions,
-                adv.d2pt.as_ref(),
-                adv.vs_stats.as_ref(),
-                &adv.matchup_tips,
+                builds::MatchPlanInputs {
+                    my_hero_id: adv.hero_id,
+                    position: pos,
+                    ally_ids: &adv.ally_ids,
+                    enemy_ids: &adv.enemy_ids,
+                    enemy_positions: &adv.enemy_positions,
+                    d2pt: adv.d2pt.as_ref(),
+                    vs_stats: adv.vs_stats.as_ref(),
+                    tips: &adv.matchup_tips,
+                },
                 item_db,
                 |id| hero_db.hero_name(id),
             ));
@@ -2242,14 +2258,16 @@ impl AppState {
             self.hero_db.hero_name(id)
         });
         let custom_plan = builds::synthesize_match_plan(
-            hero_id,
-            target_pos,
-            &ally_ids,
-            &enemies,
-            &enemy_positions,
-            None,
-            None,
-            &matchup_tips,
+            builds::MatchPlanInputs {
+                my_hero_id: hero_id,
+                position: target_pos,
+                ally_ids: &ally_ids,
+                enemy_ids: &enemies,
+                enemy_positions: &enemy_positions,
+                d2pt: None,
+                vs_stats: None,
+                tips: &matchup_tips,
+            },
             item_db,
             |id| self.hero_db.hero_name(id),
         );
@@ -2732,267 +2750,7 @@ fn main() {
                     state.push_hud(&mut host);
                 }
                 UserEvent::D2ptIpc(body) => {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                        let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if msg_type == "d2pt_report" {
-                            let request_id = val
-                                .get("request_id")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let mut trigger_vs_req: Option<serde_json::Value> = None;
-                            let is_current = state
-                                .build_advice
-                                .as_ref()
-                                .map(|adv| adv.request_id == request_id)
-                                .unwrap_or(false);
-                            if is_current {
-                                if let Some(adv) = &mut state.build_advice {
-                                adv.loading_d2pt = false;
-                                if ok {
-                                    if let Some(rep_val) = val.get("report") {
-                                        if let Ok(rep) =
-                                            serde_json::from_value::<D2ptBuildReport>(rep_val.clone())
-                                        {
-                                            adv.d2pt = Some(rep);
-                                            adv.d2pt_error = None;
-                                        }
-                                    }
-                                    if !adv.enemy_ids.is_empty() && adv.vs_stats.is_none() {
-                                        let pos_enum = Position::from_pos_id(adv.position)
-                                            .unwrap_or(Position::Mid);
-                                        let lane_pos: &[u8] = match pos_enum {
-                                            Position::Mid => &[2],
-                                            Position::Safe | Position::HardSupport => &[3, 4],
-                                            Position::Off | Position::SoftSupport => &[1, 5],
-                                        };
-                                        let mut enemies_json = Vec::new();
-                                        for &eid in &adv.enemy_ids {
-                                            let en_name = state
-                                                .hero_db
-                                                .heroes
-                                                .get(&eid)
-                                                .map(|h| h.localized_name.clone())
-                                                .unwrap_or_default();
-                                            if en_name.is_empty() {
-                                                continue;
-                                            }
-                                            let epos = adv
-                                                .enemy_positions
-                                                .iter()
-                                                .find(|(id, _)| *id == eid)
-                                                .map(|(_, p)| *p)
-                                                .unwrap_or(0);
-                                            enemies_json.push(serde_json::json!({
-                                                "id": eid,
-                                                "name": en_name,
-                                                "pos": epos,
-                                                "is_lane": lane_pos.contains(&epos),
-                                            }));
-                                        }
-                                        if !enemies_json.is_empty() {
-                                            adv.loading_vs = true;
-                                            trigger_vs_req = Some(serde_json::json!({
-                                                "hero_id": adv.hero_id,
-                                                "position": adv.position,
-                                                "request_id": adv.request_id,
-                                                "enemies": enemies_json,
-                                            }));
-                                        } else {
-                                            adv.loading_vs = false;
-                                        }
-                                    } else {
-                                        adv.loading_vs = false;
-                                    }
-                                } else {
-                                    adv.loading_vs = false;
-                                    adv.d2pt_error = val
-                                        .get("message")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.to_string());
-                                }
-                                }
-                                state.recompute_matchup_tips();
-                                state.status_message = if ok {
-                                "已加载常规出装，正在融合 D2PT 对抗实盘...".to_string()
-                            } else {
-                                "D2PT 未加载，已展示 OpenDota 真实对局参考".to_string()
-                            };
-                                if let Some(req) = trigger_vs_req {
-                                if let Some(d) = &host.d2pt {
-                                    let script = format!(
-                                        "window.__d2ptBridge && window.__d2ptBridge.startVsScan({});",
-                                        req
-                                    );
-                                    let _ = d.webview.evaluate_script(&script);
-                                }
-                                } else if !state.d2pt_visible {
-                                    host.drop_d2pt();
-                                }
-                                state.push_hud(&mut host);
-                            }
-                        } else if msg_type == "d2pt_vs_stats" {
-                            let request_id = val
-                                .get("request_id")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let hid = val.get("hero_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            let pos = val.get("position").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
-                            let mut next_stratz_url: Option<String> = None;
-                            if let Some(adv) = &mut state.build_advice {
-                                if adv.request_id == request_id
-                                    && adv.hero_id == hid
-                                    && adv.position == pos
-                                {
-                                    if ok {
-                                        if let Ok(vs_rep) =
-                                            serde_json::from_value::<D2ptVsStatsReport>(val.clone())
-                                        {
-                                            let mut sparse: Vec<(u32, bool, u8, u32)> = vs_rep
-                                                .per_enemy
-                                                .iter()
-                                                .filter(|s| {
-                                                    !s.is_pair && (s.matches < 5 || !s.wins_only)
-                                                })
-                                                .map(|s| (s.enemy_id, s.is_lane, s.enemy_pos, s.matches))
-                                                .collect();
-                                            sparse.sort_by(|a, b| {
-                                                b.1.cmp(&a.1)
-                                                    .then_with(|| a.2.cmp(&b.2))
-                                                    .then_with(|| a.3.cmp(&b.3))
-                                            });
-                                            state.pending_stratz_guides.clear();
-                                            for (eid, is_lane, epos, _) in sparse.into_iter().take(2) {
-                                                state
-                                                    .pending_stratz_guides
-                                                    .push((hid, pos, eid, is_lane, epos));
-                                            }
-                                            adv.vs_stats = Some(vs_rep);
-                                            if let Some((mh, mp, eid, _, _)) =
-                                                state.pending_stratz_guides.first().copied()
-                                            {
-                                                next_stratz_url = Some(format!(
-                                                    "https://stratz.com/heroes/{}/guides?positionId=POSITION_{}&againstHeroId={}&rosh_request_id={}",
-                                                    mh, mp, eid, adv.request_id
-                                                ));
-                                                adv.loading_vs = true;
-                                            } else {
-                                                adv.loading_vs = false;
-                                            }
-                                        } else {
-                                            adv.loading_vs = false;
-                                        }
-                                    } else {
-                                        adv.loading_vs = false;
-                                    }
-                                }
-                            }
-                            state.recompute_matchup_tips();
-                            state.status_message = if next_stratz_url.is_some() {
-                                "已融合 D2PT 胜局，正在补充 STRATZ 超凡+胜局...".to_string()
-                            } else if ok {
-                                "本局最高胜率出装已就绪（含 D2PT 胜局对抗 · 已释放网页内存）"
-                                    .to_string()
-                            } else {
-                                "本局最高胜率出装已就绪".to_string()
-                            };
-                            if let Some(url) = next_stratz_url {
-                                if let Some(d) = &host.d2pt {
-                                    let _ = d.webview.load_url(&url);
-                                }
-                            } else if !state.d2pt_visible {
-                                host.drop_d2pt();
-                            }
-                            state.push_hud(&mut host);
-                        } else if msg_type == "stratz_guide_stats" {
-                            let request_id = val
-                                .get("request_id")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let hid = val.get("hero_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            let eid = val.get("enemy_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            let matches =
-                                val.get("matches").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            let popped = if let Some(idx) = state
-                                .pending_stratz_guides
-                                .iter()
-                                .position(|&(mh, _, peid, _, _)| mh == hid && peid == eid)
-                            {
-                                Some(state.pending_stratz_guides.remove(idx))
-                            } else {
-                                None
-                            };
-                            let mut next_url: Option<String> = None;
-                            if let Some(adv) = &mut state.build_advice {
-                                if adv.request_id == request_id && adv.hero_id == hid {
-                                    if ok && matches > 0 {
-                                        if let Ok(items) = serde_json::from_value::<Vec<D2ptVsItem>>(
-                                            val.get("items")
-                                                .cloned()
-                                                .unwrap_or(serde_json::Value::Array(Vec::new())),
-                                        ) {
-                                            let (_, _, _, is_lane, epos) =
-                                                popped.unwrap_or((hid, adv.position, eid, false, 0));
-                                            let en_name = state
-                                                .hero_db
-                                                .heroes
-                                                .get(&eid)
-                                                .map(|h| h.localized_name.clone())
-                                                .unwrap_or_default();
-                                            let slice = D2ptVsEnemySlice {
-                                                enemy_id: eid,
-                                                enemy_name: en_name,
-                                                is_lane,
-                                                is_pair: false,
-                                                wins_only: true,
-                                                source: "stratz_divine".to_string(),
-                                                enemy_pos: epos,
-                                                matches,
-                                                win_rate: Some(100.0),
-                                                items,
-                                            };
-                                            let vs = adv
-                                                .vs_stats
-                                                .get_or_insert_with(D2ptVsStatsReport::default);
-                                            builds::merge_stratz_guide_slice(vs, slice);
-                                        }
-                                    }
-                                    if let Some((mh, mp, next_eid, _, _)) =
-                                        state.pending_stratz_guides.first().copied()
-                                    {
-                                        if mh == adv.hero_id && mp == adv.position {
-                                            next_url = Some(format!(
-                                                "https://stratz.com/heroes/{}/guides?positionId=POSITION_{}&againstHeroId={}&rosh_request_id={}",
-                                                mh, mp, next_eid, adv.request_id
-                                            ));
-                                        } else {
-                                            state.pending_stratz_guides.clear();
-                                            adv.loading_vs = false;
-                                        }
-                                    } else {
-                                        adv.loading_vs = false;
-                                    }
-                                }
-                            }
-                            state.recompute_matchup_tips();
-                            if let Some(url) = next_url {
-                                if let Some(d) = &host.d2pt {
-                                    let _ = d.webview.load_url(&url);
-                                }
-                            } else {
-                                state.status_message =
-                                    "本局最高胜率出装已就绪（D2PT + STRATZ 超凡+胜局 · 已释放网页内存）"
-                                        .to_string();
-                                if !state.d2pt_visible {
-                                    host.drop_d2pt();
-                                }
-                                maybe_auto_sleep(&mut host, &mut state, &worker_tx, &tray);
-                            }
-                            state.push_hud(&mut host);
-                        }
-                    }
+                    handle_d2pt_ipc(body, &mut state, &mut host, &worker_tx, &tray);
                 }
                 UserEvent::LaneRolesLoaded { hero_id, probs } => {
                     state.requested_lane_roles.remove(&hero_id);
@@ -3206,756 +2964,6 @@ fn open_calibration(
     Ok(())
 }
 
-fn apply_auth_state(
-    val: &serde_json::Value,
-    elwt: &EventLoopWindowTarget<UserEvent>,
-    proxy: &EventLoopProxy<UserEvent>,
-    state: &mut AppState,
-    host: &mut WebViewHost,
-) {
-    let prev = state.stratz_logged_in;
-    if let Some(li) = val.get("loggedIn").and_then(|v| v.as_bool()) {
-        state.stratz_logged_in = Some(li);
-    }
-    if let Some(nv) = val.get("needsVerify").and_then(|v| v.as_bool()) {
-        state.stratz_needs_verify = nv;
-    }
-    let mut fetch_err = false;
-    if let Some(fe) = val.get("fetchError").and_then(|v| v.as_bool()) {
-        fetch_err = fe;
-    }
-    if state.stratz_logged_in == Some(true) && !state.stratz_needs_verify && prev != Some(true) {
-        state.status_message = "STRATZ 登录成功！会话已保存，可按 F9 收起窗口".to_string();
-    } else if (state.stratz_logged_in == Some(false) || state.stratz_needs_verify)
-        && !state.auto_prompted_login
-    {
-        state.auto_prompted_login = true;
-        state.stratz_visible = true;
-        host.ensure_stratz(elwt, &state.config, proxy, true);
-        state.status_message = if fetch_err {
-            "STRATZ 接口需验证：请点「验证接口」在可见窗口完成后点「刷新 Rosh」".to_string()
-        } else if state.stratz_needs_verify {
-            "请在 STRATZ 窗口完成验证与登录（状态将持久保存）".to_string()
-        } else {
-            "请先在 STRATZ 窗口完成登录（登录状态将永久保存）".to_string()
-        };
-    } else if fetch_err {
-        state.status_message =
-            "STRATZ 接口被验证拦截：点「验证接口」完成后点「刷新 Rosh」".to_string();
-    }
-}
-
-fn handle_stratz_ipc(
-    body: String,
-    elwt: &EventLoopWindowTarget<UserEvent>,
-    proxy: &EventLoopProxy<UserEvent>,
-    state: &mut AppState,
-    host: &mut WebViewHost,
-) {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return;
-    };
-    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match msg_type {
-        "stratz_auth" => {
-            apply_auth_state(&val, elwt, proxy, state, host);
-            state.push_hud(host);
-        }
-        "stratz_status" => {
-            if let Some(m) = val.get("message").and_then(|v| v.as_str()) {
-                state.status_message = m.to_string();
-                state.push_hud(host);
-            }
-        }
-        "stratz_state" => {
-            let request_id = val.get("requestId").and_then(|v| v.as_u64()).unwrap_or(0);
-            if request_id != 0 && request_id != state.active_stratz_request_id {
-                return;
-            }
-            apply_auth_state(&val, elwt, proxy, state, host);
-            let ready = val.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
-            let was_ready = state.stratz_ready;
-            state.stratz_ready = ready;
-            if let Some(b) = val.get("bracket").and_then(|v| v.as_str()) {
-                state.stratz_bracket = b.to_string();
-            }
-            if !ready {
-                state.push_hud(host);
-                return;
-            }
-
-            state.radiant_score = val
-                .get("radiantScore")
-                .and_then(|v| v.as_f64())
-                .map(|x| x as f32);
-            state.dire_score = val
-                .get("direScore")
-                .and_then(|v| v.as_f64())
-                .map(|x| x as f32);
-
-            if let Some(rad_recs) = val.pointer("/radiant/recs").and_then(|v| v.as_array()) {
-                for i in 0..5.min(rad_recs.len()) {
-                    if let Ok(list) = serde_json::from_value::<Vec<RecHero>>(rad_recs[i].clone()) {
-                        state.stratz_rad_recs[i] = list;
-                    }
-                }
-            }
-            if let Some(dire_recs) = val.pointer("/dire/recs").and_then(|v| v.as_array()) {
-                for i in 0..5.min(dire_recs.len()) {
-                    if let Ok(list) = serde_json::from_value::<Vec<RecHero>>(dire_recs[i].clone()) {
-                        state.stratz_dire_recs[i] = list;
-                    }
-                }
-            }
-
-            if let Some(qual_obj) = val.get("qualification").and_then(|v| v.as_object()) {
-                for (k, arr) in qual_obj {
-                    if let (Ok(hid), Some(a)) = (k.parse::<u32>(), arr.as_array()) {
-                        if a.len() == 5 {
-                            let flags = [
-                                a[0].as_bool().unwrap_or(false),
-                                a[1].as_bool().unwrap_or(false),
-                                a[2].as_bool().unwrap_or(false),
-                                a[3].as_bool().unwrap_or(false),
-                                a[4].as_bool().unwrap_or(false),
-                            ];
-                            state.stratz_qual.insert(hid, flags);
-                        }
-                    }
-                }
-            }
-
-            if let Some(names_arr) = val.get("heroNames").and_then(|v| v.as_array()) {
-                let mut pairs = Vec::new();
-                for item in names_arr {
-                    if let Some(a) = item.as_array() {
-                        if a.len() >= 2 {
-                            if let (Some(hid), Some(nm)) = (a[0].as_u64(), a[1].as_str()) {
-                                if nm.chars().any(|c| c > '\u{2E80}') {
-                                    pairs.push((hid as u32, nm.to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
-                if !pairs.is_empty() && state.hero_db.merge_zh_names(&pairs) {
-                    host.hud_heroes_sent = false;
-                }
-            }
-
-            if !was_ready {
-                state.status_message = format!("STRATZ 已就绪 · {} 段位", state.stratz_bracket);
-            }
-            if state.stratz_bracket != state.config.bracket_id {
-                state.last_sync_sig.clear();
-                if let Some(s) = &host.stratz {
-                    let script = format!(
-                        "window.__roshBridge && window.__roshBridge.ensureBracket({});",
-                        serde_json::json!(state.config.bracket_id)
-                    );
-                    let _ = s.webview.evaluate_script(&script);
-                }
-            } else {
-                state.sync_stratz_if_changed(host, false);
-            }
-            state.push_hud(host);
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_hud_ipc(
-    body: String,
-    elwt: &EventLoopWindowTarget<UserEvent>,
-    proxy: &EventLoopProxy<UserEvent>,
-    state: &mut AppState,
-    host: &mut WebViewHost,
-    worker_tx: &Sender<WorkerCmd>,
-    tray: &Option<TrayHandle>,
-) -> bool {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return false;
-    };
-    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match msg_type {
-        "hud_ready" => {
-            host.hud_heroes_sent = false;
-            host.last_hud_json.clear();
-            state.push_hud(host);
-        }
-        "drag_hud" => {
-            if let Some(h) = &host.hud {
-                let _ = h.window.drag_window();
-            }
-        }
-        "minimize_hud" => {
-            state.manual_hud_pinned = false;
-            if state.current_phase == DraftPhase::NotDraft
-                && !state.stratz_visible
-                && !state.d2pt_visible
-                && host.cal.is_none()
-            {
-                host.sleep_all(state, worker_tx, tray);
-            } else if let Some(h) = &host.hud {
-                h.window.set_minimized(true);
-                state.hud_hidden = true;
-            }
-        }
-        "exit_app" => {
-            host.save_hud_position(&mut state.config);
-            let _ = state.config.save();
-            return true;
-        }
-        "toggle_monitoring" => {
-            state.monitoring = !state.monitoring;
-            let _ = worker_tx.send(WorkerCmd::SetMonitoring(state.monitoring));
-            state.status_message = if state.monitoring {
-                "已恢复自动识别".to_string()
-            } else {
-                "已暂停自动识别".to_string()
-            };
-            state.push_hud(host);
-        }
-        "toggle_stratz_window" => {
-            toggle_stratz_window(elwt, proxy, host, state);
-        }
-        "open_calibration" => {
-            if let Err(e) = open_calibration(elwt, proxy, host, state) {
-                state.status_message = e;
-                state.push_hud(host);
-            }
-        }
-        "scan_now" => {
-            let _ = worker_tx.send(WorkerCmd::ScanOnce);
-            state.status_message = "已触发立即扫描".to_string();
-            state.push_hud(host);
-        }
-        "open_stratz_login" => {
-            state.stratz_visible = true;
-            host.ensure_stratz(elwt, &state.config, proxy, true);
-            state.push_hud(host);
-        }
-        "open_stratz_api_verify" => {
-            state.stratz_visible = true;
-            host.ensure_stratz(elwt, &state.config, proxy, true);
-            if let Some(s) = &host.stratz {
-                let _ = s.webview.load_url("https://api.stratz.com/graphql");
-            }
-            state.status_message = "请在可见窗口完成验证，完成后点「刷新 Rosh」".to_string();
-            state.push_hud(host);
-        }
-        "reload_stratz_rosh" => {
-            let url = state.config.stratz_url();
-            state.stratz_needs_verify = false;
-            state.stratz_visible = true;
-            let created = host.ensure_stratz(elwt, &state.config, proxy, true);
-            if !created {
-                if let Some(s) = &host.stratz {
-                    let _ = s.webview.load_url(&url);
-                }
-            }
-            state.status_message = "正在刷新 STRATZ 超凡段位分析页...".to_string();
-            state.push_hud(host);
-        }
-        "maximize_stratz_window" => {
-            state.stratz_visible = true;
-            host.ensure_stratz(elwt, &state.config, proxy, true);
-            if let Some(s) = &host.stratz {
-                s.window.set_maximized(!s.window.is_maximized());
-                s.window.set_focus();
-            }
-            state.push_hud(host);
-        }
-        "set_player_name" => {
-            let name = val
-                .get("player_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if name != state.config.player_name {
-                state.config.player_name = name.clone();
-                let _ = state.config.save();
-                let _ = worker_tx.send(WorkerCmd::UpdateConfig(state.config.clone()));
-                let _ = worker_tx.send(WorkerCmd::ResetSelfHero);
-                state.my_hero_id = None;
-                state.my_hero_locked = false;
-                state.my_player_slot = None;
-                state.build_advice = None;
-                state.last_auto_build_key.clear();
-                state.status_message = if name.is_empty() {
-                    "已清空玩家ID，等待手动设为我".to_string()
-                } else {
-                    format!("已保存玩家ID：{}，下一次扫描会按顶部名字识别你", name)
-                };
-            }
-            state.push_hud(host);
-        }
-        "set_my_hero" => {
-            let hid = val.get("hero_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if hid > 0 {
-                state.my_hero_id = Some(hid);
-                state.my_hero_locked = true;
-                state.last_auto_build_key.clear();
-                state.trigger_builds_if_ready(elwt, proxy, host, worker_tx, None);
-                state.status_message =
-                    format!("已将 {} 设为当前使用英雄", state.hero_db.hero_name(hid));
-                state.push_hud(host);
-            }
-        }
-        "request_builds" => {
-            let pos = val
-                .get("position")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| Position::from_pos_id(v as u8));
-            state.trigger_builds_if_ready(elwt, proxy, host, worker_tx, pos);
-            state.push_hud(host);
-        }
-        "open_d2pt_window" => {
-            state.pending_stratz_guides.clear();
-            state.d2pt_visible = true;
-            let url = state
-                .build_advice
-                .as_ref()
-                .map(|a| a.d2pt_url.clone())
-                .unwrap_or_default();
-            host.ensure_d2pt(elwt, proxy, &url, true);
-        }
-        "open_stratz_counter_guide" => {
-            let hid = val.get("hero_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let pos = val.get("position").and_then(|v| v.as_u64()).unwrap_or(2) as u8;
-            let eid = val.get("enemy_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if hid > 0 {
-                let request_id = state
-                    .build_advice
-                    .as_ref()
-                    .filter(|a| a.hero_id == hid && a.position == pos)
-                    .map(|a| a.request_id)
-                    .unwrap_or(0);
-                let url = if eid > 0 {
-                    format!(
-                        "https://stratz.com/heroes/{}/guides?positionId=POSITION_{}&againstHeroId={}&rosh_request_id={}",
-                        hid, pos, eid, request_id
-                    )
-                } else {
-                    format!(
-                        "https://stratz.com/heroes/{}/guides?positionId=POSITION_{}&rosh_request_id={}",
-                        hid, pos, request_id
-                    )
-                };
-                state.d2pt_visible = true;
-                host.ensure_d2pt(elwt, proxy, &url, true);
-                state.push_hud(host);
-            }
-        }
-        "reset_draft" => {
-            state.reset_draft(worker_tx, host);
-            state.push_hud(host);
-        }
-        "refresh_library" => {
-            state.status_message = "正在从 OpenDota 更新英雄库与头像...".to_string();
-            state.push_hud(host);
-            let _ = worker_tx.send(WorkerCmd::RefreshLibrary(false));
-        }
-        "set_side_pref" => {
-            let s = val.get("side").and_then(|v| v.as_str()).unwrap_or("auto");
-            state.config.side_pref = match s {
-                "radiant" => {
-                    state.ally_side = Side::Radiant;
-                    SidePref::Radiant
-                }
-                "dire" => {
-                    state.ally_side = Side::Dire;
-                    SidePref::Dire
-                }
-                _ => SidePref::Auto,
-            };
-            let _ = state.config.save();
-            state.sync_stratz_if_changed(host, false);
-            state.push_hud(host);
-        }
-        "set_only_qualified" => {
-            let v = val.get("value").and_then(|x| x.as_bool()).unwrap_or(true);
-            state.config.only_qualified = v;
-            let _ = state.config.save();
-            state.push_hud(host);
-        }
-        "toggle_favorite" => {
-            if let Some(hid) = val
-                .get("hero_id")
-                .and_then(|x| x.as_u64())
-                .map(|x| x as u32)
-            {
-                if let Some(pos) = state.config.favorite_heroes.iter().position(|&x| x == hid) {
-                    state.config.favorite_heroes.remove(pos);
-                } else {
-                    state.config.favorite_heroes.push(hid);
-                }
-                let _ = state.config.save();
-                state.push_hud(host);
-            }
-        }
-        "add_manual_ban" => {
-            let hid = val.get("hero_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            if hid > 0 {
-                state.manual_ban_removed.remove(&hid);
-                if !state.manual_ban_added.contains(&hid) {
-                    state.manual_ban_added.push(hid);
-                }
-                state.status_message = format!("已加入禁用列表：{}", state.hero_db.hero_name(hid));
-                state.sync_stratz_if_changed(host, false);
-                state.push_hud(host);
-            }
-        }
-        "remove_ban" => {
-            let hid = val.get("hero_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            if hid > 0 {
-                state.manual_ban_added.retain(|&x| x != hid);
-                state.manual_ban_removed.insert(hid);
-                state.status_message = format!("已移出禁用列表：{}", state.hero_db.hero_name(hid));
-                state.sync_stratz_if_changed(host, false);
-                state.push_hud(host);
-            }
-        }
-        "set_manual_hero" => {
-            let side = val.get("side").and_then(|x| x.as_str()).unwrap_or("ally");
-            let pos = val.get("position").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
-            let hid = val.get("hero_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            if let (Some(p), true) = (Position::from_pos_id(pos), hid > 0) {
-                if side == "ally" {
-                    // Remove duplicate if already placed in another ally slot
-                    for i in 0..5 {
-                        if state.manual_ally_slots[i] == Some(hid) {
-                            state.manual_ally_slots[i] = None;
-                        }
-                    }
-                    state.manual_ally_cleared[p.index()] = false;
-                    state.manual_ally_slots[p.index()] = Some(hid);
-                } else {
-                    // Enemy manual edit: replace old hero occupying this slot if provided, then pin.
-                    let replace_id = val
-                        .get("replace_hero_id")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(0) as u32;
-                    if replace_id > 0 && replace_id != hid {
-                        state.manual_enemy_removed.insert(replace_id);
-                        state.manual_enemy_added.retain(|&x| x != replace_id);
-                        state.enemy_pinned.remove(&replace_id);
-                    }
-                    state.manual_enemy_removed.remove(&hid);
-                    if !state.manual_enemy_added.contains(&hid) {
-                        state.manual_enemy_added.push(hid);
-                    }
-                    state.enemy_pinned.retain(|_, v| *v != p);
-                    state.enemy_pinned.insert(hid, p);
-                    state.request_missing_lane_roles(worker_tx);
-                }
-                state.status_message = format!(
-                    "已手动设置{}{}为 {}",
-                    if side == "ally" { "我方" } else { "敌方" },
-                    p.label_zh(),
-                    state.hero_db.hero_name(hid)
-                );
-                state.sync_stratz_if_changed(host, false);
-                state.trigger_builds_if_ready(elwt, proxy, host, worker_tx, None);
-                state.push_hud(host);
-            }
-        }
-        "clear_manual_slot" => {
-            let side = val.get("side").and_then(|x| x.as_str()).unwrap_or("ally");
-            let pos = val.get("position").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
-            if let Some(p) = Position::from_pos_id(pos) {
-                if side == "ally" {
-                    state.manual_ally_slots[p.index()] = None;
-                    state.manual_ally_cleared[p.index()] = true;
-                } else {
-                    let current = state.solve_enemy_slots();
-                    if let Some(assigned) = &current[p.index()] {
-                        let hid = assigned.hero_id;
-                        state.manual_enemy_removed.insert(hid);
-                        state.manual_enemy_added.retain(|&x| x != hid);
-                        state.enemy_pinned.remove(&hid);
-                    }
-                }
-                state.sync_stratz_if_changed(host, false);
-                state.push_hud(host);
-            }
-        }
-        "pin_enemy_position" => {
-            let hid = val.get("hero_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            let pos = val.get("position").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
-            if let (Some(p), true) = (Position::from_pos_id(pos), hid > 0) {
-                state.enemy_pinned.retain(|_, v| *v != p);
-                state.enemy_pinned.insert(hid, p);
-                state.status_message = format!(
-                    "已锁定敌方 {} 在{}",
-                    state.hero_db.hero_name(hid),
-                    p.label_zh()
-                );
-                state.sync_stratz_if_changed(host, false);
-                state.push_hud(host);
-            }
-        }
-        "unpin_enemy_position" => {
-            if let Some(hid) = val
-                .get("hero_id")
-                .and_then(|x| x.as_u64())
-                .map(|x| x as u32)
-            {
-                state.enemy_pinned.remove(&hid);
-                state.status_message =
-                    format!("已取消 {} 锁定，恢复自动推断", state.hero_db.hero_name(hid));
-                state.sync_stratz_if_changed(host, false);
-                state.push_hud(host);
-            }
-        }
-        "swap_enemy_positions" => {
-            let ha = val.get("hero_a").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            let hb = val.get("hero_b").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            let assigned = state.solve_enemy_slots();
-            let pa = assigned
-                .iter()
-                .flatten()
-                .find(|a| a.hero_id == ha)
-                .and_then(|a| Position::from_pos_id(a.position));
-            let pb = assigned
-                .iter()
-                .flatten()
-                .find(|a| a.hero_id == hb)
-                .and_then(|a| Position::from_pos_id(a.position));
-            if let (Some(pos_a), Some(pos_b)) = (pa, pb) {
-                state.enemy_pinned.insert(ha, pos_b);
-                state.enemy_pinned.insert(hb, pos_a);
-                state.status_message = format!(
-                    "已互换 {} ↔ {}",
-                    state.hero_db.hero_name(ha),
-                    state.hero_db.hero_name(hb)
-                );
-                state.sync_stratz_if_changed(host, false);
-                state.push_hud(host);
-            }
-        }
-        "remember_custom_template" => {
-            let side = val.get("side").and_then(|x| x.as_str()).unwrap_or("ally");
-            let pos = val.get("position").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
-            let hid = val.get("hero_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            let target_side = if side == "ally" {
-                state.ally_side
-            } else {
-                state.ally_side.opposite()
-            };
-            let prefix = if target_side == Side::Radiant {
-                "rad"
-            } else {
-                "dire"
-            };
-            // Find which raw capture slot currently holds this hero_id (fallback to pos-1)
-            let det = if target_side == Side::Radiant {
-                &state.detected_rad
-            } else {
-                &state.detected_dire
-            };
-            let slot_idx = det
-                .iter()
-                .position(|x| *x == Some(hid))
-                .unwrap_or((pos.saturating_sub(1) as usize).min(4));
-            let key = format!("{}_{}", prefix, slot_idx);
-            if let Some(crop) = state.last_slot_crops.get(&key) {
-                match HeroDb::save_custom_template(hid, crop) {
-                    Ok(_) => {
-                        let _ = worker_tx.send(WorkerCmd::ReloadMatcher);
-                        state.status_message =
-                            format!("已记住 {} 当前饰品头像", state.hero_db.hero_name(hid));
-                    }
-                    Err(e) => state.status_message = e,
-                }
-            } else {
-                state.status_message = "暂无该格最新截图，请先按 F11 扫描一次".to_string();
-            }
-            state.push_hud(host);
-        }
-        _ => {}
-    }
-    false
-}
-
-fn handle_cal_ipc(
-    body: String,
-    state: &mut AppState,
-    host: &mut WebViewHost,
-    worker_tx: &Sender<WorkerCmd>,
-    tray: &Option<TrayHandle>,
-) {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return;
-    };
-    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match msg_type {
-        "cal_ready" => {
-            if let Some(c) = &host.cal {
-                push_calibration_state(
-                    &c.webview,
-                    &state.config,
-                    state.cal_snapshot.as_ref(),
-                    None,
-                    None,
-                );
-            }
-        }
-        "cal_close" => {
-            host.drop_cal(state);
-            maybe_auto_sleep(host, state, worker_tx, tray);
-        }
-        "cal_reset_default" => {
-            state.config.reset_rois_to_default();
-            if let Some(c) = &host.cal {
-                push_calibration_state(
-                    &c.webview,
-                    &state.config,
-                    state.cal_snapshot.as_ref(),
-                    None,
-                    Some("已恢复 16:9 默认预设框，确认后请点“保存并生效”。"),
-                );
-            }
-        }
-        "cal_recapture" => {
-            let had_hud = host
-                .hud
-                .as_ref()
-                .map(|h| h.window.is_visible())
-                .unwrap_or(false);
-            if let Some(c) = &host.cal {
-                c.window.set_visible(false);
-            }
-            if let Some(h) = &host.hud {
-                h.window.set_visible(false);
-            }
-            thread::sleep(Duration::from_millis(120));
-            if let Ok(snap) = capture::capture_primary_full() {
-                state.cal_snapshot = Some(snap);
-            }
-            if had_hud {
-                if let Some(h) = &host.hud {
-                    h.window.set_visible(true);
-                }
-            }
-            if let Some(c) = &host.cal {
-                c.window.set_visible(true);
-                c.window.set_focus();
-                push_calibration_state(
-                    &c.webview,
-                    &state.config,
-                    state.cal_snapshot.as_ref(),
-                    None,
-                    Some("已重新截取主屏幕"),
-                );
-            }
-        }
-        "cal_open_file" => {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "webp"])
-                .pick_file()
-            {
-                match capture::load_image_file(&path) {
-                    Ok(img) => {
-                        state.cal_snapshot = Some(img);
-                        if let Some(c) = &host.cal {
-                            push_calibration_state(
-                                &c.webview,
-                                &state.config,
-                                state.cal_snapshot.as_ref(),
-                                None,
-                                Some("已加载截图文件，可拖动框选并点击“测试识别”验证！"),
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(c) = &host.cal {
-                            push_calibration_state(&c.webview, &state.config, None, None, Some(&e));
-                        }
-                    }
-                }
-            }
-        }
-        "cal_test" => {
-            apply_rois_from_json(&val, &mut state.config);
-            if let Some(img) = &state.cal_snapshot {
-                let matcher = PortraitMatcher::load_all();
-                let ocr = RoleOcr::new();
-                let mut rad_h = Vec::with_capacity(5);
-                let mut dire_h = Vec::with_capacity(5);
-                for i in 0..5 {
-                    let c = capture::crop_norm(img, state.config.radiant_portraits[i]);
-                    rad_h.push(format_match(
-                        &matcher.match_slot(
-                            &c,
-                            state.config.inner_crop_ratio,
-                            state.config.match_threshold,
-                            state.config.match_margin,
-                        ),
-                        &state.hero_db,
-                    ));
-                    let c2 = capture::crop_norm(img, state.config.dire_portraits[i]);
-                    dire_h.push(format_match(
-                        &matcher.match_slot(
-                            &c2,
-                            state.config.inner_crop_ratio,
-                            state.config.match_threshold,
-                            state.config.match_margin,
-                        ),
-                        &state.hero_db,
-                    ));
-                }
-                let rad_rc: [RgbaImage; 5] =
-                    std::array::from_fn(|i| capture::crop_norm(img, state.config.radiant_roles[i]));
-                let dire_rc: [RgbaImage; 5] =
-                    std::array::from_fn(|i| capture::crop_norm(img, state.config.dire_roles[i]));
-                let (rr, r_hits, rt) = ocr.read_team_roles(&rad_rc);
-                let (dr, d_hits, dt) = ocr.read_team_roles(&dire_rc);
-                let rad_r: Vec<String> = (0..5)
-                    .map(|i| {
-                        rr[i]
-                            .map(|p| p.label_zh().to_string())
-                            .unwrap_or_else(|| rt[i].clone())
-                    })
-                    .collect();
-                let dire_r: Vec<String> = (0..5)
-                    .map(|i| {
-                        dr[i]
-                            .map(|p| p.label_zh().to_string())
-                            .unwrap_or_else(|| dt[i].clone())
-                    })
-                    .collect();
-                let res = serde_json::json!({
-                    "radiant_heroes": rad_h,
-                    "dire_heroes": dire_h,
-                    "radiant_roles": rad_r,
-                    "dire_roles": dire_r,
-                });
-                let hint = format!(
-                    "测试完成 · 天辉识别到 {} 个位置文字 / 夜魇 {} 个（OCR: {}）",
-                    r_hits, d_hits, ocr.lang_tag
-                );
-                if let Some(c) = &host.cal {
-                    push_calibration_state(&c.webview, &state.config, None, Some(res), Some(&hint));
-                }
-            }
-        }
-        "cal_save" => {
-            apply_rois_from_json(&val, &mut state.config);
-            let _ = state.config.save();
-            let _ = worker_tx.send(WorkerCmd::UpdateConfig(state.config.clone()));
-            let _ = worker_tx.send(WorkerCmd::ResetDebouncer);
-            state.status_message = "校准框选已保存并生效".to_string();
-            host.drop_cal(state);
-            state.push_hud(host);
-            maybe_auto_sleep(host, state, worker_tx, tray);
-        }
-        _ => {}
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn save_draft_debug_snapshot(
     strip: &RgbaImage,
@@ -4136,675 +3144,4 @@ fn apply_rois_from_json(val: &serde_json::Value, cfg: &mut AppConfig) {
 }
 
 #[cfg(test)]
-mod integration_tests {
-    use super::*;
-
-    #[test]
-    fn player_id_matching_is_case_and_punctuation_tolerant() {
-        assert!(player_name_matches("Wind", "WIND"));
-        assert!(player_name_matches("  Wind_123  ", "wind123"));
-        assert!(!player_name_matches("Wisp", "WIND"));
-    }
-
-    #[test]
-    fn confirmed_local_hero_gets_primary_slot_when_role_ocr_is_missing() {
-        let mut state = AppState::new(AppConfig::default());
-        state.ally_side = Side::Dire;
-        state.detected_dire = [Some(11), Some(22), Some(33), Some(44), Some(55)];
-        state.detected_dire_roles = [None; 5];
-        state.my_hero_id = Some(44);
-        state.config.primary_role = Position::Mid.pos_id();
-
-        let slots = state.effective_ally_slots();
-        assert_eq!(slots[Position::Mid.index()], Some(44));
-        assert_eq!(slots.iter().filter(|slot| slot.is_some()).count(), 5);
-    }
-
-    #[test]
-    fn configured_player_slot_stays_empty_until_local_hero_is_detected() {
-        let mut state = AppState::new(AppConfig::default());
-        state.ally_side = Side::Dire;
-        state.detected_dire = [Some(11), Some(22), Some(33), None, Some(55)];
-        state.detected_dire_roles = [None; 5];
-        state.my_player_slot = Some((Side::Dire, 3));
-        state.config.primary_role = Position::Mid.pos_id();
-
-        let slots = state.effective_ally_slots();
-        assert_eq!(slots[Position::Mid.index()], None);
-        assert_eq!(slots.iter().filter(|slot| slot.is_some()).count(), 4);
-    }
-
-    #[test]
-    #[ignore = "hits live OpenDota/Valve/Steam CDN and initializes WinRT OCR"]
-    fn live_pipeline_smoke_test() {
-        let ocr = RoleOcr::new();
-        println!("OCR lang_tag = {}", ocr.lang_tag);
-        assert!(
-            ocr.lang_tag.to_lowercase().contains("zh"),
-            "expected zh OCR pack, got {}",
-            ocr.lang_tag
-        );
-
-        let mut db = HeroDb::load_from_cache();
-        let n = db
-            .refresh_from_opendota(true)
-            .expect("opendota refresh failed");
-        let zh_count = db.heroes.values().filter(|h| h.zh_name.is_some()).count();
-        println!("Heroes = {}, zh_names = {}", n, zh_count);
-        assert!(n >= 120);
-        assert!(zh_count >= 120);
-        println!(
-            "Sample names: AM={}, Riki={}, Sven={}",
-            db.hero_name(1),
-            db.hero_name(32),
-            db.hero_name(18)
-        );
-
-        let (ok, failed) =
-            db.download_missing_templates(false, |d, t| println!("Downloaded {}/{}", d, t));
-        let tpl_count = db.template_count();
-        println!(
-            "Templates total = {} (newly downloaded = {}, failed = {})",
-            tpl_count, ok, failed
-        );
-        assert!(
-            tpl_count >= 120,
-            "expected >=120 templates, got {}",
-            tpl_count
-        );
-
-        let matcher = PortraitMatcher::load_all();
-        let sample_ids = [1u32, 2, 5, 17, 18, 26, 32, 44, 74, 137];
-        let mut hits = 0usize;
-        for &id in &sample_ids {
-            let p = AppConfig::templates_dir().join(format!("{}.png", id));
-            let img = image::open(&p).expect("open template").to_rgba8();
-            // Simulate top-bar slight frame crop + 1.08x brightness shift
-            let w = img.width();
-            let h = img.height();
-            let mut framed =
-                image::imageops::crop_imm(&img, w / 20, h / 20, w * 9 / 10, h * 9 / 10).to_image();
-            for px in framed.pixels_mut() {
-                px[0] = ((px[0] as f32 * 1.08).min(255.0)) as u8;
-                px[1] = ((px[1] as f32 * 1.08).min(255.0)) as u8;
-                px[2] = ((px[2] as f32 * 1.08).min(255.0)) as u8;
-            }
-            match matcher.match_slot(&framed, 0.04, 0.48, 0.03) {
-                MatchOutcome::Matched {
-                    hero_id,
-                    score,
-                    margin,
-                    ..
-                } if hero_id == id => {
-                    hits += 1;
-                    println!(
-                        "MATCH {} ({}) -> {:.3} Δ{:.3}",
-                        id,
-                        db.hero_name(id),
-                        score,
-                        margin
-                    );
-                }
-                other => println!("MISS {} ({}) -> {:?}", id, db.hero_name(id), other),
-            }
-        }
-        assert_eq!(
-            hits,
-            sample_ids.len(),
-            "expected 10/10 framed+brightened matches"
-        );
-
-        // Test live OpenDota laneRoles + solver on AM (1), Storm (17), Axe (2), Lion (26), CM (5)
-        let lineup = [1u32, 17, 2, 26, 5];
-        for &hid in &lineup {
-            let p = db.fetch_lane_role_if_missing(hid);
-            println!("laneRoles {} ({}) = {:?}", hid, db.hero_name(hid), p);
-        }
-        let prior = RolePriorData {
-            pos_rates: db.pos_rates.clone(),
-            stratz_qualified: HashMap::new(),
-            lane_probs: db.lane_probs.clone(),
-            role_tags: db.role_tags_map(),
-            user_overrides: HashMap::new(),
-        };
-        let res = solver::infer_enemy_positions(&lineup, &HashMap::new(), &prior);
-        for (i, slot) in res.slots.iter().enumerate() {
-            let s = slot.as_ref().unwrap();
-            println!(
-                "Pos {}: {} ({}) conf={:.0}% alts={:?}",
-                i + 1,
-                db.hero_name(s.hero_id),
-                s.hero_id,
-                s.confidence * 100.0,
-                s.alternatives
-            );
-        }
-        assert_eq!(res.slots.iter().filter(|s| s.is_some()).count(), 5);
-    }
-
-    #[test]
-    #[ignore = "evaluates the 2 user-uploaded real Dota 2 draft screenshots"]
-    fn test_real_user_screenshots() {
-        let screenshot = |name: &str| -> Option<std::path::PathBuf> {
-            std::env::var_os(name).map(std::path::PathBuf::from)
-        };
-        let Some(img1_path) = screenshot("ROSH_TEST_SCREENSHOT_IMG1") else {
-            eprintln!("set ROSH_TEST_SCREENSHOT_IMG1/IMG2/INGAME/BOT to run this ignored test");
-            return;
-        };
-        let Some(img2_path) = screenshot("ROSH_TEST_SCREENSHOT_IMG2") else {
-            eprintln!("set ROSH_TEST_SCREENSHOT_IMG2 to run this ignored test");
-            return;
-        };
-        let Some(ingame_path) = screenshot("ROSH_TEST_SCREENSHOT_INGAME") else {
-            eprintln!("set ROSH_TEST_SCREENSHOT_INGAME to run this ignored test");
-            return;
-        };
-        let Some(bot_path) = screenshot("ROSH_TEST_SCREENSHOT_BOT") else {
-            eprintln!("set ROSH_TEST_SCREENSHOT_BOT to run this ignored test");
-            return;
-        };
-        let db = HeroDb::load_from_cache();
-        let matcher = PortraitMatcher::load_all();
-        let ocr = RoleOcr::new();
-        println!("Loaded templates, OCR={}", ocr.lang_tag);
-
-        // Exact measured card bounds on img1 (1858x185, topY=30) & img2 (1826x194, topY=31)
-        let cases = [
-            (
-                "img1_0_22",
-                img1_path.as_path(),
-                30u32,
-                [31u32, 180, 329, 477, 626],
-                [1110u32, 1258, 1403, 1555, 1704],
-                130u32,
-                72u32,
-                126u32, // role row offset from topY (y=156..178)
-            ),
-            (
-                "img2_0_03",
-                img2_path.as_path(),
-                31u32,
-                [16u32, 165, 314, 463, 612],
-                [1095u32, 1242, 1390, 1540, 1689],
-                129u32,
-                71u32,
-                124u32,
-            ),
-        ];
-
-        for (label, path, top_y, rad_xs, dire_xs, cw, ch, role_off) in cases {
-            println!("\n========== {} ==========", label);
-            let img = image::open(path).expect("open screenshot").to_rgba8();
-
-            for (side_name, xs) in [("RAD", rad_xs), ("DIRE", dire_xs)] {
-                let mut role_crops = Vec::new();
-                for (i, &x0) in xs.iter().enumerate() {
-                    let full_card =
-                        image::imageops::crop_imm(&img, x0, top_y + 6, cw, ch).to_image();
-                    // Upper-middle clutter-free portrait (skip top player bar, bottom rank/i/badge, side slant)
-                    let ux = x0 + (cw as f32 * 0.14) as u32;
-                    let uy = top_y + 6 + (ch as f32 * 0.04) as u32;
-                    let uw = (cw as f32 * 0.72) as u32;
-                    let uh = (ch as f32 * 0.62) as u32;
-                    let upper_card = image::imageops::crop_imm(&img, ux, uy, uw, uh).to_image();
-
-                    // Compute brightness/saturation stats for empty & hover detection
-                    let (mean_l, std_l, mean_sat) = img_stats(&upper_card);
-
-                    let m_raw = matcher.match_slot(&full_card, 0.04, 0.44, 0.02);
-                    println!(
-                        "{}[{}] stats(L={:.2},std={:.2},sat={:.2}) | MATCH={}",
-                        side_name,
-                        i,
-                        mean_l,
-                        std_l,
-                        mean_sat,
-                        format_match(&m_raw, &db)
-                    );
-
-                    let ry = (top_y + role_off).min(img.height().saturating_sub(24));
-                    let rh = 24u32.min(img.height() - ry);
-                    let rc = image::imageops::crop_imm(&img, x0, ry, cw.min(img.width() - x0), rh)
-                        .to_image();
-                    role_crops.push(rc);
-                }
-                let arr: [RgbaImage; 5] = role_crops.try_into().unwrap();
-                let (roles, hits, raw_texts) = ocr.read_team_roles(&arr);
-                println!("  {} OCR hits={}:", side_name, hits);
-                for i in 0..5 {
-                    println!(
-                        "    slot {} => {:?} (raw={:?})",
-                        i,
-                        roles[i].map(|p| p.label_zh()),
-                        raw_texts[i]
-                    );
-                }
-            }
-        }
-
-        let mut db2 = HeroDb::load_from_cache();
-
-        // Test TRUE full-screen 16:9 in-game screenshot using default_16x9_draft_rois() directly!
-        println!("\n========== TRUE_INGAME_16x9 (default_16x9_draft_rois!) ==========");
-        let ingame = image::open(ingame_path)
-            .expect("open ingame screenshot")
-            .to_rgba8();
-        let (rad_p, dire_p, _, _) = config::default_16x9_draft_rois();
-        let mut rad_ids = Vec::new();
-        let mut dire_ids = Vec::new();
-        for i in 0..5 {
-            let c = capture::crop_norm(&ingame, rad_p[i]);
-            let st = PortraitMatcher::portrait_zone_stats(&c);
-            let m = matcher.match_slot(&c, 0.04, 0.45, 0.02);
-            println!(
-                "INGAME RAD[{}] stats(L={:.2},std={:.2},sat={:.2}) => {}",
-                i,
-                st.0,
-                st.1,
-                st.2,
-                format_match(&m, &db2)
-            );
-            if let MatchOutcome::Matched { hero_id, .. } = m {
-                rad_ids.push(hero_id);
-            }
-        }
-        for i in 0..5 {
-            let c = capture::crop_norm(&ingame, dire_p[i]);
-            let st = PortraitMatcher::portrait_zone_stats(&c);
-            let m = matcher.match_slot(&c, 0.04, 0.45, 0.02);
-            println!(
-                "INGAME DIRE[{}] stats(L={:.2},std={:.2},sat={:.2}) => {}",
-                i,
-                st.0,
-                st.1,
-                st.2,
-                format_match(&m, &db2)
-            );
-            if let MatchOutcome::Matched { hero_id, .. } = m {
-                dire_ids.push(hero_id);
-            }
-        }
-        // Run solver on Dire detected heroes
-        for &hid in &dire_ids {
-            let _ = db2.fetch_lane_role_if_missing(hid);
-        }
-        let prior_d = RolePriorData {
-            pos_rates: db2.pos_rates.clone(),
-            stratz_qualified: HashMap::new(),
-            lane_probs: db2.lane_probs.clone(),
-            role_tags: db2.role_tags_map(),
-            user_overrides: HashMap::new(),
-        };
-        let res_d = solver::infer_enemy_positions(&dire_ids, &HashMap::new(), &prior_d);
-        println!("\nINGAME DIRE inferred positions:");
-        for (i, slot) in res_d.slots.iter().enumerate() {
-            if let Some(s) = slot {
-                println!(
-                    "  Pos {}: {} ({}) conf={:.0}%",
-                    i + 1,
-                    db2.hero_name(s.hero_id),
-                    s.hero_id,
-                    s.confidence * 100.0
-                );
-            }
-        }
-
-        // Test live bot-game screenshot (media_1797785165947_6352f653.jpg)
-        println!("\n========== BOT_GAME_SCREENSHOT (default_16x9_draft_rois!) ==========");
-        let bot = image::open(bot_path)
-            .expect("open bot screenshot")
-            .to_rgba8();
-        for i in 0..5 {
-            let c = capture::crop_norm(&bot, rad_p[i]);
-            let st = PortraitMatcher::portrait_zone_stats(&c);
-            let m = matcher.match_slot(&c, 0.04, 0.46, 0.03);
-            println!(
-                "BOT RAD[{}] stats(L={:.2},std={:.2},sat={:.2}) => {}",
-                i,
-                st.0,
-                st.1,
-                st.2,
-                format_match(&m, &db2)
-            );
-        }
-        for i in 0..5 {
-            let c = capture::crop_norm(&bot, dire_p[i]);
-            let st = PortraitMatcher::portrait_zone_stats(&c);
-            let m = matcher.match_slot(&c, 0.04, 0.46, 0.03);
-            println!(
-                "BOT DIRE[{}] stats(L={:.2},std={:.2},sat={:.2}) => {}",
-                i,
-                st.0,
-                st.1,
-                st.2,
-                format_match(&m, &db2)
-            );
-        }
-        let center_bot = capture::crop_norm(&bot, NormRect::new(0.43, 0.00, 0.14, 0.11));
-        println!("BOT center OCR = {:?}", ocr.read_draft_phase(&center_bot));
-        let self_bot = capture::crop_norm(&bot, NormRect::new(0.06, 0.11, 0.25, 0.12));
-        println!("BOT self-hero banner OCR = {:?}", ocr.read_role(&self_bot));
-        let center_in = capture::crop_norm(&ingame, NormRect::new(0.43, 0.00, 0.14, 0.11));
-        println!("INGAME center OCR = {:?}", ocr.read_draft_phase(&center_in));
-        let self_in = capture::crop_norm(&ingame, NormRect::new(0.06, 0.11, 0.25, 0.12));
-        println!(
-            "INGAME self-hero banner OCR = {:?}",
-            ocr.read_role(&self_in)
-        );
-
-        // Test live enemy position inference on img1 Radiant lineup: Necro(36), Undying(85), Primal Beast(137), Clockwerk(51)
-        let enemy = [36u32, 85, 137, 51];
-        for &hid in &enemy {
-            let p = db2.fetch_lane_role_if_missing(hid);
-            println!(
-                "img1 enemy laneRoles {} ({}) = {:?}",
-                hid,
-                db2.hero_name(hid),
-                p
-            );
-        }
-        let prior = RolePriorData {
-            pos_rates: db2.pos_rates.clone(),
-            stratz_qualified: HashMap::new(),
-            lane_probs: db2.lane_probs.clone(),
-            role_tags: db2.role_tags_map(),
-            user_overrides: HashMap::new(),
-        };
-        let res = solver::infer_enemy_positions(&enemy, &HashMap::new(), &prior);
-        println!("\nimg1 inferred enemy Radiant positions (without STRATZ qual yet):");
-        for (i, slot) in res.slots.iter().enumerate() {
-            if let Some(s) = slot {
-                println!(
-                    "  Pos {}: {} ({}) conf={:.0}% alts={:?}",
-                    i + 1,
-                    db2.hero_name(s.hero_id),
-                    s.hero_id,
-                    s.confidence * 100.0,
-                    s.alternatives
-                );
-            } else {
-                println!("  Pos {}: (空位待选)", i + 1);
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "runs Rust enemy solver for 4v4 last-pick Mid and 2v2 early Mid scenarios"]
-    fn test_mid_draft_scenarios() {
-        let mut db = HeroDb::load_from_cache();
-        let scenarios: [(&str, &[u32]); 2] = [
-            ("Scenario1_4v4_LastPickMid", &[8, 29, 26, 5]),
-            ("Scenario2_2v2_EarlyMid", &[26, 5]),
-        ];
-        for (name, enemy) in scenarios {
-            println!("\n=== {} ===", name);
-            for &hid in enemy {
-                let p = db.fetch_lane_role_if_missing(hid);
-                println!("  laneRoles {} ({}) = {:?}", hid, db.hero_name(hid), p);
-            }
-            let prior = RolePriorData {
-                pos_rates: db.pos_rates.clone(),
-                stratz_qualified: HashMap::new(),
-                lane_probs: db.lane_probs.clone(),
-                role_tags: db.role_tags_map(),
-                user_overrides: HashMap::new(),
-            };
-            let res = solver::infer_enemy_positions(enemy, &HashMap::new(), &prior);
-            for (i, slot) in res.slots.iter().enumerate() {
-                if let Some(s) = slot {
-                    println!(
-                        "  Dire Pos {}: {} ({}) conf={:.0}% alts={:?}",
-                        i + 1,
-                        db.hero_name(s.hero_id),
-                        s.hero_id,
-                        s.confidence * 100.0,
-                        s.alternatives
-                    );
-                } else {
-                    println!("  Dire Pos {}: (空)", i + 1);
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "tests Valve Chinese item catalog and OpenDota 5v5 matchup build query"]
-    fn test_post_draft_5v5_build_pipeline() {
-        let hero_db = HeroDb::load_from_cache();
-        let mut item_db = ItemDb::load_from_cache();
-        let count = item_db
-            .refresh_from_valve(true)
-            .expect("valve itemlist failed");
-        println!("Valve Chinese items loaded: {}", count);
-        assert!(count >= 150);
-        for slug in [
-            "diffusal_blade",
-            "manta",
-            "disperser",
-            "black_king_bar",
-            "sphere",
-            "skadi",
-        ] {
-            let (zh, _) = item_db.display_by_slug(slug);
-            println!("  {} => {}", slug, zh);
-        }
-
-        // Scenario 1 completed 10-hero game: Riki Mid (32) vs Jugg(8), Puck(13), Tide(29), Lion(26), CM(5)
-        let enemies = [8u32, 13, 29, 26, 5];
-        let matches = builds::fetch_opendota_matchup_builds(32, Position::Mid, &enemies, &item_db)
-            .expect("opendota matchup query failed");
-        println!("OpenDota matched games: {}", matches.len());
-        assert!(!matches.is_empty());
-        for m in &matches {
-            let ov: Vec<String> = m
-                .overlap_enemies
-                .iter()
-                .map(|id| hero_db.hero_name(*id))
-                .collect();
-            let tl: Vec<String> = m
-                .timeline
-                .iter()
-                .take(7)
-                .map(|i| format!("{} {}", i.time_text, i.zh_name))
-                .collect();
-            println!(
-                "  match={} {} KDA={} dur={} overlap={:?} | {}",
-                m.match_id,
-                if m.won { "胜" } else { "负" },
-                m.kda,
-                m.duration_text,
-                ov,
-                tl.join(" -> ")
-            );
-        }
-        let tips = builds::build_matchup_tips(&enemies, Position::Mid, None, &item_db, |id| {
-            hero_db.hero_name(id)
-        });
-        println!("Matchup tips ({}):", tips.len());
-        for t in &tips {
-            println!("  [{}] {} - {}", t.priority, t.zh_name, t.reason);
-        }
-    }
-
-    #[test]
-    #[ignore = "verifies local VPK Arcana/Persona extraction, GSI install, and 10/10 real match accuracy"]
-    fn test_vpk_arcana_and_real_match_10_of_10() {
-        let db = HeroDb::load_from_cache();
-        let sum =
-            vpk::ensure_vpk_portraits_extracted(&db, true).expect("VPK portrait extraction failed");
-        println!(
-            "VPK extracted from {:?}: topbar={} selection={}",
-            sum.dota_dir, sum.topbar_count, sum.selection_count
-        );
-        assert!(
-            sum.topbar_count >= 170,
-            "expected >=170 topbar portraits (base + Arcana/Persona)"
-        );
-        assert!(
-            sum.selection_count >= 170,
-            "expected >=170 selection portraits"
-        );
-
-        // Verify BGRA8888 channel order on Axe alt portrait (hero 2 = Axe -> red > blue!)
-        let axe_alt_path = AppConfig::vpk_templates_dir().join("2_alt.png");
-        if axe_alt_path.exists() {
-            let im = image::open(&axe_alt_path).unwrap().to_rgba8();
-            let (mut sr, mut sb) = (0u64, 0u64);
-            for p in im.pixels() {
-                sr += p[0] as u64;
-                sb += p[2] as u64;
-            }
-            println!(
-                "BGRA sanity check (2_alt.png Axe): sum_R={} sum_B={}",
-                sr, sb
-            );
-            assert!(
-                sr > sb,
-                "Axe alt portrait should have R > B (BGRA->RGBA swap correct)"
-            );
-        }
-
-        // Verify Juggernaut Arcana, Rubick Arcana, and Pudge Persona exist in vpk_templates
-        for fname in ["8_alt1.png", "86_alt.png", "14_persona1.png"] {
-            let p = AppConfig::vpk_templates_dir().join(fname);
-            assert!(
-                p.exists(),
-                "expected extracted VPK Arcana/Persona portrait {}",
-                fname
-            );
-        }
-
-        // Install official Dota 2 GSI config
-        let (gsi_path, created) =
-            gsi::ensure_gsi_config_installed(41937).expect("GSI install failed");
-        println!(
-            "GSI config installed at {:?} (newly_created={})",
-            gsi_path, created
-        );
-
-        // Reload matcher with ALL VPK Arcana/Persona portraits!
-        let matcher = PortraitMatcher::load_all();
-        println!(
-            "Total matcher feature vectors loaded: {}",
-            matcher.template_vec_count()
-        );
-
-        // 1. REAL USER MATCH `last_draft_topbar.png` (3840x313 strip) — MUST HIT 10/10 INCLUDING JUGG ARCANA & RUBICK ARCANA!
-        let real_strip_path = AppConfig::app_data_dir()
-            .join("debug")
-            .join("last_draft_topbar.png");
-        let strip = image::open(&real_strip_path)
-            .expect("open last_draft_topbar.png")
-            .to_rgba8();
-        let cfg = AppConfig::default();
-        let strip_rect = compute_top_strip(&cfg);
-        let mut outcomes: [MatchOutcome; 10] = std::array::from_fn(|_| MatchOutcome::Empty);
-        println!("\n=== REAL MATCH last_draft_topbar.png (3840x313) ===");
-        for i in 0..5 {
-            let c = capture::crop_norm_inside_strip(&strip, cfg.radiant_portraits[i], strip_rect);
-            outcomes[i] = matcher.match_slot(
-                &c,
-                cfg.inner_crop_ratio,
-                cfg.match_threshold,
-                cfg.match_margin,
-            );
-            println!("  RAD[{}]  => {}", i, format_match(&outcomes[i], &db));
-        }
-        for i in 0..5 {
-            let c = capture::crop_norm_inside_strip(&strip, cfg.dire_portraits[i], strip_rect);
-            outcomes[5 + i] = matcher.match_slot(
-                &c,
-                cfg.inner_crop_ratio,
-                cfg.match_threshold,
-                cfg.match_margin,
-            );
-            println!("  DIRE[{}] => {}", i, format_match(&outcomes[5 + i], &db));
-        }
-        let (resolved, confs) = PortraitMatcher::resolve_10_slots(
-            &outcomes,
-            &HashSet::new(),
-            cfg.match_threshold,
-            cfg.match_margin,
-        );
-        let expected_rad = [Some(110), Some(73), Some(113), Some(56), Some(53)];
-        let expected_dire = [Some(85), Some(45), Some(137), Some(8), Some(86)];
-        println!("Resolved 10 slots: {:?}", resolved);
-        println!("Confidences: {:?}", confs);
-        assert_eq!(&resolved[0..5], &expected_rad, "RAD 5/5 mismatch!");
-        assert_eq!(
-            &resolved[5..10],
-            &expected_dire,
-            "DIRE 5/5 (including Jugg Arcana #8 & Rubick Arcana #86) mismatch!"
-        );
-
-        // 2. Verify img1 Pudge Persona (DIRE[2]: x=1403, y=36, 130x72) now matches hero #14!
-        let Some(img1_path) =
-            std::env::var_os("ROSH_TEST_SCREENSHOT_IMG1").map(std::path::PathBuf::from)
-        else {
-            eprintln!("set ROSH_TEST_SCREENSHOT_IMG1 to run this ignored test");
-            return;
-        };
-        let img1 = image::open(img1_path).expect("open img1").to_rgba8();
-        let pudge_crop = image::imageops::crop_imm(&img1, 1403, 36, 130, 72).to_image();
-        let pudge_m = matcher.match_slot(&pudge_crop, 0.04, 0.44, 0.02);
-        println!(
-            "\n=== img1 DIRE[2] Toy Butcher Pudge Persona => {} ===",
-            format_match(&pudge_m, &db)
-        );
-        match pudge_m {
-            MatchOutcome::Matched { hero_id, .. } => {
-                assert_eq!(hero_id, 14, "Expected Pudge (#14) for Toy Butcher Persona!")
-            }
-            other => panic!("Expected Matched Pudge (#14), got {:?}", other),
-        }
-
-        // 3. Verify Traditional/Simplified self-hero matching ("兽" -> 137 獸)
-        let zh_list: Vec<(u32, String)> = db
-            .heroes
-            .iter()
-            .filter_map(|(id, h)| h.zh_name.clone().map(|z| (*id, z)))
-            .collect();
-        assert_eq!(
-            ocr::match_hero_name_in_text("使用英雄 · 兽", &zh_list),
-            Some(137)
-        );
-        assert_eq!(
-            ocr::match_hero_name_in_text("使用英雄 · 獸", &zh_list),
-            Some(137)
-        );
-
-        // 4. Verify HeroGridScanner loads all selection templates & custom user grid configs
-        let gs = HeroGridScanner::load(&db);
-        assert!(
-            gs.has_templates(),
-            "HeroGridScanner should load >=80 VPK selection templates"
-        );
-        println!(
-            "HeroGridScanner ready: selection_templates={}",
-            vpk::vpk_selection_count()
-        );
-    }
-
-    fn img_stats(img: &RgbaImage) -> (f32, f32, f32) {
-        let n = (img.width() * img.height()) as f32;
-        let (mut sl, mut sl2, mut ss) = (0.0f32, 0.0f32, 0.0f32);
-        for p in img.pixels() {
-            let (r, g, b) = (
-                p[0] as f32 / 255.0,
-                p[1] as f32 / 255.0,
-                p[2] as f32 / 255.0,
-            );
-            let l = 0.299 * r + 0.587 * g + 0.114 * b;
-            let mx = r.max(g).max(b);
-            let mn = r.min(g).min(b);
-            let sat = if mx > 0.01 { (mx - mn) / mx } else { 0.0 };
-            sl += l;
-            sl2 += l * l;
-            ss += sat;
-        }
-        let ml = sl / n;
-        let std = (sl2 / n - ml * ml).max(0.0).sqrt();
-        (ml, std, ss / n)
-    }
-}
+mod integration_tests;

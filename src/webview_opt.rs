@@ -156,17 +156,14 @@ pub fn attach_resource_blocker(wv: &WebView, allow_visual_assets: Arc<AtomicBool
                     || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT
                 {
                     true
-                } else if !allow_visual_assets.load(Ordering::Relaxed)
-                    && matches!(
-                        ctx,
-                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
-                            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA
-                            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT
-                    )
-                {
-                    true
                 } else {
-                    false
+                    !allow_visual_assets.load(Ordering::Relaxed)
+                        && matches!(
+                            ctx,
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
+                                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA
+                                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT
+                        )
                 };
 
                 if should_block {

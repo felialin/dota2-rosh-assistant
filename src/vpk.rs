@@ -208,7 +208,7 @@ pub fn load_custom_hero_grids() -> Vec<CustomHeroGridConfig> {
             }
         }
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
 
     let mut out = Vec::new();
     for (_, path) in files {
@@ -376,7 +376,7 @@ pub fn ensure_vpk_portraits_extracted(
             }
         }
     }
-    short_names_desc.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    short_names_desc.sort_by_key(|alias| std::cmp::Reverse(alias.0.len()));
 
     let dir_bytes = fs::read(&dir_vpk).map_err(|e| format!("读取 pak01_dir.vpk 失败: {e}"))?;
     if dir_bytes.len() < 28 || read_u32_le(&dir_bytes, 0) != 0x55AA_1234 {
@@ -620,8 +620,8 @@ pub fn decode_vtex_c(bytes: &[u8]) -> Option<RgbaImage> {
     // Format 2 = DXT5 (BC3): 16 bytes per 4x4 block.
     // Source 2 Panorama portraits commonly encode DXT5 in Scaled YCoCg (marked in REDI metadata).
     if fmt == 2 {
-        let bw = (w + 3) / 4;
-        let bh = (h + 3) / 4;
+        let bw = w.div_ceil(4);
+        let bh = h.div_ceil(4);
         let need = (bw * bh * 16) as usize;
         if bytes.len() < pixel_start + need {
             return None;
@@ -635,8 +635,8 @@ pub fn decode_vtex_c(bytes: &[u8]) -> Option<RgbaImage> {
 
     // Format 1 = DXT1 (BC1): 8 bytes per 4x4 block.
     if fmt == 1 {
-        let bw = (w + 3) / 4;
-        let bh = (h + 3) / 4;
+        let bw = w.div_ceil(4);
+        let bh = h.div_ceil(4);
         let need = (bw * bh * 8) as usize;
         if bytes.len() < pixel_start + need {
             return None;
@@ -662,8 +662,8 @@ fn rgb565_to_rgb888(c: u16) -> [u8; 3] {
 
 fn decode_dxt5(src: &[u8], w: u32, h: u32, is_ycocg: bool) -> RgbaImage {
     let mut out = RgbaImage::new(w, h);
-    let bw = (w + 3) / 4;
-    let bh = (h + 3) / 4;
+    let bw = w.div_ceil(4);
+    let bh = h.div_ceil(4);
 
     for by in 0..bh {
         for bx in 0..bw {
@@ -744,8 +744,8 @@ fn decode_dxt5(src: &[u8], w: u32, h: u32, is_ycocg: bool) -> RgbaImage {
 
 fn decode_dxt1(src: &[u8], w: u32, h: u32) -> RgbaImage {
     let mut out = RgbaImage::new(w, h);
-    let bw = (w + 3) / 4;
-    let bh = (h + 3) / 4;
+    let bw = w.div_ceil(4);
+    let bh = h.div_ceil(4);
 
     for by in 0..bh {
         for bx in 0..bw {

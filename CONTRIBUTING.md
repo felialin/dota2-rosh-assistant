@@ -17,9 +17,17 @@
 ```powershell
 cargo fmt --all -- --check
 cargo check --locked
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
 node --check assets/stratz_bridge.js
 node --check assets/d2pt_bridge.js
+$html = Get-Content assets/hud.html -Raw
+$match = [regex]::Match($html, '<script>([\s\S]*)</script>')
+if (-not $match.Success) { throw 'HUD script block not found' }
+$temp = Join-Path $env:TEMP 'rosh-hud-script.js'
+Set-Content -Path $temp -Value $match.Groups[1].Value -Encoding utf8
+node --check $temp
+Remove-Item -LiteralPath $temp
 ```
 
 联网测试和真实截图测试依赖本机 Dota 2、外部数据源或本地截图，不属于默认 CI 门禁。需要运行时，请先阅读 README 中的测试说明。

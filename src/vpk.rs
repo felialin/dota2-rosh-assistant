@@ -1,7 +1,7 @@
 //! Read-only Dota 2 Source 2 VPK & VTEX portrait extractor + hero_grid_config.json loader.
 //! Extracts ALL official in-game top-bar hero portraits (all 128 heroes + ALL Arcana, Persona,
 //! and Alternate Style portraits) and vertical Hero Grid selection portraits straight from
-//! the user's local `pak01_dir.vpk` (100% static read-only file access, never touches game memory).
+//! the user's local `pak01_dir.vpk` as a static file without accessing game memory.
 
 use crate::config::AppConfig;
 use crate::heroes::HeroDb;

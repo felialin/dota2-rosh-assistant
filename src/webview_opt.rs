@@ -91,7 +91,7 @@ pub fn apply_memory_profile(wv: &WebView, visible: bool) {
 /// - Always blocks third-party ads/trackers/telemetry.
 /// - While `allow_visual_assets` is `false` (window hidden), blocks heavy images, fonts, media & pings
 ///   (except Cloudflare/Steam auth assets) so Chromium allocates zero decoded image/font buffers while
-///   keeping all DOM attributes (`src`, `alt`, `style`, `grayscale(1)`, scores) 100% intact!
+///   keeping DOM attributes such as `src`, `alt`, `style`, grayscale state, and scores intact.
 pub fn attach_resource_blocker(wv: &WebView, allow_visual_assets: Arc<AtomicBool>) {
     unsafe {
         let controller = wv.controller();

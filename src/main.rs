@@ -286,7 +286,7 @@ fn spawn_vision_worker(
         let mut last_scan = Instant::now() - Duration::from_secs(10);
         let mut tick_counter = 0u64;
 
-        // Install official Dota 2 GSI config and start local listener (100% VAC-safe, <0.1 MB RAM).
+        // Install the Dota 2 GSI config and start a local listener for game-state snapshots.
         if let Err(err) = gsi::ensure_gsi_config_installed(cfg.gsi_port) {
             diagnostics::warn("安装 Dota 2 GSI 配置失败", &err);
             let _ = proxy.send_event(UserEvent::LibraryUpdated {
@@ -765,7 +765,7 @@ fn run_one_scan(
     };
 
     // 1. If official Dota 2 GSI is live and explicitly says NOT in draft/strategy (main menu,
-    //    pre-game, in-game, post-game), stay 100% idle with ZERO capture, ZERO OCR, ZERO templates!
+    //    pre-game, in-game, post-game), stay idle without screen capture, OCR, or template loading.
     if !manual_scan && gsi_phase == Some(DraftPhase::NotDraft) {
         if *last_phase != DraftPhase::NotDraft || gsi_changed || gsi_in_live_match {
             let was_active = *last_phase != DraftPhase::NotDraft;
@@ -815,8 +815,8 @@ fn run_one_scan(
         return None;
     }
 
-    // 3. Phase detection: prefer 100%-exact zero-cost GSI `game_state`; only fall back to
-    //    tiny center-banner capture + lazy OCR when GSI is absent!
+    // 3. Phase detection: prefer the GSI `game_state` value, then use a small banner capture and
+    //    lazy OCR when GSI is unavailable.
     let strip_rect = compute_top_strip(cfg);
     let (phase, center_raw, strip) = if let Some(gp) = gsi_phase {
         let strip = capture::capture_primary_region(strip_rect).ok()?;

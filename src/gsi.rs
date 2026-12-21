@@ -1,6 +1,6 @@
-//! Official Valve Dota 2 Game State Integration (GSI) listener & auto-config installer.
-//! 100% official & VAC-safe: Dota 2 itself POSTs local JSON snapshots of game_state, team,
-//! own hero, and (when in CM/spectator/lobby) full draft picks & bans.
+//! Valve Dota 2 Game State Integration (GSI) listener and config installer.
+//! Dota 2 sends local JSON snapshots containing game state, team, own hero, and draft data
+//! when the current game mode provides it.
 
 use crate::config::Side;
 use crate::ocr::DraftPhase;

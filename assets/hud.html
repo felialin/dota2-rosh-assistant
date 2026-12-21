@@ -1119,7 +1119,7 @@ function renderSlots() {
       </div>
       <div class="slot-foot">
         <span class="slot-role"><span class="pos-dot pos-${pos}" style="width:6px;height:6px;margin-right:2px"></span>${POS_SHORT[pos]}</span>
-        <span class="slot-conf" style="color:${isMe ? 'var(--gold)' : 'var(--muted)'}">${h ? h.display_name.slice(0, 3) : "-"}</span>
+        <span class="slot-conf" style="color:${isMe ? 'var(--gold)' : 'var(--muted)'}">${h ? escapeHtml(h.display_name.slice(0, 3)) : "-"}</span>
       </div>
     `;
     div.title = h ? `${POS_LABELS[pos]}: ${h.display_name}${isMe ? " [我]" : ""}（点击修改）` : `${POS_LABELS[pos]}: 空（点击手动指定）`;
@@ -1197,7 +1197,7 @@ function renderBans() {
     const tip = state.grid_layout_name
       ? `已锁定网格(${state.grid_layout_name}) · 等待禁选`
       : "选人界面自动识别灰/红禁选头像";
-    list.innerHTML = `<span class="ban-empty">${tip}</span>`;
+    list.innerHTML = `<span class="ban-empty">${escapeHtml(tip)}</span>`;
     return;
   }
   bans.forEach((hid) => {
@@ -1240,8 +1240,8 @@ function renderRecs() {
 
     box.innerHTML = `
       <div class="rec-sec-hdr">
-        <span class="pos-tag"><span class="pos-dot pos-${sec.pos}"></span>${POS_LABELS[sec.pos]} 推荐</span>
-        <span style="font-size:10px;color:var(--muted);font-weight:400">${pickedHero ? "已选: " + pickedHero.display_name : "Pos " + sec.pos}</span>
+        <span class="pos-tag"><span class="pos-dot pos-${sec.pos}"></span>${escapeHtml(POS_LABELS[sec.pos])} 推荐</span>
+        <span style="font-size:10px;color:var(--muted);font-weight:400">${pickedHero ? "已选: " + escapeHtml(pickedHero.display_name) : "Pos " + sec.pos}</span>
       </div>
     `;
 
@@ -1293,10 +1293,10 @@ function renderRecs() {
         <div class="rec-rank">${idx + 1}</div>
         <img class="rec-img" src="${safeUrl(it.imgUrl) || heroImgUrl(h)}" data-fallback="${safeUrl(h && h.steam_img_url)}" alt="${escapeHtml(name)}" loading="lazy" decoding="async" />
         <div class="rec-name-col">
-          <div class="rec-name">${name}${!it.qualified ? ' <span style="font-size:9px;color:var(--dim)">[冷门]</span>' : ''}</div>
+          <div class="rec-name">${escapeHtml(name)}${!it.qualified ? ' <span style="font-size:9px;color:var(--dim)">[冷门]</span>' : ''}</div>
           <div class="rec-bar-bg"><div class="rec-bar" style="width:${barPct}%;background:${barColor}"></div></div>
         </div>
-        <div class="rec-score ${scoreColorClass(sc)}">${it.scoreText || "-"}</div>
+        <div class="rec-score ${scoreColorClass(sc)}">${escapeHtml(it.scoreText || "-")}</div>
         <button class="fav-btn ${fav ? 'on' : ''}" title="星标常用英雄">${fav ? '★' : '☆'}</button>
       `;
       row.querySelector(".fav-btn").onclick = (ev) => {
@@ -1428,7 +1428,7 @@ function renderBuilds() {
   const heroCur = adv && adv.hero_id ? heroById(adv.hero_id) : null;
   switcher.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-bottom:4px">
-      <strong style="font-size:11px">${heroCur ? `${heroCur.display_name} · ${POS_LABELS[adv.position]}` : "等待 10 人选齐后自动生成"}</strong>
+      <strong style="font-size:11px">${heroCur ? `${escapeHtml(heroCur.display_name)} · ${escapeHtml(POS_LABELS[adv.position])}` : "等待 10 人选齐后自动生成"}</strong>
       <span class="build-sub">${aCount}/5 我方 · ${eCount}/5 敌方</span>
     </div>
     <div class="role-pills" id="buildRoleSwitch"></div>
@@ -1468,15 +1468,15 @@ function renderBuilds() {
     const statusSub = adv.loading_vs
       ? "正在融合胜局样本..."
       : (plan.data_source_note || "本局最高胜率方案");
-    pCard.innerHTML = `<div class="build-card-hdr"><span style="color:var(--gold)">★ 本局最高胜率出装（1→6）</span><span class="build-sub">${statusSub}</span></div>`;
+    pCard.innerHTML = `<div class="build-card-hdr"><span style="color:var(--gold)">★ 本局最高胜率出装（1→6）</span><span class="build-sub">${escapeHtml(statusSub)}</span></div>`;
 
     const metaRow = document.createElement("div");
     metaRow.className = "plan-meta";
     if (plan.lane_matchup_label) {
-      metaRow.innerHTML += `<span class="plan-pill lane">${plan.lane_matchup_label}</span>`;
+      metaRow.innerHTML += `<span class="plan-pill lane">${escapeHtml(plan.lane_matchup_label)}</span>`;
     }
     (plan.threat_tags || []).forEach((tg) => {
-      metaRow.innerHTML += `<span class="plan-pill threat">${tg}</span>`;
+      metaRow.innerHTML += `<span class="plan-pill threat">${escapeHtml(tg)}</span>`;
     });
     pCard.appendChild(metaRow);
 
@@ -1485,14 +1485,14 @@ function renderBuilds() {
     laneBox.className = "lane-box";
     const laneIcos = (plan.lane_items || []).map((it) => {
       const d = itemDisplay(it.slug, it.zh_name, it.icon_url);
-      return `<img class="item-ico" style="width:24px;height:18px" src="${d.icon}" title="${d.name}" />`;
+      return `<img class="item-ico" style="width:24px;height:18px" src="${d.icon}" title="${escapeHtml(d.name)}" />`;
     }).join("");
     laneBox.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:3px">
         <span style="font-size:10px;font-weight:700;color:var(--cyan)">0–10m 对线期</span>
         <div class="item-icons">${laneIcos}</div>
       </div>
-      ${(plan.lane_tips || []).map((t) => `<div style="font-size:9.5px;color:var(--txt);line-height:1.35">• ${t}</div>`).join("")}
+      ${(plan.lane_tips || []).map((t) => `<div style="font-size:9.5px;color:var(--txt);line-height:1.35">• ${escapeHtml(t)}</div>`).join("")}
     `;
     pCard.appendChild(laneBox);
 
@@ -1503,7 +1503,7 @@ function renderBuilds() {
         const cls = st.tag === "提前" ? "rush" : st.tag === "对策" ? "counter" : st.tag === "替换" ? "replace" : st.tag === "后期" ? "late" : "";
         const tagTxt = st.replaces ? `替·${st.replaces}` : st.tag;
         const wrHtml = st.wr_lift_text
-          ? `<span class="wr-pill ${st.wr_lift_text.startsWith("-") ? "neg" : ""}">${st.wr_lift_text}</span>`
+          ? `<span class="wr-pill ${st.wr_lift_text.startsWith("-") ? "neg" : ""}">${escapeHtml(st.wr_lift_text)}</span>`
           : "";
         const row = document.createElement("div");
         row.className = "plan-step " + cls;
@@ -1512,12 +1512,12 @@ function renderBuilds() {
           <img class="item-ico" style="width:32px;height:24px" src="${disp.icon}" data-fallback="${safeUrl(st.icon_url)}" />
           <div style="min-width:0">
             <div style="font-size:10.5px;font-weight:700;display:flex;align-items:center;flex-wrap:wrap">
-              <span>${disp.name}</span>
-              <span class="step-tag ${cls}">${tagTxt}</span>${wrHtml}
+              <span>${escapeHtml(disp.name)}</span>
+              <span class="step-tag ${cls}">${escapeHtml(tagTxt)}</span>${wrHtml}
             </div>
-            <div style="font-size:9px;color:var(--muted);line-height:1.3;margin-top:1px">${st.reason || ""}</div>
+            <div style="font-size:9px;color:var(--muted);line-height:1.3;margin-top:1px">${escapeHtml(st.reason || "")}</div>
           </div>
-          <span style="font-size:10px;color:var(--cyan);font-weight:700;white-space:nowrap">${st.target_min}</span>
+          <span style="font-size:10px;color:var(--cyan);font-weight:700;white-space:nowrap">${escapeHtml(st.target_min)}</span>
         `;
         pCard.appendChild(row);
       });
@@ -1550,7 +1550,7 @@ function renderBuilds() {
         const sub = x.pick_rate || "";
         return `<div style="display:flex;flex-direction:column;align-items:center;width:48px" title="${escapeHtml(d.name)} ${escapeHtml(x.pick_rate)} ${escapeHtml(x.win_rate)}"><img class="item-ico" style="width:28px;height:21px" src="${d.icon}" data-fallback="${safeUrl(x.icon_url)}" /><span style="font-size:8px;color:var(--muted);max-width:48px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(d.name)}</span>${sub ? `<span style="font-size:7.5px;color:var(--cyan)">${escapeHtml(sub)}</span>` : ""}</div>`;
       }).join("");
-      row.innerHTML = `<span style="font-size:9.5px;color:var(--emerald);font-weight:700;min-width:26px">${tLbl}</span><div class="item-icons" style="flex:1">${icons}</div>`;
+      row.innerHTML = `<span style="font-size:9.5px;color:var(--emerald);font-weight:700;min-width:26px">${escapeHtml(tLbl)}</span><div class="item-icons" style="flex:1">${icons}</div>`;
       ntCard.appendChild(row);
     });
     pane.appendChild(ntCard);
@@ -1576,8 +1576,8 @@ function renderBuilds() {
       r.innerHTML = `
         <img class="item-ico" style="width:32px;height:24px" src="${disp.icon}" />
         <div style="min-width:0">
-          <div style="font-size:10.5px;font-weight:700"><span class="tip-badge hi">${deltaTxt}</span>${disp.name} <span style="font-weight:400;font-size:9px;color:var(--cyan)">常规 ${Math.round(sv.base_buy_pct)}% → 胜局 ${Math.round(sv.weighted_vs_pct)}%${resTxt}</span></div>
-          <div style="font-size:9px;color:var(--muted);margin-top:1px">${(sv.drivers || []).join(" · ")}</div>
+          <div style="font-size:10.5px;font-weight:700"><span class="tip-badge hi">${escapeHtml(deltaTxt)}</span>${escapeHtml(disp.name)} <span style="font-weight:400;font-size:9px;color:var(--cyan)">常规 ${Math.round(sv.base_buy_pct)}% → 胜局 ${Math.round(sv.weighted_vs_pct)}%${escapeHtml(resTxt)}</span></div>
+          <div style="font-size:9px;color:var(--muted);margin-top:1px">${escapeHtml((sv.drivers || []).join(" · "))}</div>
         </div>
       `;
       vsCard.appendChild(r);
@@ -1587,7 +1587,7 @@ function renderBuilds() {
 
   const progCard = document.createElement("div");
   progCard.className = "build-card";
-  progCard.innerHTML = `<div class="build-card-hdr"><span>常规核心→后期路线</span><span class="build-sub">${adv.loading_d2pt ? "D2PT 加载中..." : (d2pt ? `${d2pt.summary || "D2PT"}` : (adv.d2pt_error || "暂无 D2PT 数据"))}</span></div>`;
+  progCard.innerHTML = `<div class="build-card-hdr"><span>常规核心→后期路线</span><span class="build-sub">${escapeHtml(adv.loading_d2pt ? "D2PT 加载中..." : (d2pt ? `${d2pt.summary || "D2PT"}` : (adv.d2pt_error || "暂无 D2PT 数据")))}</span></div>`;
   if (d2pt && d2pt.progression && d2pt.progression.length > 0) {
     const flow = document.createElement("div");
     flow.className = "prog-flow";
@@ -1631,7 +1631,7 @@ function renderBuilds() {
         const d = itemDisplay(x.slug, x.name, x.icon_url);
         return `<div style="display:flex;flex-direction:column;align-items:center;width:44px" title="${escapeHtml(d.name)}"><img class="item-ico" style="width:32px;height:24px" src="${d.icon}" data-fallback="${safeUrl(x.icon_url)}" /><span style="font-size:8px;color:var(--muted);max-width:44px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(d.name)}</span></div>`;
       }).join("");
-      row.innerHTML = `<span style="font-size:9.5px;color:var(--gold);font-weight:700;min-width:42px">${labelZh}</span><div class="item-icons" style="flex:1">${icons}</div>`;
+      row.innerHTML = `<span style="font-size:9.5px;color:var(--gold);font-weight:700;min-width:42px">${escapeHtml(labelZh)}</span><div class="item-icons" style="flex:1">${icons}</div>`;
       lgCard.appendChild(row);
     });
     moreBody.appendChild(lgCard);
@@ -1648,7 +1648,7 @@ function renderBuilds() {
         const d = itemDisplay(x.slug, x.name, x.icon_url);
         return `<img class="item-ico" src="${d.icon}" data-fallback="${safeUrl(x.icon_url)}" title="${escapeHtml(d.name)}" />`;
       }).join("");
-      row.innerHTML = `<div class="item-icons">${icons}</div><div style="font-size:9.5px;color:var(--muted);text-align:right;white-space:nowrap">${sb.win_rate || ""} ${sb.matches ? `<br>${sb.matches.replace(/matches/i, "场")}` : ""}</div>`;
+      row.innerHTML = `<div class="item-icons">${icons}</div><div style="font-size:9.5px;color:var(--muted);text-align:right;white-space:nowrap">${escapeHtml(sb.win_rate || "")} ${sb.matches ? `<br>${escapeHtml(sb.matches.replace(/matches/i, "场"))}` : ""}</div>`;
       stCard.appendChild(row);
     });
     moreBody.appendChild(stCard);
@@ -1665,8 +1665,8 @@ function renderBuilds() {
       r.innerHTML = `
         <img class="item-ico" style="width:32px;height:24px" src="${disp.icon}" />
         <div style="min-width:0">
-          <div style="font-size:10.5px;font-weight:700"><span class="tip-badge ${tip.priority === '高' ? 'hi' : ''}">${tip.priority}</span>${disp.name} <span style="font-weight:400;font-size:9px;color:var(--cyan)">${tip.d2pt_hint}</span></div>
-          <div style="font-size:9.5px;color:var(--muted);margin-top:1px">${tip.reason}</div>
+          <div style="font-size:10.5px;font-weight:700"><span class="tip-badge ${tip.priority === '高' ? 'hi' : ''}">${escapeHtml(tip.priority)}</span>${escapeHtml(disp.name)} <span style="font-weight:400;font-size:9px;color:var(--cyan)">${escapeHtml(tip.d2pt_hint)}</span></div>
+          <div style="font-size:9.5px;color:var(--muted);margin-top:1px">${escapeHtml(tip.reason)}</div>
         </div>
       `;
       tipCard.appendChild(r);
@@ -1689,10 +1689,10 @@ function renderBuilds() {
       r.title = `${disp.name} · ${s.buy_rate} · ${s.avg_time} ${s.time_range || ""} · 胜率差 ${s.lift}`;
       r.innerHTML = `
         <img class="item-ico" style="width:26px;height:19px" src="${disp.icon}" data-fallback="${safeUrl(s.icon_url)}" />
-        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${disp.name}</span>
-        <span style="text-align:right;color:var(--muted)">${s.buy_rate}</span>
-        <span style="text-align:center;color:var(--cyan)">${s.avg_time}</span>
-        <span style="text-align:right;color:${liftColor};font-weight:600">${s.lift}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(disp.name)}</span>
+        <span style="text-align:right;color:var(--muted)">${escapeHtml(s.buy_rate)}</span>
+        <span style="text-align:center;color:var(--cyan)">${escapeHtml(s.avg_time)}</span>
+        <span style="text-align:right;color:${liftColor};font-weight:600">${escapeHtml(s.lift)}</span>
       `;
       tbl.appendChild(r);
     });
@@ -1715,18 +1715,18 @@ function renderBuilds() {
       const finalHtml = (m.final_items && m.final_items.length > 0)
         ? `<div style="display:flex;align-items:center;gap:3px;margin-bottom:4px;flex-wrap:wrap"><span style="font-size:9px;color:var(--gold);margin-right:2px">终局栏:</span>${m.final_items.map((it) => {
             const d = itemDisplay(it.slug, it.zh_name, it.icon_url);
-            return `<img class="item-ico" style="width:24px;height:18px" src="${d.icon}" title="${d.name}" />`;
+            return `<img class="item-ico" style="width:24px;height:18px" src="${d.icon}" title="${escapeHtml(d.name)}" />`;
           }).join("")}</div>`
         : "";
       mc.innerHTML = `
         <div class="match-hdr">
-          <span><strong style="color:${m.won ? 'var(--emerald)' : 'var(--rose)'}">${m.won ? "胜" : "负"}</strong> · ${m.kda} · ${m.duration_text}</span>
-          <span style="color:var(--amber);font-size:9px">${ovNames ? `曾对抗: ${ovNames}` : `局 #${m.match_id}`}</span>
+          <span><strong style="color:${m.won ? 'var(--emerald)' : 'var(--rose)'}">${m.won ? "胜" : "负"}</strong> · ${escapeHtml(m.kda)} · ${escapeHtml(m.duration_text)}</span>
+          <span style="color:var(--amber);font-size:9px">${ovNames ? `曾对抗: ${escapeHtml(ovNames)}` : `局 #${escapeHtml(m.match_id)}`}</span>
         </div>
         ${finalHtml}
         <div class="match-tl">${(m.timeline || []).map((it) => {
           const d = itemDisplay(it.slug, it.zh_name, it.icon_url);
-          return `<span class="tl-pill" title="${d.name} (${it.time_text})"><img src="${d.icon}" />${it.time_text}</span>`;
+          return `<span class="tl-pill" title="${escapeHtml(d.name)} (${escapeHtml(it.time_text)})"><img src="${d.icon}" />${escapeHtml(it.time_text)}</span>`;
         }).join("")}</div>
       `;
       mCard.appendChild(mc);

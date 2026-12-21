@@ -1,0 +1,99 @@
+# R.O.S.H. 选人助手（Rust + WebView2）
+
+这是一个面向 Windows 的开源 Dota 2 选人辅助工具。项目使用 Rust、Windows OCR、屏幕捕获和 WebView2，运行时不会注入 Dota 2 进程，也不读取游戏内存。
+
+## 开源说明
+
+项目采用 [MIT License](LICENSE)。提交问题或改进建议时，请附上 Windows 版本、Dota 2 分辨率、应用诊断日志中的相关时间段，以及能复现问题的步骤。诊断日志位于 `%LOCALAPPDATA%\dota2rosh\dota2-rosh-assistant\data\diagnostics.log`，日志不会主动上传。
+
+## 运行要求
+
+- Windows 10 或 Windows 11
+- 已安装 Dota 2 和 Microsoft Edge WebView2 Runtime
+- 16:9 单屏无边框窗口模式
+- 简体中文界面用于角色 OCR。英雄识别和推荐仍可在部分其他语言设置下运行，但角色 OCR 的准确率会下降。
+
+应用只捕获主屏幕。多屏和跨屏选人识别需要后续增加显示器选择与坐标映射，目前不应把窗口拖到另一块屏幕后期待相同的识别结果。
+
+自动识别 Dota 2 简体中文选人界面（天梯定位匹配）的双方已选英雄与我方位置（优势路 / 中路 / 劣势路 / 辅助 / 纯辅助），对敌方英雄进行全局分路推断，并自动同步填入 `https://stratz.com/rosh/analysis?bracketIds=DIVINE`（默认**超凡**段位），在单屏置顶精简浮窗里实时给出**中路为主 / 优势路为主**的 STRATZ 官方 TrueSynergy 推荐分值。
+
+## 主要功能
+
+- **零 Token / 官方一致分值**：通过内嵌 WebView2 驱动真实 `https://stratz.com/rosh/analysis?bracketIds=DIVINE`，选人同步为纯客户端 DOM 操作（选人过程 0 额外网络请求），推荐分值与网页 100% 一致。
+- **我方位置自动 OCR**：调用 Windows 内置 `Windows.Media.Ocr`（`zh-Hans-CN`）识别我方头像下方的 `优势路 / 中路 / 劣势路 / 辅助 / 纯辅助` 文字，并支持“4 缺 1”唯一性推导以及自动判断我方处于天辉还是夜魇。
+- **敌方分路全局推断**：联合 **STRATZ 超凡实时位置门槛（非灰显）** + **OpenDota 历史分路占比（本地缓存）** + **英雄定位标签**，枚举全部 $P(5, k) \le 120$ 排列求全局最优分配，并显示置信度与备选分路。支持**右键两个敌方格互换位置**、**左键锁定/手动修改**。
+- **饰品 / 至宝 / 身心容错**：内置多特征 ZNCC（RGB + 灰度 + 小范围位移微调）匹配；若遇特殊饰品头像漏识，在浮窗点击对应格手动修正后可一键 **“记住当前头像”**，永久加入自定义模板库。
+- **可视化框选校准（F10）**：归一化比例 `[0, 1]` 适配 1080p / 2K / 4K（已默认开启 Per-Monitor DPI v2 感知），支持加载历史选人截图离线测试、**均匀分布中间 3 框**、**天辉镜像到夜魇**、实时预览识别结果与置信差值 `Δ`。
+- **官方中文英雄库**：自动从 OpenDota 拉取英雄元数据、从 Valve 官方公开源拉取简体中文译名、从 Steam/STRATZ CDN 并发缓存全部英雄横向头像。
+
+## 快捷键
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `F8` | 暂停 / 恢复自动识屏监控 |
+| `F9` | 显示 / 隐藏内嵌 STRATZ 网页窗口（首次建议打开切一次 `文A → 汉语`，Cookie 持久化） |
+| `F10` | 打开可视化框选校准窗口 |
+| `F11` | 立即手动扫描屏幕一次 |
+
+## 推荐启动与校准流程
+
+1. 确保 Dota 2 设置为 **无边框窗口**（16:9，如 3840×2160 / 2560×1440 / 1920×1080），简体中文界面。
+2. 运行编译好的 `target/release/dota2-rosh-assistant.exe`。
+3. 首次进入选人界面后按 `F10` 打开框选校准：
+   - 对齐天辉第 1 个与第 5 个头像框 → 点击 **“均匀分布天辉”** → 点击 **“天辉镜像到夜魇”**；
+   - 微调下方虚线位置文字框覆盖 `优势路 / 中路 / 劣势路 / 辅助 / 纯辅助`；
+   - 点击 **“测试识别”** 确认每个框下方的英雄名、置信度与位置文字均正确；
+   - 点击 **“保存并生效”**。
+4. 可按 `F9` 打开 STRATZ 窗口确认当前为 **超凡 (`DIVINE`)** 段位（默认自动打开 `?bracketIds=DIVINE`）；点击“重置”按钮会清空所有英雄并**保持超凡段位**。
+
+## 开发与构建命令
+
+```powershell
+# 运行单元测试（离线）
+cargo test
+
+# 运行联网端到端冒烟测试（验证 OpenDota + Valve 中文源 + 头像下载 + 匹配 + WinRT OCR + 推断求解器）
+cargo test -- --ignored --nocapture
+
+# 构建发布版可执行文件
+cargo build --release
+```
+
+### 运行联网测试
+
+联网测试会访问 OpenDota、Valve 数据源以及 D2PT 页面。它们依赖外部服务状态，适合手动验证，不建议放进 CI 的强制门禁。
+
+```powershell
+cargo test
+cargo test -- --ignored --nocapture
+```
+
+需要本地截图的忽略测试不再包含开发者机器路径。运行前通过环境变量提供截图文件：
+
+```powershell
+$env:ROSH_TEST_SCREENSHOT_IMG1 = "C:\screenshots\img1.jpg"
+$env:ROSH_TEST_SCREENSHOT_IMG2 = "C:\screenshots\img2.jpg"
+$env:ROSH_TEST_SCREENSHOT_INGAME = "C:\screenshots\ingame.jpg"
+$env:ROSH_TEST_SCREENSHOT_BOT = "C:\screenshots\bot.jpg"
+```
+
+## 数据与隐私
+
+- 配置、缓存、WebView2 Cookie 和诊断日志都保存在本机 `%LOCALAPPDATA%` 下。
+- 运行时会向 OpenDota、Valve 数据源、Steam CDN、STRATZ 和 D2PT 请求公开数据。
+- STRATZ 与 D2PT 页面通过 WebView2 加载。登录 Cookie 由 WebView2 资料目录保存，应用不会把 Cookie 写入项目目录或上传到第三方。
+- 诊断日志只记录错误、状态和扫描耗时。调试截图保存在本机 debug 目录，并被 Git 忽略。
+
+## 故障排查
+
+- HUD 显示 `GSI错误` 时，先确认 Dota 2 目录可写，再检查诊断日志中的端口或配置错误。应用会把官方 GSI 配置写入 `cfg/gamestate_integration/gamestate_integration_rosh.cfg`。
+- STRATZ 显示需要验证时，按 `F9` 打开网页窗口完成验证，再点击刷新。
+- 英雄识别不稳定时，按 `F10` 重新校准头像和角色文字框。校准文件保存在本机配置目录，不会写回仓库。
+
+## 数据与配置目录
+
+- 配置文件：`%LOCALAPPDATA%\dota2rosh\dota2-rosh-assistant\data\config.json`
+- 英雄库/分路缓存：`%LOCALAPPDATA%\dota2rosh\dota2-rosh-assistant\data\cache\`
+- 官方头像模板：`%LOCALAPPDATA%\dota2rosh\dota2-rosh-assistant\data\templates\`
+- 自定义饰品模板：`%LOCALAPPDATA%\dota2rosh\dota2-rosh-assistant\data\custom_templates\`
+- WebView2 持久化目录：`%LOCALAPPDATA%\dota2rosh\dota2-rosh-assistant\data\webview_profile\`

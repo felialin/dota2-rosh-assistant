@@ -1,0 +1,27 @@
+# Rust build output
+/target/
+
+# Local runtime data and diagnostics
+/data/
+*.log
+*.bak
+*.tmp
+
+# Local screenshots and debug captures
+/debug/
+last_draft_topbar.png
+last_picking_grid.png
+*.png.tmp
+
+# IDE and OS files
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
+
+# Local environment files
+.env
+.env.*
+!.env.example

@@ -249,7 +249,7 @@ fn capture_primary_pixels_scaled(
         }
 
         // Convert BGRA -> RGBA (force alpha 255)
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             px[3] = 255;
         }

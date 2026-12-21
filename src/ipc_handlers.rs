@@ -473,9 +473,9 @@ pub(crate) fn handle_hud_ipc(
             if let (Some(p), true) = (Position::from_pos_id(pos), hid > 0) {
                 if side == "ally" {
                     // Remove duplicate if already placed in another ally slot
-                    for i in 0..5 {
-                        if state.manual_ally_slots[i] == Some(hid) {
-                            state.manual_ally_slots[i] = None;
+                    for slot in &mut state.manual_ally_slots {
+                        if *slot == Some(hid) {
+                            *slot = None;
                         }
                     }
                     state.manual_ally_cleared[p.index()] = false;

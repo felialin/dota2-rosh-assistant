@@ -114,7 +114,7 @@ impl FeatureVec {
                 rgb_sum += (r + g + b) * w;
             }
         } else {
-            for px in raw.chunks_exact(4) {
+            for px in raw.as_chunks::<4>().0 {
                 let r = px[0] as f32;
                 let g = px[1] as f32;
                 let b = px[2] as f32;

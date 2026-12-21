@@ -582,13 +582,11 @@ pub fn decode_vtex_c(bytes: &[u8]) -> Option<RgbaImage> {
     if fmt == 16 || fmt == 18 || bytes[pixel_start..].starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
         let slice = if bytes[pixel_start..].starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
             &bytes[pixel_start..]
-        } else if let Some(rel) = bytes[dp..]
-            .windows(4)
-            .position(|w| w == [0x89, 0x50, 0x4E, 0x47])
-        {
-            &bytes[dp + rel..]
         } else {
-            return None;
+            let rel = bytes[dp..]
+                .windows(4)
+                .position(|w| w == [0x89, 0x50, 0x4E, 0x47])?;
+            &bytes[dp + rel..]
         };
         return image::load_from_memory(slice).ok().map(|im| im.to_rgba8());
     }

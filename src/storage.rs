@@ -1,6 +1,6 @@
 //! Small, same-directory atomic file writes used by configuration and caches.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,10 +93,6 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn sync_existing_file(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
 /// Writes bytes through a temporary sibling and replaces the target atomically.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_inner(path, bytes, false)
@@ -115,20 +111,14 @@ fn atomic_write_inner(path: &Path, bytes: &[u8], keep_backup: bool) -> io::Resul
 
     if keep_backup && path.is_file() {
         let backup = backup_path(path);
-        let backup_temp = match unique_temp_path(&backup) {
-            Ok(path) => path,
+        let previous = match fs::read(path) {
+            Ok(bytes) => bytes,
             Err(err) => {
                 let _ = fs::remove_file(&temp_path);
                 return Err(err);
             }
         };
-        let backup_result = (|| {
-            fs::copy(path, &backup_temp)?;
-            sync_existing_file(&backup_temp)?;
-            replace_file(&backup_temp, &backup)
-        })();
-        if let Err(err) = backup_result {
-            let _ = fs::remove_file(&backup_temp);
+        if let Err(err) = atomic_write(&backup, &previous) {
             let _ = fs::remove_file(&temp_path);
             return Err(err);
         }

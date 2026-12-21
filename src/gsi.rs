@@ -111,6 +111,7 @@ pub fn spawn_gsi_listener<F>(
     port: u16,
     npc_to_id: HashMap<String, u32>,
     on_phase_change: F,
+    on_error: impl Fn(String) + Send + 'static,
 ) -> SharedGsi
 where
     F: Fn(DraftPhase) + Send + 'static,
@@ -127,6 +128,7 @@ where
                     snap.listener_error = Some(format!("无法监听 GSI 端口 {port}: {err}"));
                     snap.last_seen = Some(Instant::now());
                 }
+                on_error(format!("无法监听 GSI 端口 {port}: {err}"));
                 return;
             }
         };

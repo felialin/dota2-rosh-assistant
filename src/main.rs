@@ -154,6 +154,7 @@ enum UserEvent {
         phase: DraftPhase,
         in_live_match: bool,
     },
+    GsiError(String),
     LibraryUpdated {
         heroes: usize,
         templates: usize,
@@ -190,6 +191,7 @@ enum WorkerCmd {
     ForceSleep,
     GsiWake,
     RefreshLibrary(bool),
+    ApplyLibrary(HeroDb),
     FetchLaneRole(u32),
     FetchMatchupBuilds {
         request_id: u64,
@@ -261,6 +263,7 @@ fn spawn_vision_worker(
 ) -> Sender<WorkerCmd> {
     let (tx, rx): (Sender<WorkerCmd>, Receiver<WorkerCmd>) = mpsc::channel();
     let gsi_tx = tx.clone();
+    let worker_command_tx = tx.clone();
     thread::spawn(move || {
         let mut cfg = initial_cfg;
         let mut monitoring = true;
@@ -291,13 +294,21 @@ fn spawn_vision_worker(
             .map(|h| (h.npc_name.clone(), h.id))
             .collect();
         let gsi_proxy = proxy.clone();
-        let shared_gsi = gsi::spawn_gsi_listener(cfg.gsi_port, npc_to_id, move |phase| {
-            let _ = gsi_tx.send(WorkerCmd::GsiWake);
-            let _ = gsi_proxy.send_event(UserEvent::GsiPhaseChanged {
-                phase,
-                in_live_match: false,
-            });
-        });
+        let gsi_error_proxy = proxy.clone();
+        let shared_gsi = gsi::spawn_gsi_listener(
+            cfg.gsi_port,
+            npc_to_id,
+            move |phase| {
+                let _ = gsi_tx.send(WorkerCmd::GsiWake);
+                let _ = gsi_proxy.send_event(UserEvent::GsiPhaseChanged {
+                    phase,
+                    in_live_match: false,
+                });
+            },
+            move |error| {
+                let _ = gsi_error_proxy.send_event(UserEvent::GsiError(error));
+            },
+        );
 
         // One-time lightweight startup check: only hit network / VPK if cache is missing or stale.
         let need_zh = worker_db
@@ -463,42 +474,51 @@ fn spawn_vision_worker(
                         }
                     }
                     WorkerCmd::RefreshLibrary(force) => {
-                        let meta_res = worker_db.refresh_from_opendota(force);
-                        let items = worker_items.get_or_insert_with(ItemDb::load_from_cache);
-                        if items.refresh_from_valve(force).is_ok() {
-                            let _ = proxy.send_event(UserEvent::ItemsUpdated(items.clone()));
-                        }
-                        let (ok, failed) = worker_db.download_missing_templates(force, |_, _| {});
-                        let vpk_res = vpk::ensure_vpk_portraits_extracted(&worker_db, true);
+                        let mut db = worker_db.clone();
+                        let event_proxy = proxy.clone();
+                        let worker_tx = worker_command_tx.clone();
+                        thread::spawn(move || {
+                            let meta_res = db.refresh_from_opendota(force);
+                            let mut items = ItemDb::load_from_cache();
+                            if items.refresh_from_valve(force).is_ok() {
+                                let _ = event_proxy.send_event(UserEvent::ItemsUpdated(items));
+                            }
+                            let (ok, failed) = db.download_missing_templates(force, |_, _| {});
+                            let vpk_res = vpk::ensure_vpk_portraits_extracted(&db, true);
+                            let vpk_cnt = vpk_res.as_ref().map(|s| s.topbar_count).unwrap_or(0);
+                            let status = match meta_res {
+                                Ok(n) => format!(
+                                    "库已更新：{} 英雄 / VPK至宝 {} / 常规 {} (新增 {}, 失败 {})",
+                                    n,
+                                    vpk_cnt,
+                                    db.template_count(),
+                                    ok,
+                                    failed
+                                ),
+                                Err(e) => e,
+                            };
+                            let _ = event_proxy.send_event(UserEvent::LibraryUpdated {
+                                heroes: db.heroes.len(),
+                                templates: db.template_count() + vpk::vpk_topbar_count(),
+                                status,
+                                db: Some(db.clone()),
+                            });
+                            let _ = worker_tx.send(WorkerCmd::ApplyLibrary(db));
+                        });
+                    }
+                    WorkerCmd::ApplyLibrary(new_db) => {
+                        worker_db = new_db;
+                        zh_heroes = worker_db
+                            .heroes
+                            .iter()
+                            .filter_map(|(id, h)| h.zh_name.clone().map(|z| (*id, z)))
+                            .collect();
                         if let Some(m) = matcher.as_mut() {
                             m.reload();
                         }
                         if let Some(gs) = grid_scanner.as_mut() {
                             gs.reload(&worker_db);
                         }
-                        let vpk_cnt = vpk_res.as_ref().map(|s| s.topbar_count).unwrap_or(0);
-                        let status = match meta_res {
-                            Ok(n) => format!(
-                                "库已更新：{} 英雄 / VPK至宝 {} / 常规 {} (新增 {}, 失败 {})",
-                                n,
-                                vpk_cnt,
-                                worker_db.template_count(),
-                                ok,
-                                failed
-                            ),
-                            Err(e) => e,
-                        };
-                        zh_heroes = worker_db
-                            .heroes
-                            .iter()
-                            .filter_map(|(id, h)| h.zh_name.clone().map(|z| (*id, z)))
-                            .collect();
-                        let _ = proxy.send_event(UserEvent::LibraryUpdated {
-                            heroes: worker_db.heroes.len(),
-                            templates: worker_db.template_count() + vpk::vpk_topbar_count(),
-                            status,
-                            db: Some(worker_db.clone()),
-                        });
                         if last_phase == DraftPhase::NotDraft {
                             unload_worker_heavy_resources(
                                 &mut matcher,
@@ -2653,6 +2673,12 @@ fn main() {
                         }
                     }
                 }
+                UserEvent::GsiError(error) => {
+                    state.gsi_active = false;
+                    state.gsi_error = Some(error.clone());
+                    state.status_message = format!("GSI 未连接 · {error}");
+                    state.push_hud(&mut host);
+                }
                 UserEvent::LibraryUpdated {
                     heroes,
                     templates,
@@ -3319,17 +3345,18 @@ fn handle_stratz_ipc(
 
             if !was_ready {
                 state.status_message = format!("STRATZ 已就绪 · {} 段位", state.stratz_bracket);
-                if state.stratz_bracket != state.config.bracket_id {
-                    if let Some(s) = &host.stratz {
-                        let script = format!(
-                            "window.__roshBridge && window.__roshBridge.ensureBracket({});",
-                            serde_json::json!(state.config.bracket_id)
-                        );
-                        let _ = s.webview.evaluate_script(&script);
-                    }
-                } else {
-                    state.sync_stratz_if_changed(host, false);
+            }
+            if state.stratz_bracket != state.config.bracket_id {
+                state.last_sync_sig.clear();
+                if let Some(s) = &host.stratz {
+                    let script = format!(
+                        "window.__roshBridge && window.__roshBridge.ensureBracket({});",
+                        serde_json::json!(state.config.bracket_id)
+                    );
+                    let _ = s.webview.evaluate_script(&script);
                 }
+            } else {
+                state.sync_stratz_if_changed(host, false);
             }
             state.push_hud(host);
         }

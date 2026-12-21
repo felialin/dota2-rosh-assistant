@@ -6,6 +6,8 @@
 
 项目采用 [MIT License](LICENSE)。提交问题或改进建议时，请附上 Windows 版本、Dota 2 分辨率、应用诊断日志中的相关时间段，以及能复现问题的步骤。诊断日志位于 `%LOCALAPPDATA%\dota2rosh\dota2-rosh-assistant\data\diagnostics.log`，日志不会主动上传。
 
+贡献前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题请按照 [SECURITY.md](SECURITY.md) 的说明私下报告，不要在公开 Issue 中上传 Cookie、令牌或未清理的运行数据。
+
 ## 运行要求
 
 - Windows 10 或 Windows 11

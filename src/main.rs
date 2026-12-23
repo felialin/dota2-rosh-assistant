@@ -4,14 +4,29 @@ mod builds;
 mod capture;
 mod config;
 mod diagnostics;
+#[allow(dead_code)]
+mod enemy_items;
+mod farm_graph;
+mod farm_planner;
+mod farm_state;
 mod grid_scanner;
 mod gsi;
+mod hero_farm_profile;
 mod heroes;
 mod ipc_handlers;
+mod lane_forecast;
+#[allow(dead_code)]
+mod map_data;
 mod matcher;
+#[allow(dead_code)]
+mod minimap_tracker;
 mod ocr;
 mod solver;
 mod storage;
+#[allow(dead_code)]
+mod tactical_engine;
+mod tactical_overlay;
+mod tactical_runtime;
 mod tray;
 mod vpk;
 mod webview_opt;
@@ -20,8 +35,11 @@ use builds::{
     D2ptBuildReport, D2ptVsEnemySlice, D2ptVsItem, D2ptVsStatsReport, FullBuildAdvice, ItemDb,
     ItemMeta, RealMatchBuild,
 };
-use config::{AppConfig, NormRect, Position, Side, SidePref};
-use global_hotkey::hotkey::{Code, HotKey};
+use config::{
+    AppConfig, NormRect, Position, Side, SidePref, TacticalConfig, TacticalHudMode,
+    UnitQueryPanelMode,
+};
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use grid_scanner::{HeroGridScanner, GRID_CAPTURE_RECT};
 use gsi::SharedGsi;
@@ -38,6 +56,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use tactical_engine::{RiskLevel, TacticalSnapshotPayload};
+use tactical_overlay::{TacticalOverlayAction, TacticalOverlayWindow};
+use tactical_runtime::{MatchContextHandoff, TacticalCmd};
 use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
@@ -157,10 +178,13 @@ enum UserEvent {
     StratzIpc(String),
     D2ptIpc(String),
     CalIpc(String),
+    TacticalAction(TacticalOverlayAction),
+    TacticalTick(Box<TacticalSnapshotPayload>),
     ScanResult(ScanTick),
     GsiPhaseChanged {
         phase: DraftPhase,
         in_live_match: bool,
+        game_in_progress: bool,
     },
     GsiError(String),
     LibraryUpdated {
@@ -268,10 +292,45 @@ fn unload_worker_heavy_resources(
 fn spawn_vision_worker(
     initial_cfg: AppConfig,
     proxy: EventLoopProxy<UserEvent>,
-) -> Sender<WorkerCmd> {
+) -> (Sender<WorkerCmd>, SharedGsi) {
     let (tx, rx): (Sender<WorkerCmd>, Receiver<WorkerCmd>) = mpsc::channel();
     let gsi_tx = tx.clone();
     let worker_command_tx = tx.clone();
+
+    let worker_db_init = HeroDb::load_from_cache();
+    if let Err(err) = gsi::ensure_gsi_config_installed(initial_cfg.gsi_port) {
+        diagnostics::warn("安装 Dota 2 GSI 配置失败", &err);
+        let _ = proxy.send_event(UserEvent::LibraryUpdated {
+            heroes: worker_db_init.heroes.len(),
+            templates: worker_db_init.template_count(),
+            status: format!("GSI 未配置 · {}", err),
+            db: None,
+        });
+    }
+    let npc_to_id: HashMap<String, u32> = worker_db_init
+        .heroes
+        .values()
+        .map(|h| (h.npc_name.clone(), h.id))
+        .collect();
+    let gsi_proxy = proxy.clone();
+    let gsi_error_proxy = proxy.clone();
+    let shared_gsi = gsi::spawn_gsi_listener(
+        initial_cfg.gsi_port,
+        npc_to_id,
+        move |phase, in_live_match, game_in_progress| {
+            let _ = gsi_tx.send(WorkerCmd::GsiWake);
+            let _ = gsi_proxy.send_event(UserEvent::GsiPhaseChanged {
+                phase,
+                in_live_match,
+                game_in_progress,
+            });
+        },
+        move |error| {
+            let _ = gsi_error_proxy.send_event(UserEvent::GsiError(error));
+        },
+    );
+    let worker_gsi = Arc::clone(&shared_gsi);
+
     thread::spawn(move || {
         let mut cfg = initial_cfg;
         let mut monitoring = true;
@@ -281,42 +340,11 @@ fn spawn_vision_worker(
         let mut ocr: Option<RoleOcr> = None;
         let mut ocr_lang = "zh-Hans-CN".to_string();
         let mut debouncer = SlotDebouncer::default();
-        let mut worker_db = HeroDb::load_from_cache();
+        let mut worker_db = worker_db_init;
         let mut worker_items: Option<ItemDb> = None;
         let mut last_scan = Instant::now() - Duration::from_secs(10);
         let mut tick_counter = 0u64;
-
-        // Install the Dota 2 GSI config and start a local listener for game-state snapshots.
-        if let Err(err) = gsi::ensure_gsi_config_installed(cfg.gsi_port) {
-            diagnostics::warn("安装 Dota 2 GSI 配置失败", &err);
-            let _ = proxy.send_event(UserEvent::LibraryUpdated {
-                heroes: worker_db.heroes.len(),
-                templates: worker_db.template_count(),
-                status: format!("GSI 未配置 · {}", err),
-                db: None,
-            });
-        }
-        let npc_to_id: HashMap<String, u32> = worker_db
-            .heroes
-            .values()
-            .map(|h| (h.npc_name.clone(), h.id))
-            .collect();
-        let gsi_proxy = proxy.clone();
-        let gsi_error_proxy = proxy.clone();
-        let shared_gsi = gsi::spawn_gsi_listener(
-            cfg.gsi_port,
-            npc_to_id,
-            move |phase| {
-                let _ = gsi_tx.send(WorkerCmd::GsiWake);
-                let _ = gsi_proxy.send_event(UserEvent::GsiPhaseChanged {
-                    phase,
-                    in_live_match: false,
-                });
-            },
-            move |error| {
-                let _ = gsi_error_proxy.send_event(UserEvent::GsiError(error));
-            },
-        );
+        let shared_gsi = worker_gsi;
 
         // One-time lightweight startup check: only hit network / VPK if cache is missing or stale.
         let need_zh = worker_db
@@ -469,13 +497,14 @@ fn spawn_vision_worker(
                     }
                     WorkerCmd::GsiWake => {
                         gsi_woke = true;
-                        // Forward accurate in_live_match status if GSI just entered a live game
+                        // Forward accurate live-match / game-in-progress status on GSI wake
                         if let Ok(snap) = shared_gsi.lock() {
                             if let Some(p) = snap.draft_phase() {
                                 if snap.is_in_live_match() {
                                     let _ = proxy.send_event(UserEvent::GsiPhaseChanged {
                                         phase: p,
                                         in_live_match: true,
+                                        game_in_progress: snap.is_game_in_progress(),
                                     });
                                 }
                             }
@@ -671,7 +700,7 @@ fn spawn_vision_worker(
             }
         }
     });
-    tx
+    (tx, shared_gsi)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1263,6 +1292,7 @@ struct WebViewHost {
     stratz: Option<ManagedWindow>,
     d2pt: Option<ManagedWindow>,
     cal: Option<ManagedWindow>,
+    tactical: Option<TacticalOverlayWindow>,
     hud_heroes_sent: bool,
     last_hud_json: String,
 }
@@ -1274,13 +1304,18 @@ impl WebViewHost {
             stratz: None,
             d2pt: None,
             cal: None,
+            tactical: None,
             hud_heroes_sent: false,
             last_hud_json: String::new(),
         }
     }
 
     fn has_any(&self) -> bool {
-        self.hud.is_some() || self.stratz.is_some() || self.d2pt.is_some() || self.cal.is_some()
+        self.hud.is_some()
+            || self.stratz.is_some()
+            || self.d2pt.is_some()
+            || self.cal.is_some()
+            || self.tactical.is_some()
     }
 
     fn save_hud_position(&self, cfg: &mut AppConfig) {
@@ -1554,6 +1589,67 @@ impl WebViewHost {
         }
     }
 
+    /// Creates or shows the pure native Win32 per-pixel alpha tactical overlay + top-edge strip.
+    /// Zero WebView2 processes, zero white-box/flash, exact 1:1 minimap alignment, WDA_EXCLUDEFROMCAPTURE.
+    fn ensure_tactical_overlay(
+        &mut self,
+        cfg: &AppConfig,
+        proxy: &EventLoopProxy<UserEvent>,
+        click_through: bool,
+    ) -> bool {
+        if let Some(t) = &mut self.tactical {
+            t.set_click_through(click_through);
+            t.set_visible(true);
+            return false;
+        }
+        let act_proxy = proxy.clone();
+        match TacticalOverlayWindow::create(cfg, click_through, move |action| {
+            let _ = act_proxy.send_event(UserEvent::TacticalAction(action));
+        }) {
+            Ok(win) => {
+                self.tactical = Some(win);
+                true
+            }
+            Err(err) => {
+                diagnostics::warn("创建局内原生透明叠加层失败", err);
+                false
+            }
+        }
+    }
+
+    fn set_tactical_click_through(&mut self, click_through: bool) {
+        if let Some(t) = &mut self.tactical {
+            t.set_click_through(click_through);
+        }
+    }
+
+    fn drop_tactical_overlay(&mut self) {
+        if self.tactical.take().is_some() {
+            capture::trim_process_memory();
+        }
+    }
+
+    /// Drops all heavy Draft-mode windows & vision buffers before entering lightweight LiveTacticalMode.
+    fn drop_draft_for_live_match(&mut self, state: &mut AppState, worker_tx: &Sender<WorkerCmd>) {
+        self.d2pt = None;
+        self.stratz = None;
+        self.drop_hud(&mut state.config);
+        state.hud_hidden = true;
+        state.manual_hud_pinned = false;
+        state.stratz_ready = false;
+        state.stratz_visible = false;
+        state.d2pt_visible = false;
+        state.last_sync_sig.clear();
+        state.pending_stratz_guides.clear();
+        state.stratz_rad_recs = Default::default();
+        state.stratz_dire_recs = Default::default();
+        state.stratz_qual.clear();
+        state.last_slot_crops.clear();
+        state.item_db = None;
+        let _ = worker_tx.send(WorkerCmd::ForceSleep);
+        capture::trim_process_memory();
+    }
+
     /// Destroys ALL WebViews (terminating all `msedgewebview2.exe` child processes -> 0 MB!),
     /// unloads vision/OCR/cache buffers, and trims the Rust process working set.
     fn sleep_all(
@@ -1569,6 +1665,7 @@ impl WebViewHost {
         self.cal = None;
         self.d2pt = None;
         self.stratz = None;
+        self.tactical = None;
         self.drop_hud(&mut state.config);
 
         state.hud_hidden = true;
@@ -1607,6 +1704,11 @@ struct AppState {
     manual_hud_pinned: bool,
     current_phase: DraftPhase,
     in_live_match: bool,
+    game_in_progress: bool,
+    tactical_session_active: bool,
+    tactical_mode: TacticalHudMode,
+    tactical_click_through: bool,
+    last_tactical_snapshot: Option<TacticalSnapshotPayload>,
     stratz_ready: bool,
     stratz_visible: bool,
     d2pt_visible: bool,
@@ -1676,6 +1778,11 @@ impl AppState {
             manual_hud_pinned: false,
             current_phase: DraftPhase::NotDraft,
             in_live_match: false,
+            game_in_progress: false,
+            tactical_session_active: false,
+            tactical_mode: TacticalHudMode::Farm,
+            tactical_click_through: true,
+            last_tactical_snapshot: None,
             stratz_ready: false,
             radiant_score: None,
             dire_score: None,
@@ -2330,15 +2437,207 @@ fn push_calibration_state(
         "dire_portraits": cfg.dire_portraits,
         "radiant_roles": cfg.radiant_roles,
         "dire_roles": cfg.dire_roles,
+        "minimap_rect": cfg.tactical.minimap_rect,
+        "ingame_radiant_topbar": cfg.tactical.ingame_radiant_topbar,
+        "ingame_dire_topbar": cfg.tactical.ingame_dire_topbar,
+        "side_query_portrait": cfg.tactical.side_query_portrait,
+        "side_query_items": cfg.tactical.side_query_items,
+        "bottom_query_portrait": cfg.tactical.bottom_query_portrait,
+        "bottom_query_items": cfg.tactical.bottom_query_items,
+        "bottom_query_backpack": cfg.tactical.bottom_query_backpack,
+        "bottom_query_neutral": cfg.tactical.bottom_query_neutral,
+    });
+    let tactical_opts = serde_json::json!({
+        "enabled_in_match": cfg.tactical.enabled_in_match,
+        "minimap_on_right": cfg.tactical.minimap_on_right,
+        "minimap_simple_bg": cfg.tactical.minimap_simple_bg,
+        "unit_query_mode": cfg.tactical.unit_query_mode,
+        "map_overlay_opacity": cfg.tactical.map_overlay_opacity,
     });
     let payload = serde_json::json!({
         "image_url": image_url,
         "rois": rois,
+        "tactical_opts": tactical_opts,
         "test_results": test_results,
         "hint": hint,
     });
     let script = format!("window.__calLoad && window.__calLoad({});", payload);
     let _ = cal_wv.evaluate_script(&script);
+}
+
+impl AppState {
+    fn sync_side_from_gsi(&mut self, shared_gsi: &SharedGsi) {
+        if self.config.side_pref == SidePref::Auto {
+            if let Ok(g) = shared_gsi.lock() {
+                if let Some(team) = g.team {
+                    self.ally_side = team;
+                }
+                if let Some(mh) = g.my_hero_id {
+                    if !self.my_hero_locked {
+                        self.my_hero_id = Some(mh);
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_match_handoff(&self) -> MatchContextHandoff {
+        let desired = self.desired_teams();
+        let ally_slots = match self.ally_side {
+            Side::Radiant => desired.rad,
+            Side::Dire => desired.dire,
+        };
+        let mut ally_roster = Vec::new();
+        for (idx, opt_id) in ally_slots.into_iter().enumerate() {
+            if let (Some(hid), Some(pos)) = (opt_id, Position::from_pos_id((idx + 1) as u8)) {
+                ally_roster.push((hid, pos));
+            }
+        }
+        let mut enemy_roster = Vec::new();
+        for slot in desired.enemy_assigned.into_iter().flatten() {
+            if Some(slot.hero_id) == self.my_hero_id {
+                continue;
+            }
+            if let Some(pos) = Position::from_pos_id(slot.position) {
+                enemy_roster.push((slot.hero_id, pos));
+            }
+        }
+        MatchContextHandoff {
+            ally_side: self.ally_side,
+            ally_roster,
+            enemy_roster,
+            d2pt_timings: HashMap::new(),
+        }
+    }
+
+    fn push_tactical_overlay(&self, host: &mut WebViewHost) {
+        let Some(t) = &mut host.tactical else {
+            return;
+        };
+        let mut snap = if let Some(ref existing) = self.last_tactical_snapshot {
+            existing.clone()
+        } else {
+            TacticalSnapshotPayload {
+                patch: config::TARGET_DOTA_PATCH.to_string(),
+                clock_time: 0,
+                daytime: true,
+                mode: self.tactical_mode,
+                click_through: self.tactical_click_through,
+                ally_side: self.ally_side,
+                self_uv: None,
+                smoke_risk: RiskLevel::Safe,
+                global_alerts: Vec::new(),
+                zones: Vec::new(),
+                top_safe_farm: Vec::new(),
+                top_danger_zones: Vec::new(),
+                hunt_targets: Vec::new(),
+                enemies: Vec::new(),
+                summary_line: "7.42a 叠加就绪 · F6 切换 · Ctrl+F6 解锁".to_string(),
+                farm_route: None,
+                simulated_enemy_waves: Vec::new(),
+            }
+        };
+        snap.mode = self.tactical_mode;
+        snap.click_through = self.tactical_click_through;
+        t.render_snapshot(&snap, self.config.tactical.map_overlay_opacity, false);
+    }
+}
+
+fn cycle_tactical_mode(
+    _elwt: &EventLoopWindowTarget<UserEvent>,
+    proxy: &EventLoopProxy<UserEvent>,
+    host: &mut WebViewHost,
+    state: &mut AppState,
+    tactical_tx: &Sender<TacticalCmd>,
+    tray: &Option<TrayHandle>,
+) {
+    state.tactical_mode = match state.tactical_mode {
+        TacticalHudMode::Farm => TacticalHudMode::Hunt,
+        TacticalHudMode::Hunt => TacticalHudMode::Hidden,
+        TacticalHudMode::Hidden => TacticalHudMode::Farm,
+    };
+    let _ = tactical_tx.send(TacticalCmd::SetMode(state.tactical_mode));
+    if state.tactical_mode == TacticalHudMode::Hidden {
+        host.drop_tactical_overlay();
+        if let Some(t) = tray {
+            t.set_tooltip("R.O.S.H. 助手 — 战术叠加已隐藏 (F6 恢复)");
+        }
+    } else {
+        if !state.tactical_session_active && state.game_in_progress {
+            let handoff = state.build_match_handoff();
+            let _ = tactical_tx.send(TacticalCmd::StartMatch(handoff));
+            state.tactical_session_active = true;
+        }
+        host.ensure_tactical_overlay(&state.config, proxy, state.tactical_click_through);
+        state.push_tactical_overlay(host);
+        if let Some(t) = tray {
+            let label = match state.tactical_mode {
+                TacticalHudMode::Farm => "发育模式",
+                TacticalHudMode::Hunt => "进攻模式",
+                TacticalHudMode::Hidden => "已隐藏",
+            };
+            t.set_tooltip(format!(
+                "R.O.S.H. 局内战术 — {label} (F6 切换 · Ctrl+F6 解锁)"
+            ));
+        }
+    }
+}
+
+fn toggle_tactical_click_through(
+    host: &mut WebViewHost,
+    state: &mut AppState,
+    tactical_tx: &Sender<TacticalCmd>,
+) {
+    state.tactical_click_through = !state.tactical_click_through;
+    let _ = tactical_tx.send(TacticalCmd::SetClickThrough(state.tactical_click_through));
+    host.set_tactical_click_through(state.tactical_click_through);
+    state.push_tactical_overlay(host);
+}
+
+fn enter_live_tactical_mode(
+    _elwt: &EventLoopWindowTarget<UserEvent>,
+    proxy: &EventLoopProxy<UserEvent>,
+    host: &mut WebViewHost,
+    state: &mut AppState,
+    worker_tx: &Sender<WorkerCmd>,
+    tactical_tx: &Sender<TacticalCmd>,
+    tray: &Option<TrayHandle>,
+) {
+    if !state.config.tactical.enabled_in_match {
+        maybe_auto_sleep(host, state, worker_tx, tray);
+        return;
+    }
+    host.drop_draft_for_live_match(state, worker_tx);
+    if !state.tactical_session_active {
+        state.tactical_mode = TacticalHudMode::Farm;
+        state.tactical_click_through = state.config.tactical.overlay_click_through;
+        state.last_tactical_snapshot = None;
+        let handoff = state.build_match_handoff();
+        let _ = tactical_tx.send(TacticalCmd::SetMode(state.tactical_mode));
+        let _ = tactical_tx.send(TacticalCmd::SetClickThrough(state.tactical_click_through));
+        let _ = tactical_tx.send(TacticalCmd::StartMatch(handoff));
+        state.tactical_session_active = true;
+    }
+    if state.tactical_mode != TacticalHudMode::Hidden {
+        host.ensure_tactical_overlay(&state.config, proxy, state.tactical_click_through);
+        state.push_tactical_overlay(host);
+    }
+    if let Some(t) = tray {
+        t.set_tooltip("R.O.S.H. 局内战术 — 发育模式 (F6 切换 · Ctrl+F6 解锁)");
+    }
+}
+
+fn leave_live_tactical_mode(
+    host: &mut WebViewHost,
+    state: &mut AppState,
+    tactical_tx: &Sender<TacticalCmd>,
+) {
+    if state.tactical_session_active || host.tactical.is_some() {
+        state.tactical_session_active = false;
+        state.last_tactical_snapshot = None;
+        let _ = tactical_tx.send(TacticalCmd::StopMatch);
+        host.drop_tactical_overlay();
+    }
 }
 
 fn toggle_hud_or_sleep(
@@ -2421,6 +2720,8 @@ fn maybe_auto_sleep(
     }
     let keep_pregame_hud = !state.in_live_match && state.build_advice.is_some();
     if !keep_pregame_hud
+        && !state.game_in_progress
+        && !state.tactical_session_active
         && !state.manual_hud_pinned
         && !state.stratz_visible
         && !state.d2pt_visible
@@ -2432,6 +2733,7 @@ fn maybe_auto_sleep(
 
 fn main() {
     capture::init_dpi_awareness();
+    diagnostics::info("启动基线", format!("Dota 2 {}", config::TARGET_DOTA_PATCH));
 
     let cfg = AppConfig::load();
     let start_active = cfg.stratz_visible_on_start
@@ -2442,14 +2744,19 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    // Global hotkeys (F7 show/hide HUD, F8 pause/resume, F9 show/hide STRATZ, F10 calibrate, F11 scan now)
+    // Global hotkeys (F6 tactical Farm/Hunt/Hide, Ctrl+F6 unlock/lock click-through,
+    // F7 show/hide draft HUD, F8 pause/resume, F9 STRATZ, F10 calibrate, F11 scan now)
     let hotkey_mgr = GlobalHotKeyManager::new().ok();
+    let hk_f6 = HotKey::new(None, Code::F6);
+    let hk_ctrl_f6 = HotKey::new(Some(Modifiers::CONTROL), Code::F6);
     let hk_f7 = HotKey::new(None, Code::F7);
     let hk_f8 = HotKey::new(None, Code::F8);
     let hk_f9 = HotKey::new(None, Code::F9);
     let hk_f10 = HotKey::new(None, Code::F10);
     let hk_f11 = HotKey::new(None, Code::F11);
     if let Some(mgr) = &hotkey_mgr {
+        let _ = mgr.register(hk_f6);
+        let _ = mgr.register(hk_ctrl_f6);
         let _ = mgr.register(hk_f7);
         let _ = mgr.register(hk_f8);
         let _ = mgr.register(hk_f9);
@@ -2466,7 +2773,7 @@ fn main() {
     // Lightweight native Win32 system tray icon (<50 KB RAM) so the app stays responsive while sleeping with 0 WebViews.
     let tray_proxy = proxy.clone();
     let tray = tray::spawn_tray(
-        "R.O.S.H. 选人助手 — 闲时休眠中 (进选人自动激活 · F7 呼出)",
+        "R.O.S.H. 选人助手 — 闲时休眠中 (进选人自动激活 · F7 呼出 · F6 战术叠加)",
         move |act| {
             let _ = tray_proxy.send_event(UserEvent::Tray(act));
         },
@@ -2475,15 +2782,28 @@ fn main() {
         if let Some(t) = &tray {
             t.show_balloon(
                 "R.O.S.H. 选人助手 · 低内存待机",
-                "不在选人阶段已休眠（0 WebView 占用）。进入 Dota 2 选人界面自动激活，按 F7 或点击托盘图标可随时呼出。",
+                "不在选人/对局阶段已休眠（0 WebView 占用）。进选人自动激活，进局自动切换小地图战术叠加（F6 切换模式）。",
             );
         }
     }
 
-    let worker_tx = spawn_vision_worker(cfg.clone(), proxy.clone());
-    let mut state = AppState::new(cfg);
+    let (worker_tx, shared_gsi) = spawn_vision_worker(cfg.clone(), proxy.clone());
+    let ui_gsi = Arc::clone(&shared_gsi);
+    let mut state = AppState::new(cfg.clone());
+    state.tactical_click_through = state.config.tactical.overlay_click_through;
+    let tactical_proxy = proxy.clone();
+    let tactical_tx = tactical_runtime::spawn_tactical_worker(
+        cfg,
+        shared_gsi,
+        state.hero_db.clone(),
+        move |snap| {
+            let _ = tactical_proxy.send_event(UserEvent::TacticalTick(Box::new(snap)));
+        },
+    );
     let mut host = WebViewHost::new();
 
+    let f6_id = hk_f6.id();
+    let ctrl_f6_id = hk_ctrl_f6.id();
     let f7_id = hk_f7.id();
     let f8_id = hk_f8.id();
     let f9_id = hk_f9.id();
@@ -2563,6 +2883,7 @@ fn main() {
                     host.save_hud_position(&mut state.config);
                     let _ = state.config.save();
                     let _ = worker_tx.send(WorkerCmd::Shutdown);
+                    let _ = tactical_tx.send(TacticalCmd::Shutdown);
                     host.sleep_all(&mut state, &worker_tx, &tray);
                     *control_flow = ControlFlow::Exit;
                 }
@@ -2597,18 +2918,43 @@ fn main() {
                         state.push_hud(&mut host);
                     }
                     TrayAction::SleepNow => {
+                        leave_live_tactical_mode(&mut host, &mut state, &tactical_tx);
                         host.sleep_all(&mut state, &worker_tx, &tray);
+                    }
+                    TrayAction::CycleTacticalMode => {
+                        state.sync_side_from_gsi(&ui_gsi);
+                        cycle_tactical_mode(
+                            elwt,
+                            &proxy,
+                            &mut host,
+                            &mut state,
+                            &tactical_tx,
+                            &tray,
+                        );
                     }
                     TrayAction::Exit => {
                         host.save_hud_position(&mut state.config);
                         let _ = state.config.save();
                         let _ = worker_tx.send(WorkerCmd::Shutdown);
+                        let _ = tactical_tx.send(TacticalCmd::Shutdown);
                         host.sleep_all(&mut state, &worker_tx, &tray);
                         *control_flow = ControlFlow::Exit;
                     }
                 },
                 UserEvent::Hotkey(id) => {
-                    if id == f7_id {
+                    if id == f6_id {
+                        state.sync_side_from_gsi(&ui_gsi);
+                        cycle_tactical_mode(
+                            elwt,
+                            &proxy,
+                            &mut host,
+                            &mut state,
+                            &tactical_tx,
+                            &tray,
+                        );
+                    } else if id == ctrl_f6_id {
+                        toggle_tactical_click_through(&mut host, &mut state, &tactical_tx);
+                    } else if id == f7_id {
                         toggle_hud_or_sleep(elwt, &proxy, &mut host, &mut state, &worker_tx, &tray);
                     } else if id == f8_id {
                         state.monitoring = !state.monitoring;
@@ -2635,11 +2981,14 @@ fn main() {
                 UserEvent::GsiPhaseChanged {
                     phase,
                     in_live_match,
+                    game_in_progress,
                 } => {
                     state.gsi_active = true;
                     state.current_phase = phase;
                     state.in_live_match = in_live_match;
+                    state.game_in_progress = game_in_progress;
                     if phase != DraftPhase::NotDraft {
+                        leave_live_tactical_mode(&mut host, &mut state, &tactical_tx);
                         if phase == DraftPhase::Picking {
                             // A new draft starts with no confirmed local hero. Do not carry the
                             // previous match's identity into the next team's picks.
@@ -2682,11 +3031,23 @@ fn main() {
                         }
                         state.status_message = "已进入选人阶段，自动唤醒助手...".to_string();
                         state.push_hud(&mut host);
+                    } else if game_in_progress {
+                        state.sync_side_from_gsi(&ui_gsi);
+                        enter_live_tactical_mode(
+                            elwt,
+                            &proxy,
+                            &mut host,
+                            &mut state,
+                            &worker_tx,
+                            &tactical_tx,
+                            &tray,
+                        );
                     } else {
+                        leave_live_tactical_mode(&mut host, &mut state, &tactical_tx);
                         maybe_auto_sleep(&mut host, &mut state, &worker_tx, &tray);
                         if host.hud.is_some() {
                             state.status_message =
-                                "准备阶段 · STRATZ 已释放（开局后自动深度休眠）".to_string();
+                                "准备阶段 · STRATZ 已释放（开局后自动切换局内战术叠加）".to_string();
                             state.push_hud(&mut host);
                         }
                     }
@@ -2714,6 +3075,7 @@ fn main() {
                         if !existing_zh.is_empty() {
                             state.hero_db.merge_zh_names(&existing_zh);
                         }
+                        let _ = tactical_tx.send(TacticalCmd::UpdateHeroDb(state.hero_db.clone()));
                         host.hud_heroes_sent = false;
                     }
                     state.status_message = if status.is_empty() {
@@ -2916,12 +3278,49 @@ fn main() {
                     );
                     if should_exit {
                         let _ = worker_tx.send(WorkerCmd::Shutdown);
+                        let _ = tactical_tx.send(TacticalCmd::Shutdown);
                         host.sleep_all(&mut state, &worker_tx, &tray);
                         *control_flow = ControlFlow::Exit;
                     }
                 }
                 UserEvent::CalIpc(body) => {
-                    handle_cal_ipc(body, &mut state, &mut host, &worker_tx, &tray);
+                    handle_cal_ipc(
+                        body,
+                        elwt,
+                        &proxy,
+                        &mut state,
+                        &mut host,
+                        &worker_tx,
+                        &tactical_tx,
+                        &tray,
+                    );
+                }
+                UserEvent::TacticalAction(action) => match action {
+                    TacticalOverlayAction::CycleMode => {
+                        cycle_tactical_mode(
+                            elwt,
+                            &proxy,
+                            &mut host,
+                            &mut state,
+                            &tactical_tx,
+                            &tray,
+                        );
+                    }
+                    TacticalOverlayAction::ManualToggleItem { hero_id, slug } => {
+                        let _ = tactical_tx.send(TacticalCmd::ManualToggleItem { hero_id, slug });
+                    }
+                    TacticalOverlayAction::RedrawNeeded => {
+                        if let Some(t) = &mut host.tactical {
+                            t.invalidate();
+                        }
+                        state.push_tactical_overlay(&mut host);
+                    }
+                },
+                UserEvent::TacticalTick(snap) => {
+                    state.last_tactical_snapshot = Some(*snap);
+                    if state.tactical_mode != TacticalHudMode::Hidden && host.tactical.is_some() {
+                        state.push_tactical_overlay(&mut host);
+                    }
                 }
             },
             _ => {}
@@ -3116,30 +3515,105 @@ fn format_match(outcome: &MatchOutcome, db: &HeroDb) -> String {
 }
 
 fn apply_rois_from_json(val: &serde_json::Value, cfg: &mut AppConfig) {
-    let Some(rois) = val.get("rois") else { return };
-    if let Some(r) = rois
-        .get("radiant_portraits")
-        .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
-    {
-        cfg.radiant_portraits = r;
+    if let Some(rois) = val.get("rois") {
+        if let Some(r) = rois
+            .get("radiant_portraits")
+            .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
+        {
+            cfg.radiant_portraits = r;
+        }
+        if let Some(r) = rois
+            .get("dire_portraits")
+            .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
+        {
+            cfg.dire_portraits = r;
+        }
+        if let Some(r) = rois
+            .get("radiant_roles")
+            .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
+        {
+            cfg.radiant_roles = r;
+        }
+        if let Some(r) = rois
+            .get("dire_roles")
+            .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
+        {
+            cfg.dire_roles = r;
+        }
+        if let Some(r) = rois
+            .get("minimap_rect")
+            .and_then(|v| serde_json::from_value::<NormRect>(v.clone()).ok())
+        {
+            cfg.tactical.minimap_rect = r.clamp();
+        }
+        if let Some(r) = rois
+            .get("ingame_radiant_topbar")
+            .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
+        {
+            cfg.tactical.ingame_radiant_topbar = r;
+        }
+        if let Some(r) = rois
+            .get("ingame_dire_topbar")
+            .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
+        {
+            cfg.tactical.ingame_dire_topbar = r;
+        }
+        if let Some(r) = rois
+            .get("side_query_portrait")
+            .and_then(|v| serde_json::from_value::<NormRect>(v.clone()).ok())
+        {
+            cfg.tactical.side_query_portrait = r.clamp();
+        }
+        if let Some(r) = rois
+            .get("side_query_items")
+            .and_then(|v| serde_json::from_value::<[NormRect; 6]>(v.clone()).ok())
+        {
+            cfg.tactical.side_query_items = r;
+        }
+        if let Some(r) = rois
+            .get("bottom_query_portrait")
+            .and_then(|v| serde_json::from_value::<NormRect>(v.clone()).ok())
+        {
+            cfg.tactical.bottom_query_portrait = r.clamp();
+        }
+        if let Some(r) = rois
+            .get("bottom_query_items")
+            .and_then(|v| serde_json::from_value::<[NormRect; 6]>(v.clone()).ok())
+        {
+            cfg.tactical.bottom_query_items = r;
+        }
+        if let Some(r) = rois
+            .get("bottom_query_backpack")
+            .and_then(|v| serde_json::from_value::<[NormRect; 3]>(v.clone()).ok())
+        {
+            cfg.tactical.bottom_query_backpack = r;
+        }
+        if let Some(r) = rois
+            .get("bottom_query_neutral")
+            .and_then(|v| serde_json::from_value::<NormRect>(v.clone()).ok())
+        {
+            cfg.tactical.bottom_query_neutral = r.clamp();
+        }
     }
-    if let Some(r) = rois
-        .get("dire_portraits")
-        .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
-    {
-        cfg.dire_portraits = r;
-    }
-    if let Some(r) = rois
-        .get("radiant_roles")
-        .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
-    {
-        cfg.radiant_roles = r;
-    }
-    if let Some(r) = rois
-        .get("dire_roles")
-        .and_then(|v| serde_json::from_value::<[NormRect; 5]>(v.clone()).ok())
-    {
-        cfg.dire_roles = r;
+    if let Some(opts) = val.get("tactical_opts") {
+        if let Some(v) = opts.get("enabled_in_match").and_then(|v| v.as_bool()) {
+            cfg.tactical.enabled_in_match = v;
+        }
+        if let Some(v) = opts.get("minimap_on_right").and_then(|v| v.as_bool()) {
+            cfg.tactical.minimap_on_right = v;
+        }
+        if let Some(v) = opts.get("minimap_simple_bg").and_then(|v| v.as_bool()) {
+            cfg.tactical.minimap_simple_bg = v;
+        }
+        if let Some(v) = opts
+            .get("unit_query_mode")
+            .and_then(|v| serde_json::from_value::<UnitQueryPanelMode>(v.clone()).ok())
+        {
+            cfg.tactical.unit_query_mode = v;
+        }
+        if let Some(v) = opts.get("map_overlay_opacity").and_then(|v| v.as_f64()) {
+            cfg.tactical.map_overlay_opacity = (v as f32).clamp(0.2, 1.0);
+        }
     }
 }
 

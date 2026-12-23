@@ -628,11 +628,15 @@ pub(crate) fn handle_hud_ipc(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_cal_ipc(
     body: String,
+    _elwt: &EventLoopWindowTarget<UserEvent>,
+    proxy: &EventLoopProxy<UserEvent>,
     state: &mut AppState,
     host: &mut WebViewHost,
     worker_tx: &Sender<WorkerCmd>,
+    tactical_tx: &Sender<TacticalCmd>,
     tray: &Option<TrayHandle>,
 ) {
     let Some((msg_type, val)) = parse_ipc_body(&body) else {
@@ -656,13 +660,14 @@ pub(crate) fn handle_cal_ipc(
         }
         IpcKind::CalResetDefault => {
             state.config.reset_rois_to_default();
+            state.config.tactical = TacticalConfig::default();
             if let Some(c) = &host.cal {
                 push_calibration_state(
                     &c.webview,
                     &state.config,
                     state.cal_snapshot.as_ref(),
                     None,
-                    Some("已恢复 16:9 默认预设框，确认后请点“保存并生效”。"),
+                    Some("已恢复 16:9 选人与局内默认预设框，确认后请点“保存并生效”。"),
                 );
             }
         }
@@ -794,7 +799,19 @@ pub(crate) fn handle_cal_ipc(
             let _ = state.config.save();
             let _ = worker_tx.send(WorkerCmd::UpdateConfig(Box::new(state.config.clone())));
             let _ = worker_tx.send(WorkerCmd::ResetDebouncer);
-            state.status_message = "校准框选已保存并生效".to_string();
+            let _ = tactical_tx.send(TacticalCmd::UpdateConfig(Box::new(state.config.clone())));
+            if host.tactical.is_some() {
+                host.drop_tactical_overlay();
+                if state.tactical_mode != TacticalHudMode::Hidden {
+                    host.ensure_tactical_overlay(
+                        &state.config,
+                        proxy,
+                        state.tactical_click_through,
+                    );
+                    state.push_tactical_overlay(host);
+                }
+            }
+            state.status_message = "校准框选（含局内战术 ROI）已保存并生效".to_string();
             host.drop_cal(state);
             state.push_hud(host);
             maybe_auto_sleep(host, state, worker_tx, tray);

@@ -19,6 +19,15 @@
     gap: 8px; flex-wrap: wrap;
   }
   .group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .tab-seg {
+    display: inline-flex; background: #0b101b; border: 1px solid rgba(148,163,184,0.25);
+    border-radius: 6px; overflow: hidden;
+  }
+  .tab-btn {
+    border: none; background: transparent; color: #94a3b8;
+    padding: 5px 11px; font-size: 11.5px; cursor: pointer; font-weight: 600;
+  }
+  .tab-btn.active { background: #0284c7; color: #fff; }
   .btn {
     border: 1px solid rgba(148,163,184,0.25); background: #1e2636; color: #f1f5f9;
     border-radius: 6px; padding: 5px 10px; font-size: 11.5px; cursor: pointer;
@@ -27,6 +36,14 @@
   .btn.primary { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
   .btn.primary:hover { background: #0369a1; }
   .btn.danger { background: rgba(239,68,68,0.2); border-color: rgba(239,68,68,0.45); }
+  .opt-sel {
+    background: #1e2636; color: #f1f5f9; border: 1px solid rgba(148,163,184,0.28);
+    border-radius: 5px; padding: 4px 6px; font-size: 11px;
+  }
+  .opt-chk {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11px; color: #cbd5e1; cursor: pointer;
+  }
   .legend { display: flex; gap: 10px; font-size: 11px; color: #94a3b8; align-items: center; }
   .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; margin-right: 3px; }
   .stage-wrap {
@@ -43,7 +60,7 @@
   .stage img {
     display: block;
     max-width: calc(100vw - 24px);
-    max-height: calc(100vh - 110px);
+    max-height: calc(100vh - 118px);
     width: auto; height: auto;
     pointer-events: none;
   }
@@ -59,10 +76,13 @@
   .roi-box.dire_p { border: 2px solid #ef4444; background: rgba(239,68,68,0.13); }
   .roi-box.rad_r { border: 1.5px dashed #2dd4bf; background: rgba(45,212,191,0.10); }
   .roi-box.dire_r { border: 1.5px dashed #fbbf24; background: rgba(251,191,36,0.10); }
+  .roi-box.minimap_b { border: 2px solid #38bdf8; background: rgba(56,189,248,0.10); }
+  .roi-box.query_p { border: 2px solid #f59e0b; background: rgba(245,158,11,0.14); }
+  .roi-box.query_i { border: 1.5px solid #a855f7; background: rgba(168,85,247,0.14); }
   .roi-box.selected { box-shadow: 0 0 0 2px #fff, 0 0 14px rgba(56,189,248,0.8); z-index: 10; }
   .roi-tag {
     font-size: 9.5px; line-height: 1.1; padding: 1px 3px;
-    background: rgba(0,0,0,0.78); color: #fff; border-radius: 2px;
+    background: rgba(0,0,0,0.80); color: #fff; border-radius: 2px;
     white-space: nowrap; pointer-events: none;
   }
   .roi-res {
@@ -87,22 +107,47 @@
 <body>
 <div class="toolbar">
   <div class="group">
-    <strong style="margin-right:4px">框选校准 (归一化比例)</strong>
-    <div class="legend">
+    <div class="tab-seg">
+      <button class="tab-btn active" id="tabDraft">选人界面校准</button>
+      <button class="tab-btn" id="tabTactical">局内战术校准 (7.42a)</button>
+    </div>
+    <div class="legend" id="legendDraft">
       <span><i class="dot" style="background:#22c55e"></i>天辉头像</span>
       <span><i class="dot" style="background:#ef4444"></i>夜魇头像</span>
       <span><i class="dot" style="background:#2dd4bf"></i>天辉位置字</span>
       <span><i class="dot" style="background:#fbbf24"></i>夜魇位置字</span>
     </div>
+    <div class="legend" id="legendTactical" style="display:none">
+      <span><i class="dot" style="background:#38bdf8"></i>小地图(1:1叠加)</span>
+      <span><i class="dot" style="background:#22c55e"></i>局内天辉顶栏</span>
+      <span><i class="dot" style="background:#ef4444"></i>局内夜魇顶栏</span>
+      <span><i class="dot" style="background:#f59e0b"></i>查询头像</span>
+      <span><i class="dot" style="background:#a855f7"></i>查询装备格</span>
+    </div>
   </div>
   <div class="group">
     <button class="btn" id="btnRecapture">重新截屏</button>
     <button class="btn" id="btnOpenImg">打开截图文件</button>
-    <button class="btn" id="btnSpreadRad" title="保持第1和第5框位置，自动均匀排开中间3个天辉框">均匀分布天辉</button>
-    <button class="btn" id="btnSpreadDire" title="保持第1和第5框位置，自动均匀排开中间3个夜魇框">均匀分布夜魇</button>
-    <button class="btn" id="btnMirror" title="将天辉5框左右镜像复制到夜魇5框">天辉镜像到夜魇</button>
+
+    <span class="group" id="draftActions">
+      <button class="btn" id="btnSpreadRad" title="保持第1和第5框位置，自动均匀排开中间3个天辉框">均匀分布天辉</button>
+      <button class="btn" id="btnSpreadDire" title="保持第1和第5框位置，自动均匀排开中间3个夜魇框">均匀分布夜魇</button>
+      <button class="btn" id="btnMirror" title="将天辉5框左右镜像复制到夜魇5框">天辉镜像到夜魇</button>
+      <button class="btn" id="btnTest">测试识别</button>
+    </span>
+
+    <span class="group" id="tacticalActions" style="display:none">
+      <label class="opt-chk"><input type="checkbox" id="chkEnabled" checked /> 启用局内叠加</label>
+      <label class="opt-chk"><input type="checkbox" id="chkSimpleBg" checked /> 简化小地图底图</label>
+      <select class="opt-sel" id="selQueryMode" title="对应 Dota 2 界面选项：单位查询覆盖当前控制面板">
+        <option value="side_query_panel">右侧独立查询栏 (6主装·推荐)</option>
+        <option value="bottom_console">底部主控面板 (6+3+1)</option>
+      </select>
+      <button class="btn" id="btnFlipMinimap" title="切换小地图到左下角 / 右下角">切换左右小地图</button>
+      <button class="btn" id="btnSpreadIngame" title="按第1和第5格均匀排开局内顶栏">均匀分布顶栏</button>
+    </span>
+
     <button class="btn" id="btnDefault">恢复16:9默认</button>
-    <button class="btn" id="btnTest">测试识别</button>
     <button class="btn primary" id="btnSave">保存并生效</button>
     <button class="btn danger" id="btnCancel">关闭</button>
   </div>
@@ -116,12 +161,20 @@
 </div>
 
 <div class="status-bar">
-  <span id="hint">提示：拖动任意框可移动位置，拖动右下角白点可缩放大小；对齐第1个和第5个后点“均匀分布”最省事。</span>
+  <span id="hint">提示：拖动任意框可移动位置，拖动右下角白点可缩放大小；切到“局内战术校准”可校准小地图、顶栏与右侧查询栏。</span>
   <span id="coordInfo"></span>
 </div>
 
 <script>
+let activeTab = "draft";
 let rois = null;
+let tacticalOpts = {
+  enabled_in_match: true,
+  minimap_on_right: false,
+  minimap_simple_bg: true,
+  unit_query_mode: "side_query_panel",
+  map_overlay_opacity: 0.75,
+};
 let selected = null;
 let drag = null;
 let testResults = null;
@@ -130,60 +183,102 @@ function send(msg) {
   try { window.ipc.postMessage(JSON.stringify(msg)); } catch (e) {}
 }
 
-const GROUPS = [
-  { key: "radiant_portraits", cls: "rad_p", label: "天辉", resKey: "radiant_heroes" },
-  { key: "dire_portraits", cls: "dire_p", label: "夜魇", resKey: "dire_heroes" },
-  { key: "radiant_roles", cls: "rad_r", label: "天辉位", resKey: "radiant_roles" },
-  { key: "dire_roles", cls: "dire_r", label: "夜魇位", resKey: "dire_roles" },
+const DRAFT_GROUPS = [
+  { key: "radiant_portraits", cls: "rad_p", label: "天辉", resKey: "radiant_heroes", array: true },
+  { key: "dire_portraits", cls: "dire_p", label: "夜魇", resKey: "dire_heroes", array: true },
+  { key: "radiant_roles", cls: "rad_r", label: "天辉位", resKey: "radiant_roles", array: true },
+  { key: "dire_roles", cls: "dire_r", label: "夜魇位", resKey: "dire_roles", array: true },
 ];
+
+function getTacticalGroups() {
+  const base = [
+    { key: "minimap_rect", cls: "minimap_b", label: "小地图", array: false },
+    { key: "ingame_radiant_topbar", cls: "rad_p", label: "内天辉", array: true },
+    { key: "ingame_dire_topbar", cls: "dire_p", label: "内夜魇", array: true },
+  ];
+  if (tacticalOpts.unit_query_mode === "bottom_console") {
+    base.push(
+      { key: "bottom_query_portrait", cls: "query_p", label: "底头像", array: false },
+      { key: "bottom_query_items", cls: "query_i", label: "底装", array: true },
+      { key: "bottom_query_backpack", cls: "query_i", label: "背包", array: true },
+      { key: "bottom_query_neutral", cls: "query_i", label: "中立", array: false },
+    );
+  } else {
+    base.push(
+      { key: "side_query_portrait", cls: "query_p", label: "侧头像", array: false },
+      { key: "side_query_items", cls: "query_i", label: "侧装", array: true },
+    );
+  }
+  return base;
+}
+
+function getBoxRef(groupKey, idx) {
+  if (!rois) return null;
+  const val = rois[groupKey];
+  if (Array.isArray(val)) return val[idx];
+  return val;
+}
 
 function renderBoxes() {
   const ov = document.getElementById("overlay");
   ov.innerHTML = "";
   if (!rois) return;
-  for (const g of GROUPS) {
-    const arr = rois[g.key] || [];
-    for (let i = 0; i < 5; i++) {
-      const r = arr[i];
-      if (!r) continue;
-      const box = document.createElement("div");
-      const isSel = selected && selected.group === g.key && selected.idx === i;
-      box.className = `roi-box ${g.cls}${isSel ? " selected" : ""}`;
-      box.style.left = (r.x * 100) + "%";
-      box.style.top = (r.y * 100) + "%";
-      box.style.width = (r.w * 100) + "%";
-      box.style.height = (r.h * 100) + "%";
-      box.innerHTML = `<span class="roi-tag">${g.label}${i + 1}</span>`;
-      if (testResults && testResults[g.resKey] && testResults[g.resKey][i]) {
-        const res = document.createElement("span");
-        res.className = "roi-res";
-        res.textContent = testResults[g.resKey][i];
-        box.appendChild(res);
+  const groups = activeTab === "draft" ? DRAFT_GROUPS : getTacticalGroups();
+
+  for (const g of groups) {
+    if (g.array) {
+      const arr = rois[g.key] || [];
+      for (let i = 0; i < arr.length; i++) {
+        appendBox(ov, g, i, arr[i], `${g.label}${i + 1}`);
       }
-      const handle = document.createElement("div");
-      handle.className = "resize-handle";
-      handle.addEventListener("mousedown", (e) => {
-        e.stopPropagation();
-        startDrag(e, g.key, i, "resize");
-      });
-      box.appendChild(handle);
-      box.addEventListener("mousedown", (e) => startDrag(e, g.key, i, "move"));
-      ov.appendChild(box);
+    } else if (rois[g.key]) {
+      appendBox(ov, g, -1, rois[g.key], g.label);
     }
   }
   updateCoordInfo();
 }
 
+function appendBox(ov, g, idx, r, title) {
+  if (!r) return;
+  const box = document.createElement("div");
+  const isSel = selected && selected.group === g.key && selected.idx === idx;
+  box.className = `roi-box ${g.cls}${isSel ? " selected" : ""}`;
+  box.style.left = (r.x * 100) + "%";
+  box.style.top = (r.y * 100) + "%";
+  box.style.width = (r.w * 100) + "%";
+  box.style.height = (r.h * 100) + "%";
+  box.innerHTML = `<span class="roi-tag">${title}</span>`;
+  if (activeTab === "draft" && g.resKey && testResults && testResults[g.resKey] && testResults[g.resKey][idx]) {
+    const res = document.createElement("span");
+    res.className = "roi-res";
+    res.textContent = testResults[g.resKey][idx];
+    box.appendChild(res);
+  }
+  const handle = document.createElement("div");
+  handle.className = "resize-handle";
+  handle.addEventListener("mousedown", (e) => {
+    e.stopPropagation();
+    startDrag(e, g.key, idx, "resize");
+  });
+  box.appendChild(handle);
+  box.addEventListener("mousedown", (e) => startDrag(e, g.key, idx, "move"));
+  ov.appendChild(box);
+}
+
 function updateCoordInfo() {
   const el = document.getElementById("coordInfo");
   if (!selected || !rois) { el.textContent = ""; return; }
-  const r = rois[selected.group][selected.idx];
-  el.textContent = `${selected.group}[${selected.idx + 1}] x=${r.x.toFixed(4)} y=${r.y.toFixed(4)} w=${r.w.toFixed(4)} h=${r.h.toFixed(4)}`;
+  const r = getBoxRef(selected.group, selected.idx);
+  if (!r) { el.textContent = ""; return; }
+  const suffix = selected.idx >= 0 ? `[${selected.idx + 1}]` : "";
+  el.textContent = `${selected.group}${suffix} x=${r.x.toFixed(4)} y=${r.y.toFixed(4)} w=${r.w.toFixed(4)} h=${r.h.toFixed(4)}`;
 }
 
 function startDrag(e, group, idx, mode) {
   e.preventDefault();
   const rect = document.getElementById("stage").getBoundingClientRect();
+  const orig = getBoxRef(group, idx);
+  if (!orig) return;
   selected = { group, idx };
   drag = {
     mode,
@@ -193,7 +288,7 @@ function startDrag(e, group, idx, mode) {
     startY: e.clientY,
     stageW: Math.max(rect.width, 1),
     stageH: Math.max(rect.height, 1),
-    orig: { ...rois[group][idx] },
+    orig: { ...orig },
   };
   renderBoxes();
 }
@@ -202,12 +297,13 @@ window.addEventListener("mousemove", (e) => {
   if (!drag || !rois) return;
   const dx = (e.clientX - drag.startX) / drag.stageW;
   const dy = (e.clientY - drag.startY) / drag.stageH;
-  const target = rois[drag.group][drag.idx];
+  const target = getBoxRef(drag.group, drag.idx);
+  if (!target) return;
   if (drag.mode === "move") {
     target.x = Math.max(0, Math.min(1 - drag.orig.w, drag.orig.x + dx));
     target.y = Math.max(0, Math.min(1 - drag.orig.h, drag.orig.y + dy));
   } else {
-    target.w = Math.max(0.01, Math.min(1 - drag.orig.x, drag.orig.w + dx));
+    target.w = Math.max(0.008, Math.min(1 - drag.orig.x, drag.orig.w + dx));
     target.h = Math.max(0.008, Math.min(1 - drag.orig.y, drag.orig.h + dy));
   }
   renderBoxes();
@@ -215,29 +311,45 @@ window.addEventListener("mousemove", (e) => {
 
 window.addEventListener("mouseup", () => { drag = null; });
 
-function spreadPair(portKey, roleKey) {
-  const p = rois[portKey];
-  const rl = rois[roleKey];
-  for (let i = 1; i < 4; i++) {
-    const t = i / 4;
-    p[i] = {
-      x: p[0].x + (p[4].x - p[0].x) * t,
-      y: p[0].y + (p[4].y - p[0].y) * t,
-      w: p[0].w,
-      h: p[0].h,
-    };
-    rl[i] = {
-      x: rl[0].x + (rl[4].x - rl[0].x) * t,
-      y: rl[0].y + (rl[4].y - rl[0].y) * t,
-      w: rl[0].w,
-      h: rl[0].h,
+function spreadArray(arr) {
+  if (!arr || arr.length < 3) return;
+  const last = arr.length - 1;
+  for (let i = 1; i < last; i++) {
+    const t = i / last;
+    arr[i] = {
+      x: arr[0].x + (arr[last].x - arr[0].x) * t,
+      y: arr[0].y + (arr[last].y - arr[0].y) * t,
+      w: arr[0].w,
+      h: arr[0].h,
     };
   }
+}
+
+function setTab(tab) {
+  activeTab = tab;
+  selected = null;
+  document.getElementById("tabDraft").classList.toggle("active", tab === "draft");
+  document.getElementById("tabTactical").classList.toggle("active", tab === "tactical");
+  document.getElementById("legendDraft").style.display = tab === "draft" ? "flex" : "none";
+  document.getElementById("legendTactical").style.display = tab === "tactical" ? "flex" : "none";
+  document.getElementById("draftActions").style.display = tab === "draft" ? "flex" : "none";
+  document.getElementById("tacticalActions").style.display = tab === "tactical" ? "flex" : "none";
   renderBoxes();
 }
 
-document.getElementById("btnSpreadRad").onclick = () => spreadPair("radiant_portraits", "radiant_roles");
-document.getElementById("btnSpreadDire").onclick = () => spreadPair("dire_portraits", "dire_roles");
+document.getElementById("tabDraft").onclick = () => setTab("draft");
+document.getElementById("tabTactical").onclick = () => setTab("tactical");
+
+document.getElementById("btnSpreadRad").onclick = () => {
+  spreadArray(rois.radiant_portraits);
+  spreadArray(rois.radiant_roles);
+  renderBoxes();
+};
+document.getElementById("btnSpreadDire").onclick = () => {
+  spreadArray(rois.dire_portraits);
+  spreadArray(rois.dire_roles);
+  renderBoxes();
+};
 document.getElementById("btnMirror").onclick = () => {
   for (let i = 0; i < 5; i++) {
     const rp = rois.radiant_portraits[4 - i];
@@ -247,16 +359,46 @@ document.getElementById("btnMirror").onclick = () => {
   }
   renderBoxes();
 };
+
+document.getElementById("chkEnabled").onchange = (e) => {
+  tacticalOpts.enabled_in_match = !!e.target.checked;
+};
+document.getElementById("chkSimpleBg").onchange = (e) => {
+  tacticalOpts.minimap_simple_bg = !!e.target.checked;
+};
+document.getElementById("selQueryMode").onchange = (e) => {
+  tacticalOpts.unit_query_mode = e.target.value;
+  selected = null;
+  renderBoxes();
+};
+document.getElementById("btnFlipMinimap").onclick = () => {
+  if (!rois || !rois.minimap_rect) return;
+  tacticalOpts.minimap_on_right = !tacticalOpts.minimap_on_right;
+  rois.minimap_rect.x = tacticalOpts.minimap_on_right ? Math.max(0, 1 - rois.minimap_rect.w) : 0;
+  renderBoxes();
+};
+document.getElementById("btnSpreadIngame").onclick = () => {
+  spreadArray(rois.ingame_radiant_topbar);
+  spreadArray(rois.ingame_dire_topbar);
+  renderBoxes();
+};
+
 document.getElementById("btnDefault").onclick = () => send({ type: "cal_reset_default" });
 document.getElementById("btnRecapture").onclick = () => send({ type: "cal_recapture" });
 document.getElementById("btnOpenImg").onclick = () => send({ type: "cal_open_file" });
 document.getElementById("btnTest").onclick = () => send({ type: "cal_test", rois });
-document.getElementById("btnSave").onclick = () => send({ type: "cal_save", rois });
+document.getElementById("btnSave").onclick = () => send({ type: "cal_save", rois, tactical_opts: tacticalOpts });
 document.getElementById("btnCancel").onclick = () => send({ type: "cal_close" });
 
 window.__calLoad = function (data) {
   if (data.image_url) document.getElementById("bgImg").src = data.image_url;
   if (data.rois) rois = data.rois;
+  if (data.tactical_opts) {
+    tacticalOpts = { ...tacticalOpts, ...data.tactical_opts };
+    document.getElementById("chkEnabled").checked = !!tacticalOpts.enabled_in_match;
+    document.getElementById("chkSimpleBg").checked = !!tacticalOpts.minimap_simple_bg;
+    document.getElementById("selQueryMode").value = tacticalOpts.unit_query_mode || "side_query_panel";
+  }
   if (data.test_results) testResults = data.test_results;
   if (data.hint) document.getElementById("hint").textContent = data.hint;
   renderBoxes();

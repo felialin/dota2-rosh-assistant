@@ -1,8 +1,10 @@
 # Rust build output
 /target/
+tools/replay_audit/target/
 
 # Local runtime data and diagnostics
 /data/
+/graphify-out/
 *.log
 *.bak
 *.tmp

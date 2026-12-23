@@ -20,6 +20,8 @@ base64 = "0.22"
 rfd = "0.15"
 global-hotkey = "0.6"
 webview2-com = "0.37"
+ruzstd = "0.7"
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 windows = { version = "0.61", features = [
     "Foundation",
     "Graphics_Imaging",
@@ -28,6 +30,7 @@ windows = { version = "0.61", features = [
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

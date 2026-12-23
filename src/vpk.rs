@@ -3,12 +3,12 @@
 //! and Alternate Style portraits) and vertical Hero Grid selection portraits straight from
 //! the user's local `pak01_dir.vpk` as a static file without accessing game memory.
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, TARGET_DOTA_PATCH};
 use crate::heroes::HeroDb;
 use crate::storage;
 use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -839,4 +839,540 @@ pub fn load_selection_template_paths() -> HashMap<u32, Vec<PathBuf>> {
         });
     }
     map
+}
+
+/// Curated set of ~52 high-impact items monitored in live matches:
+/// catch/initiate spikes, defensive saves, farm/global items, component omens, and consumables.
+#[allow(dead_code)]
+pub const KEY_MONITORED_ITEM_SLUGS: &[&str] = &[
+    // Catch & initiation spikes
+    "blink",
+    "overwhelming_blink",
+    "swift_blink",
+    "arcane_blink",
+    "orchid",
+    "bloodthorn",
+    "invis_sword",
+    "silver_edge",
+    "rod_of_atos",
+    "gungir",
+    "sheepstick",
+    "nullifier",
+    "abyssal_blade",
+    "diffusal_blade",
+    "disperser",
+    "harpoon",
+    "spirit_vessel",
+    "witch_blade",
+    "devastator",
+    // Defensive / save items
+    "black_king_bar",
+    "manta",
+    "sphere",
+    "cyclone",
+    "wind_waker",
+    "aeon_disk",
+    "force_staff",
+    "hurricane_pike",
+    "glimmer_cape",
+    "ghost",
+    "ethereal_blade",
+    "blade_mail",
+    "lotus_orb",
+    "crimson_guard",
+    "pipe",
+    "satanic",
+    "shivas_guard",
+    // Farm / global / power spikes
+    "bfury",
+    "radiance",
+    "hand_of_midas",
+    "maelstrom",
+    "mjollnir",
+    "travel_boots",
+    "travel_boots_2",
+    "ultimate_scepter",
+    "aghanims_shard",
+    "desolator",
+    "refresher",
+    // Key component omens (early anticipation before completion)
+    "oblivion_staff",
+    "ogre_axe",
+    "mithril_hammer",
+    "shadow_amulet",
+    "relic",
+    "eagle",
+    // Consumables & vision intel (smoke / ward delta alerts)
+    "smoke_of_deceit",
+    "ward_observer",
+    "ward_sentry",
+    "ward_dispenser",
+    "dust",
+    "gem",
+    "tpscroll",
+];
+
+#[derive(Debug, Clone)]
+pub struct VpkDirEntry {
+    pub ext: String,
+    pub path: String,
+    pub name: String,
+    pub archive_index: u16,
+    pub entry_offset: u32,
+    pub entry_length: u32,
+    pub preload: Vec<u8>,
+}
+
+/// Read-only static Source 2 VPK reader supporting both multi-archive `pak01_dir.vpk`
+/// and standalone single-file VPKs such as `maps/dota.vpk`.
+pub struct VpkArchive {
+    vpk_path: PathBuf,
+    raw: Vec<u8>,
+    data_base_offset: usize,
+    entries: Vec<VpkDirEntry>,
+}
+
+impl VpkArchive {
+    pub fn open(vpk_path: &Path) -> Result<Self, String> {
+        let raw = fs::read(vpk_path)
+            .map_err(|e| format!("读取 VPK 失败 ({}): {e}", vpk_path.display()))?;
+        if raw.len() < 12 || read_u32_le(&raw, 0) != 0x55AA_1234 {
+            return Err(format!("VPK 文件头无效: {}", vpk_path.display()));
+        }
+        let ver = read_u32_le(&raw, 4);
+        let tree_size = read_u32_le(&raw, 8) as usize;
+        let header_size = if ver == 2 { 28usize } else { 12usize };
+        if raw.len() < header_size {
+            return Err(format!("VPK 文件截断: {}", vpk_path.display()));
+        }
+        let tree_end = (header_size + tree_size).min(raw.len());
+        let mut pos = header_size;
+        let mut entries = Vec::new();
+
+        while pos < tree_end {
+            let Some(ext) = read_cstr(&raw, &mut pos) else {
+                break;
+            };
+            if ext.is_empty() {
+                break;
+            }
+            while pos < tree_end {
+                let Some(path) = read_cstr(&raw, &mut pos) else {
+                    break;
+                };
+                if path.is_empty() {
+                    break;
+                }
+                while pos < tree_end {
+                    let Some(name) = read_cstr(&raw, &mut pos) else {
+                        break;
+                    };
+                    if name.is_empty() {
+                        break;
+                    }
+                    if pos + 18 > tree_end {
+                        break;
+                    }
+                    let preload_bytes = read_u16_le(&raw, pos + 4) as usize;
+                    let archive_index = read_u16_le(&raw, pos + 6);
+                    let entry_offset = read_u32_le(&raw, pos + 8);
+                    let entry_length = read_u32_le(&raw, pos + 12);
+                    let pre_start = pos + 18;
+                    pos = (pre_start + preload_bytes).min(tree_end);
+
+                    let preload = if preload_bytes > 0 && pre_start + preload_bytes <= raw.len() {
+                        raw[pre_start..pre_start + preload_bytes].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+
+                    entries.push(VpkDirEntry {
+                        ext: ext.clone(),
+                        path: path.clone(),
+                        name,
+                        archive_index,
+                        entry_offset,
+                        entry_length,
+                        preload,
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            vpk_path: vpk_path.to_path_buf(),
+            raw,
+            data_base_offset: header_size + tree_size,
+            entries,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn entries(&self) -> &[VpkDirEntry] {
+        &self.entries
+    }
+
+    pub fn find_entry(&self, ext: &str, path: &str, name: &str) -> Option<&VpkDirEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.ext == ext && e.path == path && e.name == name)
+    }
+
+    pub fn read_entry_bytes(&self, entry: &VpkDirEntry) -> Result<Vec<u8>, String> {
+        let total = entry.preload.len() + entry.entry_length as usize;
+        if total > 64 * 1024 * 1024 {
+            return Err(format!("VPK 条目过大 ({total} bytes)"));
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&entry.preload);
+        if entry.entry_length == 0 {
+            return Ok(out);
+        }
+        if entry.archive_index == 0x7FFF {
+            let start = self.data_base_offset + entry.entry_offset as usize;
+            let end = start + entry.entry_length as usize;
+            if end > self.raw.len() {
+                return Err("VPK 内联偏移越界".to_string());
+            }
+            out.extend_from_slice(&self.raw[start..end]);
+            return Ok(out);
+        }
+
+        let dir_name = self
+            .vpk_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "无效 VPK 文件名".to_string())?;
+        let prefix = dir_name
+            .strip_suffix("_dir.vpk")
+            .ok_or_else(|| format!("无法解析分卷 VPK 前缀: {dir_name}"))?;
+        let chunk_path = self
+            .vpk_path
+            .with_file_name(format!("{prefix}_{:03}.vpk", entry.archive_index));
+        let mut f = File::open(&chunk_path)
+            .map_err(|e| format!("打开分卷 {} 失败: {e}", chunk_path.display()))?;
+        f.seek(SeekFrom::Start(entry.entry_offset as u64))
+            .map_err(|e| format!("定位分卷偏移失败: {e}"))?;
+        let old_len = out.len();
+        out.resize(old_len + entry.entry_length as usize, 0);
+        f.read_exact(&mut out[old_len..])
+            .map_err(|e| format!("读取分卷数据失败: {e}"))?;
+        Ok(out)
+    }
+
+    pub fn read_text(&self, ext: &str, path: &str, name: &str) -> Result<String, String> {
+        let entry = self
+            .find_entry(ext, path, name)
+            .ok_or_else(|| format!("VPK 中未找到 {path}/{name}.{ext}"))?;
+        let bytes = self.read_entry_bytes(entry)?;
+        Ok(String::from_utf8_lossy(&bytes).to_string())
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TacticalVpkManifest {
+    patch: String,
+    vpk_path: String,
+    vpk_len: u64,
+    vpk_mtime: u64,
+    minimap_icon_count: usize,
+    item_icon_count: usize,
+    has_overview_img: bool,
+    has_minimal_overview_img: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct TacticalVpkSummary {
+    pub minimap_icon_count: usize,
+    pub item_icon_count: usize,
+    pub overview_png: Option<PathBuf>,
+    pub minimal_overview_png: Option<PathBuf>,
+}
+
+#[allow(dead_code)]
+fn build_short_names_desc(hero_db: &HeroDb) -> Vec<(String, u32)> {
+    let mut short_names_desc: Vec<(String, u32)> = hero_db
+        .by_short
+        .iter()
+        .map(|(s, &id)| (s.to_lowercase(), id))
+        .collect();
+    for (alias, canonical) in [
+        ("outworld_destroyer", "obsidian_destroyer"),
+        ("underlord", "abyssal_underlord"),
+        ("zeus", "zuus"),
+        ("io", "wisp"),
+        ("wraith_king", "skeleton_king"),
+        ("windranger", "windrunner"),
+        ("necrophos", "necrolyte"),
+        ("shadow_fiend", "nevermore"),
+        ("lifestealer", "life_stealer"),
+        ("clockwerk", "rattletrap"),
+        ("natures_prophet", "furion"),
+        ("doom", "doom_bringer"),
+        ("magnus", "magnataur"),
+        ("timbersaw", "shredder"),
+        ("centaur_warrunner", "centaur"),
+        ("treant_protector", "treant"),
+        ("vengeful_spirit", "vengefulspirit"),
+        ("queen_of_pain", "queenofpain"),
+    ] {
+        if let Some(&id) = hero_db.by_short.get(canonical) {
+            if !short_names_desc.iter().any(|(s, _)| s == alias) {
+                short_names_desc.push((alias.to_string(), id));
+            }
+        }
+    }
+    short_names_desc.sort_by_key(|alias| std::cmp::Reverse(alias.0.len()));
+    short_names_desc
+}
+
+/// Finds a `.vtex` texture stem referenced inside a compiled `.vmat_c` resource (e.g. `dota_tga_d8178876`).
+#[allow(dead_code)]
+fn extract_vtex_ref_from_vmat(vmat_bytes: &[u8], dir_prefix: &str) -> Option<String> {
+    let needle = dir_prefix.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() < vmat_bytes.len() {
+        if &vmat_bytes[i..i + needle.len()] == needle {
+            let start = i + needle.len();
+            let mut end = start;
+            while end < vmat_bytes.len() {
+                let b = vmat_bytes[end];
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let s = std::str::from_utf8(&vmat_bytes[start..end]).ok()?;
+            if let Some(stem) = s.strip_suffix(".vtex") {
+                return Some(stem.to_string());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Extracts all 7.42a tactical static visual assets from local `pak01_dir.vpk` (read-only):
+/// - `minimap_icons/`: all `panorama/images/heroes/icons/npc_dota_hero_*_png.vtex_c` (incl. Arcana/Persona)
+/// - `item_icons/`: monitored `panorama/images/items/{slug}_png.vtex_c`
+/// - `cache/map_overview_7.42a.png` & `cache/map_overview_minimal_7.42a.png`
+#[allow(dead_code)]
+pub fn ensure_tactical_vpk_assets_extracted(
+    hero_db: &HeroDb,
+    force: bool,
+) -> Result<TacticalVpkSummary, String> {
+    let dota_dir = find_dota_dir().ok_or_else(|| "未检测到本地 Dota 2 安装目录".to_string())?;
+    let dir_vpk = dota_dir.join("pak01_dir.vpk");
+    let meta = fs::metadata(&dir_vpk).map_err(|e| format!("读取 pak01_dir.vpk 失败: {e}"))?;
+    let vpk_len = meta.len();
+    let vpk_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let manifest_path = AppConfig::cache_dir().join("tactical_vpk_manifest.json");
+    let minimap_dir = AppConfig::minimap_icons_dir();
+    let item_dir = AppConfig::item_icons_dir();
+    let overview_path =
+        AppConfig::cache_dir().join(format!("map_overview_{TARGET_DOTA_PATCH}.png"));
+    let minimal_path =
+        AppConfig::cache_dir().join(format!("map_overview_minimal_{TARGET_DOTA_PATCH}.png"));
+
+    if !force {
+        if let Ok(text) = fs::read_to_string(&manifest_path) {
+            if let Ok(m) = serde_json::from_str::<TacticalVpkManifest>(&text) {
+                if m.patch == TARGET_DOTA_PATCH
+                    && m.vpk_len == vpk_len
+                    && m.vpk_mtime == vpk_mtime
+                    && m.minimap_icon_count >= 120
+                    && m.item_icon_count >= 40
+                    && count_pngs(&minimap_dir) >= 120
+                    && count_pngs(&item_dir) >= 40
+                {
+                    return Ok(TacticalVpkSummary {
+                        minimap_icon_count: m.minimap_icon_count,
+                        item_icon_count: m.item_icon_count,
+                        overview_png: overview_path.exists().then_some(overview_path),
+                        minimal_overview_png: minimal_path.exists().then_some(minimal_path),
+                    });
+                }
+            }
+        }
+    }
+
+    if hero_db.by_short.is_empty() {
+        return Err("英雄元数据为空，暂无法匹配 VPK 小地图图标".to_string());
+    }
+
+    let vpk = VpkArchive::open(&dir_vpk)?;
+    let short_names_desc = build_short_names_desc(hero_db);
+    let wanted_items: HashSet<&str> = KEY_MONITORED_ITEM_SLUGS.iter().copied().collect();
+
+    let mut minimap_ok = 0usize;
+    let mut item_ok = 0usize;
+
+    for entry in vpk.entries() {
+        if entry.ext != "vtex_c" {
+            continue;
+        }
+        if entry.path == "panorama/images/heroes/icons" && entry.name.starts_with("npc_dota_hero_")
+        {
+            if let Some((hero_id, variant)) =
+                resolve_hero_portrait_name(&entry.name, &short_names_desc)
+            {
+                if let Ok(raw) = vpk.read_entry_bytes(entry) {
+                    if let Some(img) = decode_vtex_c(&raw) {
+                        let out_path = minimap_dir.join(format!("{hero_id}_{variant}.png"));
+                        if img.save(&out_path).is_ok() {
+                            minimap_ok += 1;
+                        }
+                    }
+                }
+            }
+        } else if entry.path == "panorama/images/items" {
+            let slug = entry.name.strip_suffix("_png").unwrap_or(&entry.name);
+            if wanted_items.contains(slug) {
+                if let Ok(raw) = vpk.read_entry_bytes(entry) {
+                    if let Some(img) = decode_vtex_c(&raw) {
+                        let out_path = item_dir.join(format!("{slug}.png"));
+                        if img.save(&out_path).is_ok() {
+                            item_ok += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_overview_img = false;
+    if let Some(vmat_ent) = vpk.find_entry("vmat_c", "materials/overviews", "dota") {
+        if let Ok(vmat_bytes) = vpk.read_entry_bytes(vmat_ent) {
+            if let Some(stem) = extract_vtex_ref_from_vmat(&vmat_bytes, "materials/overviews/") {
+                if let Some(vtex_ent) = vpk.find_entry("vtex_c", "materials/overviews", &stem) {
+                    if let Ok(raw) = vpk.read_entry_bytes(vtex_ent) {
+                        if let Some(img) = decode_vtex_c(&raw) {
+                            if img.save(&overview_path).is_ok() {
+                                has_overview_img = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_minimal_overview_img = false;
+    if let Some(vmat_ent) = vpk.find_entry("vmat_c", "materials/overviews", "dota_minimal") {
+        if let Ok(vmat_bytes) = vpk.read_entry_bytes(vmat_ent) {
+            if let Some(stem) = extract_vtex_ref_from_vmat(&vmat_bytes, "materials/overviews/") {
+                if let Some(vtex_ent) = vpk.find_entry("vtex_c", "materials/overviews", &stem) {
+                    if let Ok(raw) = vpk.read_entry_bytes(vtex_ent) {
+                        if let Some(img) = decode_vtex_c(&raw) {
+                            if img.save(&minimal_path).is_ok() {
+                                has_minimal_overview_img = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let manifest = TacticalVpkManifest {
+        patch: TARGET_DOTA_PATCH.to_string(),
+        vpk_path: dir_vpk.to_string_lossy().to_string(),
+        vpk_len,
+        vpk_mtime,
+        minimap_icon_count: minimap_ok,
+        item_icon_count: item_ok,
+        has_overview_img,
+        has_minimal_overview_img,
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+        let _ = storage::atomic_write(&manifest_path, json.as_bytes());
+    }
+
+    Ok(TacticalVpkSummary {
+        minimap_icon_count: minimap_ok,
+        item_icon_count: item_ok,
+        overview_png: has_overview_img.then_some(overview_path),
+        minimal_overview_png: has_minimal_overview_img.then_some(minimal_path),
+    })
+}
+
+/// Loads extracted minimap hero icon paths ONLY for the specified hero IDs (e.g. the 5 enemies in a live match).
+pub fn load_minimap_icon_paths_for_heroes(hero_ids: &[u32]) -> HashMap<u32, Vec<PathBuf>> {
+    let wanted: HashSet<u32> = hero_ids.iter().copied().filter(|&id| id > 0).collect();
+    let mut map: HashMap<u32, Vec<PathBuf>> = HashMap::new();
+    let dir = AppConfig::minimap_icons_dir();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return map;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("png") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(id_str) = stem.split('_').next() else {
+            continue;
+        };
+        if let Ok(hero_id) = id_str.parse::<u32>() {
+            if wanted.contains(&hero_id) {
+                map.entry(hero_id).or_default().push(p);
+            }
+        }
+    }
+    for list in map.values_mut() {
+        list.sort_by_key(|p| {
+            let is_base = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.ends_with("_base"))
+                .unwrap_or(false);
+            if is_base {
+                0
+            } else {
+                1
+            }
+        });
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "reads locally installed Dota 2 7.42a pak01_dir.vpk (read-only)"]
+    fn extracts_real_local_742a_tactical_vpk_assets() {
+        let db = HeroDb::load_from_cache();
+        assert!(
+            !db.by_short.is_empty(),
+            "HeroDb cache must be populated before running VPK asset test"
+        );
+        let summary =
+            ensure_tactical_vpk_assets_extracted(&db, true).expect("extract 7.42a tactical assets");
+        println!(
+            "7.42a VPK Tactical Assets: minimap_icons={} item_icons={} overview={:?} minimal={:?}",
+            summary.minimap_icon_count,
+            summary.item_icon_count,
+            summary.overview_png,
+            summary.minimal_overview_png,
+        );
+        assert!(summary.minimap_icon_count >= 120);
+        assert!(summary.item_icon_count >= 45);
+        assert!(summary.overview_png.is_some());
+        assert!(summary.minimal_overview_png.is_some());
+    }
 }

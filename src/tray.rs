@@ -33,6 +33,7 @@ const MENU_SCAN_NOW: usize = 2004;
 const MENU_TOGGLE_MON: usize = 2005;
 const MENU_SLEEP_NOW: usize = 2006;
 const MENU_EXIT: usize = 2007;
+const MENU_CYCLE_TACTICAL: usize = 2008;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -42,6 +43,7 @@ pub enum TrayAction {
     ScanNow,
     ToggleMonitoring,
     SleepNow,
+    CycleTacticalMode,
     Exit,
 }
 
@@ -187,6 +189,12 @@ fn show_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(
             menu,
             MF_STRING,
+            MENU_CYCLE_TACTICAL,
+            w!("切换局内战术叠加 (F6)"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
             MENU_TOGGLE_STRATZ,
             w!("STRATZ 网页窗口 (F9)"),
         );
@@ -306,6 +314,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 MENU_SCAN_NOW => dispatch_action(TrayAction::ScanNow),
                 MENU_TOGGLE_MON => dispatch_action(TrayAction::ToggleMonitoring),
                 MENU_SLEEP_NOW => dispatch_action(TrayAction::SleepNow),
+                MENU_CYCLE_TACTICAL => dispatch_action(TrayAction::CycleTacticalMode),
                 MENU_EXIT => dispatch_action(TrayAction::Exit),
                 _ => {}
             }

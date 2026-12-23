@@ -5,6 +5,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+/// Strictly enforced Dota 2 patch baseline for map geometry, neutral camps, and creep rules.
+/// Legacy map/camp datasets from older patches must never be loaded or hardcoded.
+pub const TARGET_DOTA_PATCH: &str = "7.42a";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Position {
@@ -125,6 +129,204 @@ impl NormRect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitQueryPanelMode {
+    /// Default (zero control disruption): uncheck "Unit query overrides hero control console"
+    /// (`dota_hud_new_query_panel 0`), showing 6 main items in a non-intrusive side panel.
+    #[default]
+    SideQueryPanel,
+    /// Optional compatibility mode (`dota_hud_new_query_panel 1`): bottom console override
+    /// displaying 6 main items + 3 backpack slots + neutral slot.
+    BottomConsole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimapVisualMode {
+    /// Recommended: enable "Always show hero icons on minimap" (`dota_minimap_always_draw_hero_icons 1`).
+    #[default]
+    HeroIcons,
+    /// Fallback: directional arrows with distinct 10-slot player colors.
+    ColoredArrows,
+    /// Degraded fallback: directional arrows with simplified red/green colors (count-only).
+    SimpleRedGreenArrows,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TacticalHudMode {
+    #[default]
+    Farm,
+    Hunt,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TacticalConfig {
+    /// Enable lightweight live-match tactical overlay when GSI enters `GAME_IN_PROGRESS`.
+    pub enabled_in_match: bool,
+    /// False = bottom-left minimap (default); true = bottom-right minimap.
+    pub minimap_on_right: bool,
+    pub minimap_visual_mode: MinimapVisualMode,
+    /// True = simple minimap background (`dota_minimap_simple_background 1`).
+    pub minimap_simple_bg: bool,
+    /// Optional calibrated minimap hero icon diameter in pixels (at capture scale).
+    pub minimap_icon_px: Option<f32>,
+    pub unit_query_mode: UnitQueryPanelMode,
+    /// Click-through overlay by default (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`).
+    pub overlay_click_through: bool,
+    /// Visual opacity multiplier for the minimap-coincident vector overlay (0.2..=1.0).
+    pub map_overlay_opacity: f32,
+    /// Dock compact intel strip directly above the minimap outer edge.
+    pub strip_dock_above_minimap: bool,
+    /// Normalized ROI for the in-game minimap (16:9 bottom-left default; 1:1 overlay target).
+    pub minimap_rect: NormRect,
+    /// Normalized ROIs for in-game top-bar hero portraits (distinct from draft top-bar).
+    pub ingame_radiant_topbar: [NormRect; 5],
+    pub ingame_dire_topbar: [NormRect; 5],
+    /// Side query panel ROIs (`dota_hud_new_query_panel 0`, right edge of screen).
+    pub side_query_portrait: NormRect,
+    pub side_query_items: [NormRect; 6],
+    /// Bottom console override ROIs (`dota_hud_new_query_panel 1`).
+    pub bottom_query_portrait: NormRect,
+    pub bottom_query_items: [NormRect; 6],
+    pub bottom_query_backpack: [NormRect; 3],
+    pub bottom_query_neutral: NormRect,
+}
+
+impl Default for TacticalConfig {
+    fn default() -> Self {
+        let (ingame_radiant_topbar, ingame_dire_topbar) = default_16x9_ingame_topbar_rois();
+        let (side_query_portrait, side_query_items) = default_16x9_side_query_rois();
+        let (
+            bottom_query_portrait,
+            bottom_query_items,
+            bottom_query_backpack,
+            bottom_query_neutral,
+        ) = default_16x9_bottom_query_rois();
+        Self {
+            enabled_in_match: true,
+            minimap_on_right: false,
+            minimap_visual_mode: MinimapVisualMode::HeroIcons,
+            minimap_simple_bg: true,
+            minimap_icon_px: None,
+            unit_query_mode: UnitQueryPanelMode::SideQueryPanel,
+            overlay_click_through: true,
+            map_overlay_opacity: 0.75,
+            strip_dock_above_minimap: true,
+            minimap_rect: default_16x9_minimap_rect(false),
+            ingame_radiant_topbar,
+            ingame_dire_topbar,
+            side_query_portrait,
+            side_query_items,
+            bottom_query_portrait,
+            bottom_query_items,
+            bottom_query_backpack,
+            bottom_query_neutral,
+        }
+    }
+}
+
+/// Default 16:9 Dota 2 Reborn minimap normalized rectangle (standard 244x244 @ 1080p).
+/// Adjustable in F10 Calibration for "Extra Large Minimap" (280x280) or custom scaling.
+pub fn default_16x9_minimap_rect(on_right: bool) -> NormRect {
+    let w = 244.0 / 1920.0;
+    let h = 244.0 / 1080.0;
+    let x = if on_right { 1.0 - w } else { 0.0 };
+    let y = 1.0 - h;
+    NormRect::new(x, y, w, h)
+}
+
+/// Default 16:9 Dota 2 `7.42a` in-game top-bar hero portrait slots.
+/// Derived from Valve `dota_hud_top_bar.vcss_c` (`width:66px`, `margin:-4px` -> `step:62px`)
+/// and live-verified 10/10 (`0.908..1.000` ZNCC) on 16:9 4K Dota 2 `7.42a`.
+pub fn default_16x9_ingame_topbar_rois() -> ([NormRect; 5], [NormRect; 5]) {
+    let slot_w = 64.0 / 1920.0;
+    let slot_step = 62.0 / 1920.0;
+    let y = 0.0;
+    let h = 34.0 / 1080.0;
+    let rad_start_x = 0.2810;
+    let dire_start_x = 0.5520;
+
+    let mut rad = [NormRect::new(0.0, y, slot_w, h); 5];
+    let mut dire = [NormRect::new(0.0, y, slot_w, h); 5];
+    for i in 0..5 {
+        rad[i] = NormRect::new(rad_start_x + i as f32 * slot_step, y, slot_w, h);
+        dire[i] = NormRect::new(dire_start_x + i as f32 * slot_step, y, slot_w, h);
+    }
+    (rad, dire)
+}
+
+/// Tournament / Pro-spectator 16:9 Dota 2 `7.42a` in-game top-bar hero portrait slots.
+/// In Valve `dota_hud_top_bar.vcss_c`, `.TournamentGame .TopBarTeamInfo` (`width:66px`,
+/// `margin:-4px` -> `62px`, exactly 1 hero slot) becomes visible beside the center score,
+/// shifting Radiant slots outward left by `1 * slot_step` and Dire slots outward right by `1 * slot_step`.
+pub fn default_16x9_tournament_ingame_topbar_rois() -> ([NormRect; 5], [NormRect; 5]) {
+    let (mut rad, mut dire) = default_16x9_ingame_topbar_rois();
+    let team_info_shift = 62.0 / 1920.0;
+    for r in &mut rad {
+        r.x = (r.x - team_info_shift).max(0.0);
+    }
+    for r in &mut dire {
+        r.x = (r.x + team_info_shift).min(1.0 - r.w);
+    }
+    (rad, dire)
+}
+
+/// Default 16:9 Side Unit Query Panel ROIs (`dota_hud_new_query_panel 0`, right edge).
+/// Derived from Valve `dota_hud_query_unit.vcss_c` (`#QueryUnit margin-top: 600px`,
+/// `#PortraitContainer` on the right edge, `DOTAInventory` 3x2 grid immediately to its left).
+pub fn default_16x9_side_query_rois() -> (NormRect, [NormRect; 6]) {
+    let portrait = NormRect::new(0.9385, 0.5960, 0.044, 0.072);
+    let item_w = 0.025;
+    let item_h = 0.034;
+    let start_x = 0.8645;
+    let start_y = 0.6385;
+    let dx = 0.0260;
+    let dy = 0.0345;
+    let items = [
+        NormRect::new(start_x, start_y, item_w, item_h),
+        NormRect::new(start_x + dx, start_y, item_w, item_h),
+        NormRect::new(start_x + 2.0 * dx, start_y, item_w, item_h),
+        NormRect::new(start_x, start_y + dy, item_w, item_h),
+        NormRect::new(start_x + dx, start_y + dy, item_w, item_h),
+        NormRect::new(start_x + 2.0 * dx, start_y + dy, item_w, item_h),
+    ];
+    (portrait, items)
+}
+
+/// Default 16:9 Bottom Console Override ROIs (`dota_hud_new_query_panel 1`),
+/// live-verified against 4K Dota 2 `7.42a` HUD slot dividers.
+pub fn default_16x9_bottom_query_rois() -> (NormRect, [NormRect; 6], [NormRect; 3], NormRect) {
+    let portrait = NormRect::new(0.273, 0.864, 0.056, 0.130);
+    let item_w = 0.0318;
+    let item_h = 0.0389;
+    let start_x = 0.5922;
+    let start_y = 0.8704;
+    let dx = 0.0344;
+    let dy = 0.0444;
+    let items = [
+        NormRect::new(start_x, start_y, item_w, item_h),
+        NormRect::new(start_x + dx, start_y, item_w, item_h),
+        NormRect::new(start_x + 2.0 * dx, start_y, item_w, item_h),
+        NormRect::new(start_x, start_y + dy, item_w, item_h),
+        NormRect::new(start_x + dx, start_y + dy, item_w, item_h),
+        NormRect::new(start_x + 2.0 * dx, start_y + dy, item_w, item_h),
+    ];
+    let bp_y = 0.9593;
+    let bp_h = 0.0287;
+    let backpack = [
+        NormRect::new(start_x, bp_y, item_w, bp_h),
+        NormRect::new(start_x + dx, bp_y, item_w, bp_h),
+        NormRect::new(start_x + 2.0 * dx, bp_y, item_w, bp_h),
+    ];
+    let neutral = NormRect::new(0.6975, 0.9030, 0.024, 0.042);
+    (portrait, items, backpack, neutral)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -176,6 +378,8 @@ pub struct AppConfig {
     pub hud_w: u32,
     pub hud_h: u32,
     pub hud_opacity: f32,
+    /// In-game tactical safe/danger zone & enemy intel settings
+    pub tactical: TacticalConfig,
 }
 
 impl Default for AppConfig {
@@ -209,6 +413,7 @@ impl Default for AppConfig {
             hud_w: 452,
             hud_h: 680,
             hud_opacity: 0.94,
+            tactical: TacticalConfig::default(),
         }
     }
 }
@@ -284,6 +489,19 @@ impl AppConfig {
 
     pub fn selection_templates_dir() -> PathBuf {
         let dir = Self::app_data_dir().join("selection_templates");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn minimap_icons_dir() -> PathBuf {
+        let dir = Self::app_data_dir().join("minimap_icons");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[allow(dead_code)]
+    pub fn item_icons_dir() -> PathBuf {
+        let dir = Self::app_data_dir().join("item_icons");
         let _ = fs::create_dir_all(&dir);
         dir
     }
@@ -377,5 +595,21 @@ mod tests {
         )
         .expect("legacy config should remain readable");
         assert_eq!(cfg.player_name, "WIND");
+        assert_eq!(TARGET_DOTA_PATCH, "7.42a");
+        assert!(!cfg.tactical.minimap_on_right);
+        assert_eq!(
+            cfg.tactical.unit_query_mode,
+            UnitQueryPanelMode::SideQueryPanel
+        );
+        assert_eq!(
+            cfg.tactical.minimap_visual_mode,
+            MinimapVisualMode::HeroIcons
+        );
+        assert!(cfg.tactical.overlay_click_through);
+    }
+
+    #[test]
+    fn target_dota_patch_is_pinned_to_7_42a() {
+        assert_eq!(TARGET_DOTA_PATCH, "7.42a");
     }
 }

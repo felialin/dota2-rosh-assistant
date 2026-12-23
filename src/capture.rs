@@ -18,8 +18,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowTextW, SetWindowDisplayAffinity, SM_CXSCREEN,
-    SM_CYSCREEN, WDA_EXCLUDEFROMCAPTURE,
+    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId,
+    SetWindowDisplayAffinity, SM_CXSCREEN, SM_CYSCREEN, WDA_EXCLUDEFROMCAPTURE,
 };
 
 /// Releases unused COM/WinRT libraries and asks Windows to trim the process working set.
@@ -41,33 +41,69 @@ pub fn exclude_window_from_capture(raw_hwnd: isize) {
     }
 }
 
-fn foreground_title_lower() -> Option<String> {
+fn foreground_window_identity() -> Option<(String, String, u32)> {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
             return None;
         }
-        let mut buf = [0u16; 256];
-        let len = GetWindowTextW(hwnd, &mut buf);
-        if len <= 0 {
+        let mut title_buf = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        if title_len <= 0 {
             return None;
         }
-        Some(String::from_utf16_lossy(&buf[..len as usize]).to_lowercase())
+        let title = String::from_utf16_lossy(&title_buf[..title_len as usize]).to_lowercase();
+
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize]).to_lowercase()
+        } else {
+            String::new()
+        };
+
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        Some((title, class_name, pid))
     }
+}
+
+fn is_dota2_window_identity(
+    title_lower: &str,
+    class_lower: &str,
+    fg_pid: u32,
+    self_pid: u32,
+    allow_own_hud: bool,
+) -> bool {
+    let trimmed = title_lower.trim();
+    let is_dota_game = trimmed == "dota 2"
+        || (class_lower == "sdl_app" && (trimmed == "dota2" || trimmed.starts_with("dota 2")));
+    if is_dota_game {
+        return true;
+    }
+    if allow_own_hud && fg_pid == self_pid && trimmed.contains("r.o.s.h.") {
+        // Allow our own transparent/excluded HUD window while excluding modal calibration or webviews.
+        return !trimmed.contains("校准")
+            && !trimmed.contains("stratz")
+            && !trimmed.contains("d2pt");
+    }
+    false
 }
 
 /// Returns true strictly if Dota 2 itself is currently the foreground window (excludes our own HUD).
 pub fn is_dota2_foreground_strict() -> bool {
-    foreground_title_lower()
-        .map(|t| t.contains("dota 2") || t.contains("dota2"))
+    let self_pid = std::process::id();
+    foreground_window_identity()
+        .map(|(t, c, pid)| is_dota2_window_identity(&t, &c, pid, self_pid, false))
         .unwrap_or(false)
 }
 
 /// Returns true if Dota 2 (or our own R.O.S.H. HUD window) is currently the foreground window.
-/// Prevents scanning random desktop/browser windows when not playing, while allowing clicks on the HUD.
+/// Prevents scanning random desktop/IDE/browser windows whose titles happen to contain "dota2".
 pub fn is_dota2_foreground() -> bool {
-    foreground_title_lower()
-        .map(|t| t.contains("dota 2") || t.contains("dota2") || t.contains("r.o.s.h."))
+    let self_pid = std::process::id();
+    foreground_window_identity()
+        .map(|(t, c, pid)| is_dota2_window_identity(&t, &c, pid, self_pid, true))
         .unwrap_or(false)
 }
 
@@ -308,4 +344,61 @@ pub fn encode_jpeg_data_url(
         "data:image/jpeg;base64,{}",
         BASE64.encode(out.into_inner())
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_dota2_window_identity;
+
+    #[test]
+    fn foreground_identity_rejects_ide_and_browser_windows_containing_dota2() {
+        assert!(is_dota2_window_identity(
+            "dota 2", "sdl_app", 100, 200, false
+        ));
+        assert!(is_dota2_window_identity(
+            "dota 2", "sdl_app", 100, 200, true
+        ));
+        assert!(!is_dota2_window_identity(
+            "项目功能模块与图谱查看 - dota2-rosh-assistant",
+            "chrome_widgetwin_1",
+            300,
+            200,
+            true
+        ));
+        assert!(!is_dota2_window_identity(
+            "dota 2 - twitch - google chrome",
+            "chrome_widgetwin_1",
+            301,
+            200,
+            true
+        ));
+        assert!(is_dota2_window_identity(
+            "r.o.s.h. 选人助手",
+            "window class",
+            200,
+            200,
+            true
+        ));
+        assert!(!is_dota2_window_identity(
+            "r.o.s.h. 选人助手",
+            "window class",
+            200,
+            200,
+            false
+        ));
+        assert!(!is_dota2_window_identity(
+            "框选校准 - r.o.s.h. 选人助手",
+            "window class",
+            200,
+            200,
+            true
+        ));
+        assert!(!is_dota2_window_identity(
+            "r.o.s.h. readme - notepad",
+            "notepad",
+            999,
+            200,
+            true
+        ));
+    }
 }

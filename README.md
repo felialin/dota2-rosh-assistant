@@ -11,7 +11,7 @@
 ## 运行要求
 
 - Windows 10 或 Windows 11
-- 已安装 Dota 2 和 Microsoft Edge WebView2 Runtime
+- 已安装 Dota 2（当前项目数据基线：**`7.42a`**，地图与局内数据严格对齐当前版本，不采用旧版本地图和数据）和 Microsoft Edge WebView2 Runtime
 - 16:9 单屏无边框窗口模式
 - 简体中文界面用于角色 OCR。英雄识别和推荐仍可在部分其他语言设置下运行，但角色 OCR 的准确率会下降。
 
@@ -30,6 +30,8 @@
 - **饰品 / 至宝 / 身心容错**：启动时以静态只读方式从本地 `pak01_dir.vpk` 提取官方英雄与至宝/身心/款式头像，结合多特征 ZNCC（RGB + 灰度 + 小范围位移微调）匹配；若遇特殊饰品头像漏识，在浮窗点击对应格手动修正后可一键 **“记住当前头像”**，永久加入自定义模板库。
 - **可视化框选校准（F10）**：归一化比例 `[0, 1]` 适配 1080p / 2K / 4K（已默认开启 Per-Monitor DPI v2 感知），支持加载历史选人截图离线测试、**均匀分布中间 3 框**、**天辉镜像到夜魇**、实时预览识别结果与置信差值 `Δ`。
 - **官方中文英雄库**：自动从 OpenDota 拉取英雄元数据、从 Valve 官方公开源拉取简体中文译名、从 Steam/STRATZ CDN 并发缓存全部英雄横向头像。
+- **7.42a 打钱路线与战术 HUD**：运行时从本地 `maps/dota.vpk` 与 `pak01_dir.vpk` 只读提取地图、营地、兵线路径和目标点，结合营地状态、兵线窗口、英雄清野能力、Twin Gate 以及区域风险生成一分钟滚动路线。每一段移动也会采样中途区域风险，高危河道、敌方腹地和传送入口会进入路线评分并触发避险重算。
+- **敌方位置与进攻判断**：使用小地图观测、最近移动方向、区域转移、英雄定位、装备确认、视野覆盖和反蹲风险生成危险区与 Hunt 目标。录像审计工具支持用 Combat Log 的事件级可见正证据校准位置预测，但 SourceTV 全图真值不会被伪装成玩家视野。
 
 ## 快捷键
 
@@ -64,6 +66,18 @@ cargo test -- --ignored --nocapture
 # 构建发布版可执行文件
 cargo build --release
 ```
+
+### 离线录像审计
+
+项目附带一个独立的只读 Source 2 录像审计工具。它从 `.dem` 中导出每秒一次的英雄位置、血量和生死状态，用于校准位置预测与路线效率。SourceTV 录像包含战争迷雾下的全图真值，导出的数据不能直接代表玩家当时可见的信息。
+
+```powershell
+cargo run --manifest-path tools/replay_audit/Cargo.toml -- `
+  "D:\Steam\steamapps\common\dota 2 beta\game\dota\replays\<match>.dem" `
+  "data\replay_audit\<match>.json"
+```
+
+详细字段和版本注意事项见 `tools/replay_audit/README.md`。
 
 ### 运行联网测试
 

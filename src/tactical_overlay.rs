@@ -10,9 +10,13 @@
 //!    Short-Horizon **Step 1** (silent radial breathing beacon + bold cased arrow + micro-action),
 //!    **Step 2** (clean follow-up), **Next-Minute Anchor** (hollow dashed diamond `⇢`), and
 //!    calibrated high-confidence danger zones.
-//! 4. **Zero CV feedback loop & native click-through**: `WDA_EXCLUDEFROMCAPTURE` excludes the
-//!    overlay from screen capture, while `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` + `WM_NCHITTEST`
-//!    keep the minimap 100% pass-through without ever stealing Dota 2 focus.
+//! 4. **Zero CV feedback loop & kernel-level cross-process click-through**: `WDA_EXCLUDEFROMCAPTURE`
+//!    excludes the overlay from screen capture. The DirectComposition visual `HWND` permanently carries
+//!    `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` (on Win32,
+//!    `WS_EX_TRANSPARENT` requires `WS_EX_LAYERED` for cross-process mouse pass-through), so the
+//!    Dota 2 minimap can NEVER be blocked even while unlocked. When unlocked (`Ctrl+F6`), a separate
+//!    invisible hit-catcher `HWND` scoped strictly to the top strip (`y < strip_h`, clipped via
+//!    `SetWindowRgn` to active buttons) handles strip clicks without overlapping the minimap.
 
 use crate::capture;
 use crate::config::{AppConfig, TacticalHudMode};
@@ -65,17 +69,18 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, DeleteObject, ScreenToClient, SetWindowRgn, RGN_OR,
+};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowLongW,
-    RegisterClassExW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-    ShowWindow, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-    MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassExW,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HCURSOR,
+    HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -706,13 +711,22 @@ impl D2dCompositor {
 }
 
 /// Native Win32 hardware-composited (Direct2D 1.1 + DirectComposition) tactical overlay window.
+///
+/// Uses a two-HWND split for bulletproof cross-process click-through:
+/// - `hwnd`: DirectComposition visual surface with `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`
+///   permanently enabled, so Dota 2's minimap ALWAYS receives mouse clicks in both locked & unlocked modes.
+/// - `strip_hit_hwnd`: invisible hit-catcher strictly bounded to the top strip (`y < strip_h`, 0px overlap
+///   with the minimap) and clipped via `SetWindowRgn` to active buttons, shown ONLY when unlocked.
 pub struct TacticalOverlayWindow {
     hwnd: HWND,
+    strip_hit_hwnd: Option<HWND>,
     layout: OverlayLayout,
     hit_state: Arc<Mutex<SharedHitState>>,
     ctx_ptr: *mut WndCallbackContext,
     compositor: Option<D2dCompositor>,
     visible: bool,
+    strip_hit_visible: bool,
+    last_hit_rgn_rects: Vec<[i32; 4]>,
     last_render_sig: String,
     icon_cache: HashMap<u32, Option<CachedHeroIcon>>,
     created_at: Instant,
@@ -733,16 +747,20 @@ impl TacticalOverlayWindow {
             regions: Vec::new(),
         }));
 
-        let mut ex_style =
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        if click_through {
-            ex_style |= WS_EX_TRANSPARENT;
-        }
+        // CRITICAL Win32 rule: `WS_EX_TRANSPARENT` requires `WS_EX_LAYERED` for cross-process
+        // click-through (e.g. passing clicks to Dota 2). Keeping it permanently on `hwnd` ensures
+        // the DirectComposition visual layer NEVER intercepts minimap clicks.
+        let visual_ex_style = WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE;
 
         let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
         let hwnd = unsafe {
             CreateWindowExW(
-                ex_style,
+                visual_ex_style,
                 OVERLAY_CLASS_NAME,
                 w!("R.O.S.H. 局内战术叠加"),
                 WS_POPUP,
@@ -758,6 +776,31 @@ impl TacticalOverlayWindow {
         }
         .map_err(|e| format!("创建 DirectComposition 透明叠加窗口失败: {e}"))?;
 
+        // Invisible top-strip-only hit catcher (strictly above the minimap, 0px overlap).
+        let strip_hit_hwnd = if layout.strip_h > 0 {
+            let hit_ex_style =
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            unsafe {
+                CreateWindowExW(
+                    hit_ex_style,
+                    OVERLAY_CLASS_NAME,
+                    w!("R.O.S.H. 战术顶栏交互层"),
+                    WS_POPUP,
+                    layout.win_x,
+                    layout.win_y,
+                    layout.win_w as i32,
+                    layout.strip_h as i32,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+            }
+            .ok()
+        } else {
+            None
+        };
+
         let ctx = Box::new(WndCallbackContext {
             hit_state: Arc::clone(&hit_state),
             on_action: Box::new(on_action),
@@ -766,6 +809,10 @@ impl TacticalOverlayWindow {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            if let Some(hit_hwnd) = strip_hit_hwnd {
+                SetWindowLongPtrW(hit_hwnd, GWLP_USERDATA, ctx_ptr as isize);
+                let _ = SetWindowDisplayAffinity(hit_hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
         }
 
         let compositor = unsafe { D2dCompositor::new(hwnd, layout.win_w, layout.win_h)? };
@@ -773,16 +820,85 @@ impl TacticalOverlayWindow {
 
         Ok(Self {
             hwnd,
+            strip_hit_hwnd,
             layout,
             hit_state,
             ctx_ptr,
             compositor: Some(compositor),
             visible: false,
+            strip_hit_visible: false,
+            last_hit_rgn_rects: Vec::new(),
             last_render_sig: String::new(),
             icon_cache: HashMap::new(),
             created_at: now,
             last_present_at: now,
         })
+    }
+
+    /// Synchronizes the invisible top-strip hit window (`y < strip_h`) so clicks on strip cards work
+    /// when unlocked while keeping 100% of the minimap and empty padding click-through to Dota 2.
+    fn sync_strip_hit_window(&mut self, click_through: bool, regions: &[HitRegion]) {
+        let Some(hit_hwnd) = self.strip_hit_hwnd else {
+            return;
+        };
+        let strip_h = self.layout.strip_h as i32;
+        let win_w = self.layout.win_w as i32;
+
+        let mut rects: Vec<[i32; 4]> = Vec::new();
+        if self.visible && !click_through && strip_h > 0 {
+            for r in regions {
+                let x0 = (r.x.floor() as i32).clamp(0, win_w);
+                let y0 = (r.y.floor() as i32).clamp(0, strip_h);
+                let x1 = ((r.x + r.w).ceil() as i32).clamp(0, win_w);
+                let y1 = ((r.y + r.h).ceil() as i32).clamp(0, strip_h);
+                if x1 > x0 && y1 > y0 {
+                    rects.push([x0, y0, x1, y1]);
+                }
+            }
+        }
+
+        unsafe {
+            if rects.is_empty() {
+                if self.strip_hit_visible {
+                    let _ = ShowWindow(hit_hwnd, SW_HIDE);
+                    self.strip_hit_visible = false;
+                }
+                return;
+            }
+
+            if rects != self.last_hit_rgn_rects {
+                let combined = CreateRectRgn(0, 0, 0, 0);
+                if !combined.is_invalid() {
+                    for &[x0, y0, x1, y1] in &rects {
+                        let part = CreateRectRgn(x0, y0, x1, y1);
+                        if !part.is_invalid() {
+                            let _ = CombineRgn(Some(combined), Some(combined), Some(part), RGN_OR);
+                            let _ = DeleteObject(part.into());
+                        }
+                    }
+                    // Windows takes ownership of `combined` on success (non-zero return).
+                    if SetWindowRgn(hit_hwnd, Some(combined), false) == 0 {
+                        let _ = DeleteObject(combined.into());
+                    } else {
+                        self.last_hit_rgn_rects = rects;
+                    }
+                }
+            }
+
+            if !self.strip_hit_visible {
+                let _ = ShowWindow(hit_hwnd, SW_SHOWNOACTIVATE);
+                self.strip_hit_visible = true;
+            }
+            let _ = SetWindowPos(
+                hit_hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 
     fn ensure_icons_cached(&mut self, snap: &TacticalSnapshotPayload) {
@@ -814,37 +930,16 @@ impl TacticalOverlayWindow {
     }
 
     pub fn set_click_through(&mut self, click_through: bool) {
-        if let Ok(mut hs) = self.hit_state.lock() {
+        let cached_regions = if let Ok(mut hs) = self.hit_state.lock() {
             hs.click_through = click_through;
             if click_through {
                 hs.selected_enemy_id = None;
             }
-        }
-        unsafe {
-            let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            let mut next = cur
-                | WS_EX_NOREDIRECTIONBITMAP.0
-                | WS_EX_TOPMOST.0
-                | WS_EX_TOOLWINDOW.0
-                | WS_EX_NOACTIVATE.0;
-            if click_through {
-                next |= WS_EX_TRANSPARENT.0;
-            } else {
-                next &= !WS_EX_TRANSPARENT.0;
-            }
-            if next != cur {
-                let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
-        }
+            hs.regions.clone()
+        } else {
+            Vec::new()
+        };
+        self.sync_strip_hit_window(click_through, &cached_regions);
         self.last_render_sig.clear();
     }
 
@@ -853,6 +948,12 @@ impl TacticalOverlayWindow {
             let _ = ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
         self.visible = show;
+        let (click_through, cached_regions) = self
+            .hit_state
+            .lock()
+            .map(|hs| (hs.click_through, hs.regions.clone()))
+            .unwrap_or((true, Vec::new()));
+        self.sync_strip_hit_window(click_through, &cached_regions);
     }
 
     pub fn invalidate(&mut self) {
@@ -931,6 +1032,7 @@ impl TacticalOverlayWindow {
                 }
             }
 
+            let regions_for_sync = regions.clone();
             if let Ok(mut hs) = self.hit_state.lock() {
                 hs.click_through = snap.click_through;
                 hs.regions = regions;
@@ -950,6 +1052,7 @@ impl TacticalOverlayWindow {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+            self.sync_strip_hit_window(snap.click_through, &regions_for_sync);
         }
 
         if device_lost {
@@ -964,6 +1067,10 @@ impl Drop for TacticalOverlayWindow {
     fn drop(&mut self) {
         self.compositor = None;
         unsafe {
+            if let Some(hit_hwnd) = self.strip_hit_hwnd.take() {
+                SetWindowLongPtrW(hit_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hit_hwnd);
+            }
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
             if !self.ctx_ptr.is_null() {
@@ -3626,5 +3733,113 @@ mod tests {
                 "Direct2D frame render exceeded 25ms budget: {avg_ms:.3} ms"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "live desktop DWM verification of real TacticalOverlayWindow locked & unlocked cross-process click-through"]
+    fn verify_live_overlay_window_never_blocks_minimap_across_processes() {
+        let mut cfg = AppConfig::default();
+        // Put the test overlay in a small top-left region (does not disturb the bottom-left minimap)
+        cfg.tactical.minimap_rect = crate::config::NormRect {
+            x: 0.01,
+            y: 0.12,
+            w: 0.12,
+            h: 0.20,
+        };
+        let mut overlay = TacticalOverlayWindow::create(&cfg, true, |_| {})
+            .expect("TacticalOverlayWindow::create");
+
+        let mut snap = TacticalSnapshotPayload {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            clock_time: 600,
+            daytime: true,
+            mode: TacticalHudMode::Farm,
+            click_through: true,
+            ally_side: Side::Radiant,
+            self_uv: Some([0.35, 0.72]),
+            smoke_risk: RiskLevel::Safe,
+            global_alerts: Vec::new(),
+            zones: Vec::new(),
+            top_safe_farm: Vec::new(),
+            top_danger_zones: Vec::new(),
+            hunt_targets: Vec::new(),
+            enemies: Vec::new(),
+            summary_line: "穿透验证".to_string(),
+            farm_route: None,
+            simulated_enemy_waves: Vec::new(),
+        };
+
+        let query_xproc = |sx: i32, sy: i32| -> usize {
+            let script = format!(
+                "import ctypes; from ctypes import wintypes; u=ctypes.windll.user32; u.WindowFromPoint.argtypes=[wintypes.POINT]; u.WindowFromPoint.restype=wintypes.HWND; print(u.WindowFromPoint(wintypes.POINT({sx},{sy})))"
+            );
+            let out = std::process::Command::new("tools\\fog_model\\.venv\\Scripts\\python.exe")
+                .args(["-c", &script])
+                .output()
+                .expect("python WindowFromPoint");
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0)
+        };
+
+        let vis_id = overlay.hwnd.0 as usize;
+        let hit_id = overlay.strip_hit_hwnd.map(|h| h.0 as usize).unwrap_or(0);
+        let map_pt_x = overlay.layout.win_x + (overlay.layout.map_w as i32) / 2;
+        let map_pt_y = overlay.layout.win_y
+            + overlay.layout.strip_h as i32
+            + (overlay.layout.map_h as i32) / 2;
+
+        // 1. Locked mode: NEITHER top strip NOR minimap may intercept cross-process clicks
+        overlay.render_snapshot(&snap, 0.80, true);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let regions = overlay.hit_state.lock().unwrap().regions.clone();
+        assert!(!regions.is_empty(), "expected strip mode button hit region");
+        let btn = &regions[0];
+        let btn_pt_x = overlay.layout.win_x + (btn.x + btn.w * 0.5).round() as i32;
+        let btn_pt_y = overlay.layout.win_y + (btn.y + btn.h * 0.5).round() as i32;
+
+        let locked_map_hwnd = query_xproc(map_pt_x, map_pt_y);
+        let locked_btn_hwnd = query_xproc(btn_pt_x, btn_pt_y);
+        assert_ne!(
+            locked_map_hwnd, vis_id,
+            "locked minimap blocked by visual hwnd!"
+        );
+        assert_ne!(
+            locked_map_hwnd, hit_id,
+            "locked minimap blocked by strip hit hwnd!"
+        );
+        assert_ne!(
+            locked_btn_hwnd, vis_id,
+            "locked strip blocked by visual hwnd!"
+        );
+        assert_ne!(
+            locked_btn_hwnd, hit_id,
+            "locked strip blocked by strip hit hwnd!"
+        );
+
+        // 2. Unlocked mode: top strip button IS clickable via strip_hit_hwnd, minimap STILL 100% click-through!
+        snap.click_through = false;
+        overlay.set_click_through(false);
+        overlay.render_snapshot(&snap, 0.80, true);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        let unlocked_map_hwnd = query_xproc(map_pt_x, map_pt_y);
+        let unlocked_btn_hwnd = query_xproc(btn_pt_x, btn_pt_y);
+        assert_ne!(
+            unlocked_map_hwnd, vis_id,
+            "unlocked minimap MUST NOT be blocked by visual hwnd!"
+        );
+        assert_ne!(
+            unlocked_map_hwnd, hit_id,
+            "unlocked minimap MUST NOT be blocked by strip hit hwnd!"
+        );
+        assert_eq!(
+            unlocked_btn_hwnd, hit_id,
+            "unlocked top strip button should be clickable via strip_hit_hwnd"
+        );
+        println!(
+            "PASS: locked(map_ok, strip_pass_through) + unlocked(map_100%_pass_through, strip_btn_clickable)"
+        );
     }
 }

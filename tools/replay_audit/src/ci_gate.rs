@@ -32,7 +32,11 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const HELD_OUT_TEST_MATCH_IDS: [u64; 3] = [9162386948, 9162672550, 9162722117];
+/// 10 strictly unseen held-out 7.42a test matches (zero train/val leakage; pinned out of GBDT training).
+const HELD_OUT_TEST_MATCH_IDS: [u64; 10] = [
+    9162386948, 9162672550, 9162722117, 9163277319, 9163358442, 9163360440, 9163524088, 9163567813,
+    9163663819, 9163695501,
+];
 
 // ============================================================================
 // Metrics Accumulators (Fog Spatiotemporal + Pre-Gank + Short-Horizon Planner)
@@ -207,6 +211,17 @@ pub struct PlannerMetricsReport {
     pub critical_danger_violations: usize,
     pub replans_per_min: f64,
     pub avg_solve_us: f64,
+    /// Quantitative farming gold/GPM audit windows (attributed real creep gold vs planner horizon)
+    #[serde(default)]
+    pub gold_eval_windows: usize,
+    #[serde(default)]
+    pub planned_farming_gpm: f64,
+    #[serde(default)]
+    pub actual_pro_farming_gpm: f64,
+    #[serde(default)]
+    pub aligned_window_actual_gpm: f64,
+    #[serde(default)]
+    pub diverged_window_actual_gpm: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +257,8 @@ pub struct CiBaseline742a {
     pub max_critical_danger_violations: usize,
     pub min_short_horizon_zone_align_pct: f64,
     pub max_avg_solve_us: f64,
+    #[serde(default)]
+    pub min_aligned_gpm_lift_pct: f64,
 }
 
 #[inline]
@@ -292,6 +309,13 @@ pub fn evaluate_datasets_with_rosh_core(
     let mut planner_replans = 0usize;
     let mut planner_farm_mins = 0.0f64;
     let mut planner_solve_us_sum = 0u128;
+    let mut gold_windows = 0usize;
+    let mut planned_gpm_sum = 0.0f64;
+    let mut actual_gpm_sum = 0.0f64;
+    let mut aligned_gold_windows = 0usize;
+    let mut aligned_actual_gpm_sum = 0.0f64;
+    let mut diverged_gold_windows = 0usize;
+    let mut diverged_actual_gpm_sum = 0.0f64;
 
     for dataset in datasets {
         if dataset.game_build < 7045 {
@@ -384,6 +408,66 @@ pub fn evaluate_datasets_with_rosh_core(
                     (None, None) => {}
                 }
             }
+
+            // Pre-attribute real lane/neutral creep gold events (`gold_reason` 13 or 14) to the
+            // evaluated Pos 1 carry by nearest alive hero proximity at the event tick.
+            let mut carry_creep_gold: Vec<(i32, u32)> = Vec::new();
+            let mut carry_zone_timeline: Vec<(i32, TacticalZoneId)> = Vec::new();
+            for f in &dataset.samples {
+                if let Some(ch) = f.heroes.iter().find(|h| {
+                    h.team == ally_team && replay_hero_id(&h.hero) == carry_hid && h.alive
+                }) {
+                    carry_zone_timeline.push((f.clock_secs, geom.locate_zone(ch.x, ch.y)));
+                }
+            }
+            if !dataset.resource_events.is_empty() && !dataset.samples.is_empty() {
+                for ev in &dataset.resource_events {
+                    if ev.event_type != "DotaCombatlogGold" {
+                        continue;
+                    }
+                    if !matches!(ev.gold_reason, Some(13 | 14)) {
+                        continue;
+                    }
+                    let (Some(val), Some(gx), Some(gy)) = (ev.value, ev.location_x, ev.location_y)
+                    else {
+                        continue;
+                    };
+                    if val == 0 || val > 400 {
+                        continue;
+                    }
+                    let idx = dataset
+                        .samples
+                        .partition_point(|s| s.tick < ev.tick)
+                        .min(dataset.samples.len() - 1);
+                    let f = if idx > 0
+                        && ev.tick.abs_diff(dataset.samples[idx - 1].tick)
+                            < ev.tick.abs_diff(dataset.samples[idx].tick)
+                    {
+                        &dataset.samples[idx - 1]
+                    } else {
+                        &dataset.samples[idx]
+                    };
+                    if f.tick.abs_diff(ev.tick) > 90 {
+                        continue;
+                    }
+                    let nearest = f
+                        .heroes
+                        .iter()
+                        .filter(|h| h.alive)
+                        .map(|h| (h, dist2d([h.x, h.y], [gx, gy])))
+                        .min_by(|a, b| a.1.total_cmp(&b.1));
+                    if let Some((nh, d)) = nearest {
+                        if nh.team == ally_team
+                            && replay_hero_id(&nh.hero) == carry_hid
+                            && d <= 1250.0
+                        {
+                            carry_creep_gold.push((f.clock_secs, val));
+                        }
+                    }
+                }
+                carry_creep_gold.sort_by_key(|&(c, _)| c);
+            }
+            let mut last_gold_eval_clock = -999i32;
 
             let mut engine_gbdt =
                 TacticalEngine::new(ally_side, &enemy_roster, geom, priors.clone());
@@ -764,6 +848,50 @@ pub fn evaluate_datasets_with_rosh_core(
                                 visit_cursor += 1;
                             }
                         }
+
+                        // Quantitative 30s farming GPM audit (every 10s when creep gold telemetry exists)
+                        if !carry_creep_gold.is_empty()
+                            && !plan.steps.is_empty()
+                            && frame.clock_secs <= 1500
+                            && frame.clock_secs - last_gold_eval_clock >= 10
+                        {
+                            last_gold_eval_clock = frame.clock_secs;
+                            let t_start = frame.clock_secs;
+                            let t_end = t_start + 30;
+                            let g_lo = carry_creep_gold.partition_point(|&(c, _)| c < t_start);
+                            let g_hi = carry_creep_gold.partition_point(|&(c, _)| c <= t_end);
+                            let actual_30s_gold: u32 =
+                                carry_creep_gold[g_lo..g_hi].iter().map(|&(_, v)| v).sum();
+                            let actual_gpm = (actual_30s_gold as f64) * 2.0;
+
+                            let plan_horizon =
+                                plan.steps
+                                    .iter()
+                                    .map(|s| s.eta_secs + s.clear_secs)
+                                    .fold(0.0f32, f32::max)
+                                    .clamp(20.0, 60.0) as f64;
+                            let planned_gpm =
+                                (plan.total_expected_gold as f64) * (60.0 / plan_horizon);
+
+                            let z_lo =
+                                carry_zone_timeline.partition_point(|&(c, _)| c < t_start + 2);
+                            let z_hi =
+                                carry_zone_timeline.partition_point(|&(c, _)| c <= t_start + 16);
+                            let followed = carry_zone_timeline[z_lo..z_hi]
+                                .iter()
+                                .any(|&(_, z)| plan.steps.iter().any(|s| s.zone_id == z));
+
+                            gold_windows += 1;
+                            planned_gpm_sum += planned_gpm;
+                            actual_gpm_sum += actual_gpm;
+                            if followed {
+                                aligned_gold_windows += 1;
+                                aligned_actual_gpm_sum += actual_gpm;
+                            } else {
+                                diverged_gold_windows += 1;
+                                diverged_actual_gpm_sum += actual_gpm;
+                            }
+                        }
                     }
                 }
             }
@@ -797,6 +925,27 @@ pub fn evaluate_datasets_with_rosh_core(
         },
         avg_solve_us: if planner_ticks > 0 {
             planner_solve_us_sum as f64 / planner_ticks as f64
+        } else {
+            0.0
+        },
+        gold_eval_windows: gold_windows,
+        planned_farming_gpm: if gold_windows > 0 {
+            planned_gpm_sum / gold_windows as f64
+        } else {
+            0.0
+        },
+        actual_pro_farming_gpm: if gold_windows > 0 {
+            actual_gpm_sum / gold_windows as f64
+        } else {
+            0.0
+        },
+        aligned_window_actual_gpm: if aligned_gold_windows > 0 {
+            aligned_actual_gpm_sum / aligned_gold_windows as f64
+        } else {
+            0.0
+        },
+        diverged_window_actual_gpm: if diverged_gold_windows > 0 {
+            diverged_actual_gpm_sum / diverged_gold_windows as f64
         } else {
             0.0
         },
@@ -866,6 +1015,16 @@ fn print_eval_report(title: &str, r: &FullCoreEvalResult) {
         p.replans_per_min,
         p.avg_solve_us,
     );
+    if p.gold_eval_windows > 0 {
+        println!(
+            "  经济收益闭环 ({} 个30s窗口): 规划预期刷钱={:.0} GPM | 职业实测兵野={:.0} GPM | 顺路窗口实测={:.0} GPM vs 偏离窗口={:.0} GPM",
+            p.gold_eval_windows,
+            p.planned_farming_gpm,
+            p.actual_pro_farming_gpm,
+            p.aligned_window_actual_gpm,
+            p.diverged_window_actual_gpm,
+        );
+    }
 }
 
 // ============================================================================
@@ -1019,6 +1178,43 @@ pub fn run_build_golden(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error
                 seen_vis_keys.insert((e.tick / 60, hero_key, vr, vd))
             })
             .collect();
+        let gold_in_window: Vec<_> = ds
+            .resource_events
+            .into_iter()
+            .filter_map(|e| {
+                if e.tick < min_tick || e.tick > max_tick {
+                    return None;
+                }
+                if e.event_type != "DotaCombatlogGold" || !matches!(e.gold_reason, Some(13 | 14)) {
+                    return None;
+                }
+                let (val, gx, gy) = (e.value?, e.location_x?, e.location_y?);
+                if val == 0 || val > 400 {
+                    return None;
+                }
+                Some(crate::ResourceEvent {
+                    tick: e.tick,
+                    event_type: e.event_type,
+                    attacker_name: None,
+                    target_name: None,
+                    attacker_team: None,
+                    target_team: None,
+                    value: Some(val),
+                    gold_reason: e.gold_reason,
+                    xp_reason: None,
+                    last_hits: None,
+                    gpm: None,
+                    xpm: None,
+                    networth: None,
+                    neutral_camp_type: None,
+                    neutral_camp_team: None,
+                    location_x: Some(gx.round()),
+                    location_y: Some(gy.round()),
+                    attacker_is_hero: None,
+                    target_is_hero: None,
+                })
+            })
+            .collect();
         slices.push(ReplayDataset {
             schema_version: ds.schema_version,
             target_patch: TARGET_DOTA_PATCH.to_string(),
@@ -1033,16 +1229,17 @@ pub fn run_build_golden(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error
             roster: ds.roster,
             samples: sliced_samples,
             visibility_events: vis_in_window,
-            resource_events: Vec::new(),
+            resource_events: gold_in_window,
         });
     }
 
     let fixture = GoldenFixture742a {
         patch: TARGET_DOTA_PATCH.to_string(),
         schema_version: 4,
-        description:
-            "Anonymized 7.42a held-out pro replay tactical slices (8:00-22:00, 3 unseen matches) for Replay-in-the-Loop CI gating"
-                .to_string(),
+        description: format!(
+            "Anonymized 7.42a held-out pro replay tactical slices (6:00-26:00, {} unseen matches with creep-gold telemetry) for Replay-in-the-Loop CI gating",
+            slices.len()
+        ),
         geometry: geom,
         replays: slices,
     };
@@ -1254,6 +1451,22 @@ pub fn run_ci_gate(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
             "Planner avg_solve_us {:.1} > {:.1}",
             p.avg_solve_us, baseline.max_avg_solve_us
         ));
+    }
+    if baseline.min_aligned_gpm_lift_pct > 0.0
+        && p.gold_eval_windows >= 50
+        && p.diverged_window_actual_gpm > 1.0
+    {
+        let lift_pct = 100.0 * (p.aligned_window_actual_gpm - p.diverged_window_actual_gpm)
+            / p.diverged_window_actual_gpm;
+        if lift_pct < baseline.min_aligned_gpm_lift_pct {
+            failures.push(format!(
+                "Planner aligned GPM lift {:.1}% < {:.1}% (aligned={:.0} vs diverged={:.0})",
+                lift_pct,
+                baseline.min_aligned_gpm_lift_pct,
+                p.aligned_window_actual_gpm,
+                p.diverged_window_actual_gpm
+            ));
+        }
     }
 
     if failures.is_empty() {

@@ -21,7 +21,7 @@ cargo run --release -p rosh-replay-audit -- batch-export `
 `rosh-replay-audit` 直接依赖纯函数核心 `crates/rosh-core`，与实时桌面端运行完全一致的决策与短视野规划代码：
 
 ```powershell
-# 1. 导出与线上 bit-for-bit 一致的 32 维时空特征供 tools/fog_model 训练
+# 1. 导出与线上 bit-for-bit 一致的 44 维时空特征供 tools/fog_model 训练
 cargo run --release -p rosh-replay-audit -- export-features `
   "data\replay_audit_v4" `
   "$env:LOCALAPPDATA\dota2rosh\dota2-rosh-assistant\data\cache\map_geometry_7.42a.json" `
@@ -82,7 +82,7 @@ cargo run --manifest-path tools/replay_audit/Cargo.toml -- forecast `
 
 输出按十、二十和三十秒的失去视野时长分桶，分别给出区域 Top-1、Top-2 和最后目击停留的命中率。该工具是参数校准和回归测试，不是职业比赛准确率承诺。当前样本仍缺少完整逐秒战争迷雾、技能施法意图和所有装备状态，因此只有在批量结果超过基线后才应把参数接入运行时。
 
-当前 10 场录像、双方视角批量校准的结论是，十秒桶基本与 `last-seen hold` 持平，二十秒和三十秒桶在多个样本低于基线。项目因此保留保守的线上扩散参数和校准门禁，不把这套离线原型称为职业级位置预测器。
+早期的 10 场小样本纯启发式转移原型在 20s/30s 桶表现偏弱；现已由 `crates/rosh-core` 内置的 124 场 `7.42a` 44 维时空 GBDT 校准模型 + Replay-in-the-Loop `ci-gate` 取代，在严格未见过的 held-out 录像上全面击败 `Hold (Last-Seen)` 与 `Legacy-54-HMM` 基线。
 
 ## 资源收益汇总
 

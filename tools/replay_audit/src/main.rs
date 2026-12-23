@@ -139,22 +139,39 @@ pub struct VisibilityEvent {
 pub struct ResourceEvent {
     pub tick: u32,
     pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attacker_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attacker_team: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_team: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gold_reason: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xp_reason: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_hits: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub networth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral_camp_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral_camp_team: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attacker_is_hero: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_is_hero: Option<bool>,
 }
 

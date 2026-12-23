@@ -29,7 +29,7 @@ The canonical 44-feature extractor (`extract_zone_features`) lives in `crates/ro
      --val-ratio 0.16 --test-ratio 0.12 `
      --num-boost-round 240 --max-depth 6 --num-leaves 31 --lr 0.055 `
      --min-child-samples 800 --reg-lambda 25.0 `
-     --pin-test-matches 9162386948,9162672550,9162722117
+     --pin-test-matches 9162386948,9162672550,9162722117,9163277319,9163358442,9163360440,9163524088,9163567813,9163663819,9163695501
    ```
 4. **Verify against Replay-in-the-Loop CI Gate before merging:**
    ```powershell

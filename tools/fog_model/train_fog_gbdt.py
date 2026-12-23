@@ -443,7 +443,7 @@ def main() -> None:
     ap.add_argument(
         "--pin-test-matches",
         type=str,
-        default="9162386948,9162672550,9162722117",
+        default="9162386948,9162672550,9162722117,9163277319,9163358442,9163360440,9163524088,9163567813,9163663819,9163695501",
         help="Comma-separated golden CI match IDs strictly locked into Held-Out Test (zero leakage).",
     )
     ap.add_argument("--model-version", type=str, default="gbdt-v1-goal-driven-calibrated")

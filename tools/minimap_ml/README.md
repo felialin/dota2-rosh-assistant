@@ -16,8 +16,10 @@ tools\minimap_ml\.venv\Scripts\python.exe tools\minimap_ml\eval_and_export.py --
 
 ```powershell
 tools\minimap_ml\.venv\Scripts\python.exe tools\minimap_ml\capture_live_frames.py `
-  --out-dir data\live_frames_sample --count 30 --interval 2.0
+  --out-dir data\live_frames_sample --count 40 --interval 2.5 --wait-for-map
 ```
+
+- `--wait-for-map`: Skips main-menu and loading-screen frames until the `7.42a` in-game minimap passes a 64×64 ZNCC check against the cached overview maps, and also saves `topbar_strip_mid.png` mid-capture to record the match roster.
 
 ## 3. Bootstrap & Evaluate Real-Frame Regression Manifest (`benchmark_real.py`)
 
@@ -36,11 +38,14 @@ tools\minimap_ml\.venv\Scripts\python.exe tools\minimap_ml\benchmark_real.py eva
 
 ## 4. Mixed Real + Synthetic Hard-Example Fine-Tuning (`finetune_real.py`)
 
-Mixes verified real annotations with 70% fresh synthetic VPK scenes to prevent catastrophic forgetting on unseen heroes:
+Mixes verified real annotations with real-background copy-paste scenes (all training heroes stamped onto clean temporal-median real Dota 2 minimaps so real towers/Roshan/couriers/wards act as exact hard negatives) and fresh synthetic VPK scenes to prevent catastrophic forgetting on unseen heroes. Use `--det-only` to keep the zero-shot Siamese `icon_encoder.onnx` frozen while adapting `minimap_detector.onnx`, and `--val-manifest` for strictly unseen temporal validation & best-epoch selection:
 
 ```powershell
 tools\minimap_ml\.venv\Scripts\python.exe tools\minimap_ml\finetune_real.py `
-  --manifest data\live_frames_sample\manifest.json --verified-only `
-  --init-dir tools\minimap_ml\runs\v1 --out-dir tools\minimap_ml\runs\v2_real `
+  --manifest data\live_frames_sample\manifest_train.json `
+  --val-manifest data\live_frames_sample\manifest_val.json `
+  --real-bg-dir data\live_frames_sample\clean_backgrounds `
+  --verified-only --det-only `
+  --init-dir tools\minimap_ml\runs\v1 --out-dir tools\minimap_ml\runs\v2_det_only `
   --export-dir assets\models
 ```

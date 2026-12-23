@@ -191,12 +191,58 @@ def load_rosh_context() -> dict:
     }
 
 
+def load_map_refs_64() -> list[np.ndarray]:
+    """Loads 64x64 grayscale 7.42a minimap references to detect when Dota 2 is actually in-match."""
+    data_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "dota2rosh" / "dota2-rosh-assistant" / "data" / "cache"
+    refs = []
+    for fname in ("map_overview_minimal_7.42a.png", "map_overview_7.42a.png"):
+        p = data_dir / fname
+        if not p.exists():
+            continue
+        im = Image.open(p).convert("RGB")
+        # Crop to Dota 2 #minimap_block inner region (~0.946 scale) matching live HUD
+        w, h = im.size
+        pad_x = int(round(w * (1.0 - 0.946) * 0.5))
+        pad_y = int(round(h * (1.0 - 0.946) * 0.5))
+        blk = im.crop((pad_x, pad_y, w - pad_x, h - pad_y)).resize((64, 64), Image.Resampling.BILINEAR)
+        arr = np.asarray(blk, dtype=np.float32)
+        gray = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+        gray -= gray.mean()
+        n = float(np.linalg.norm(gray))
+        if n > 1e-3:
+            refs.append(gray / n)
+    return refs
+
+
+def looks_like_ingame_minimap(img_native: Image.Image, refs_64: list[np.ndarray]) -> Tuple[bool, float]:
+    """Returns (is_ingame_map, max_zncc) so main menu / loading screen frames are skipped cleanly."""
+    if not refs_64:
+        return True, 1.0
+    small = np.asarray(img_native.resize((64, 64), Image.Resampling.BILINEAR), dtype=np.float32)
+    gray = 0.299 * small[..., 0] + 0.587 * small[..., 1] + 0.114 * small[..., 2]
+    std = float(gray.std())
+    if std < 12.0:
+        return False, 0.0
+    gray -= gray.mean()
+    n = float(np.linalg.norm(gray))
+    if n <= 1e-3:
+        return False, 0.0
+    g = gray / n
+    best = max(float(np.sum(g * r)) for r in refs_64)
+    return best >= 0.34, best
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--count", type=int, default=20)
     parser.add_argument("--interval", type=float, default=1.5)
     parser.add_argument("--timeout", type=float, default=240.0)
+    parser.add_argument(
+        "--wait-for-map",
+        action="store_true",
+        help="Skip main menu / loading screen frames until the 7.42a in-game minimap is visible.",
+    )
     args = parser.parse_args()
 
     init_dpi()
@@ -211,18 +257,22 @@ def main() -> None:
     frames_dir = args.out_dir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
     ctx["screen_size"] = [sw, sh]
+    ctx["resolution"] = f"{sw}x{sh}"
     ctx["minimap_px"] = [mx, my, mw, mh]
+    refs_64 = load_map_refs_64() if args.wait_for_map else []
 
     print(
         f"WAITING_FOR_DOTA2 | screen={sw}x{sh} minimap=({mx},{my},{mw},{mh}) "
-        f"side={ctx['ally_side']} enemies={ctx['enemy_names']} ({ctx['enemy_ids']})",
+        f"wait_for_map={args.wait_for_map} refs={len(refs_64)}",
         flush=True,
     )
 
     captured = []
     t_start = time.time()
     last_cap = 0.0
+    last_status = 0.0
     topbar_saved = False
+    topbar_mid_saved = False
 
     while len(captured) < args.count and (time.time() - t_start) < args.timeout:
         if not is_dota2_foreground():
@@ -232,9 +282,18 @@ def main() -> None:
         if now - last_cap < args.interval:
             time.sleep(0.1)
             continue
-        last_cap = now
 
         img_native = capture_rect(mx, my, mw, mh)
+        if args.wait_for_map:
+            ok_map, corr = looks_like_ingame_minimap(img_native, refs_64)
+            if not ok_map:
+                if now - last_status >= 5.0:
+                    last_status = now
+                    print(f"WAITING_FOR_MATCH_MAP (Dota 2 foreground, minimap corr={corr:.2f} < 0.34)", flush=True)
+                time.sleep(0.4)
+                continue
+
+        last_cap = now
         idx = len(captured)
         # Save both native resolution and 288x288 (exact runtime capture scale)
         raw_name = f"t{idx:03d}_raw.png"
@@ -242,13 +301,17 @@ def main() -> None:
         img_native.save(frames_dir / nat_name)
         img_native.resize((288, 288), Image.Resampling.BILINEAR).save(frames_dir / raw_name)
 
-        if not topbar_saved:
-            # Capture top 5% center hero bar strictly from Dota 2 foreground to recover ally roster
-            tx = int(round(0.20 * sw))
-            tw = int(round(0.60 * sw))
+        if not topbar_saved or (idx >= 5 and not topbar_mid_saved):
+            # Capture top 5.5% center hero bar strictly from Dota 2 foreground to recover full 10-hero roster
+            tx = int(round(0.18 * sw))
+            tw = int(round(0.64 * sw))
             th = max(24, int(round(0.055 * sh)))
-            capture_rect(tx, 0, tw, th).save(args.out_dir / "topbar_strip.png")
-            topbar_saved = True
+            fname = "topbar_strip.png" if not topbar_saved else "topbar_strip_mid.png"
+            capture_rect(tx, 0, tw, th).save(args.out_dir / fname)
+            if not topbar_saved:
+                topbar_saved = True
+            else:
+                topbar_mid_saved = True
 
         captured.append({"index": idx, "ts": round(now, 2), "raw": raw_name, "native": nat_name})
         print(f"CAPTURED {len(captured)}/{args.count}: {raw_name}", flush=True)

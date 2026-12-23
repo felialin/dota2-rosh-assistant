@@ -20,6 +20,7 @@ enum IpcKind {
     ResetDraft,
     RefreshLibrary,
     SetSidePref,
+    SetPrimaryRole,
     SetOnlyQualified,
     ToggleFavorite,
     AddManualBan,
@@ -33,9 +34,11 @@ enum IpcKind {
     CalReady,
     CalClose,
     CalResetDefault,
+    CalAutoAspect,
     CalRecapture,
     CalOpenFile,
     CalTest,
+    CalTestTactical,
     CalSave,
     #[serde(other)]
     Unknown,
@@ -233,6 +236,19 @@ pub(crate) fn handle_hud_ipc(
             let _ = state.config.save();
             state.recompute_draft_from_snapshot();
             state.push_hud(host);
+        }
+        IpcKind::SetPrimaryRole => {
+            if let Some(pos_id) = val.get("position").and_then(|v| v.as_u64()) {
+                if let Some(pos) = Position::from_pos_id(pos_id as u8) {
+                    if state.config.primary_role != pos.pos_id() {
+                        state.config.primary_role = pos.pos_id();
+                        let _ = state.config.save();
+                        let _ =
+                            worker_tx.send(WorkerCmd::UpdateConfig(Box::new(state.config.clone())));
+                    }
+                    state.push_hud(host);
+                }
+            }
         }
         IpcKind::SetOnlyQualified => {
             let v = val.get("value").and_then(|x| x.as_bool()).unwrap_or(true);
@@ -479,7 +495,34 @@ pub(crate) fn handle_cal_ipc(
                 );
             }
         }
+        IpcKind::CalAutoAspect => {
+            apply_rois_from_json(&val, &mut state.config);
+            let (w, h) = state
+                .cal_snapshot
+                .as_ref()
+                .map(|im| im.dimensions())
+                .unwrap_or_else(|| {
+                    let m = capture::active_monitor_info();
+                    (m.width, m.height)
+                });
+            state.config.reset_rois_for_resolution(w, h);
+            let aspect = w as f32 / h.max(1) as f32;
+            let hint = format!(
+                "已按当前分辨率 {}×{} (比例 {:.2}:1) 自动适配全部选人与局内框，确认后点“保存并生效”。",
+                w, h, aspect
+            );
+            if let Some(c) = &host.cal {
+                push_calibration_state(
+                    &c.webview,
+                    &state.config,
+                    state.cal_snapshot.as_ref(),
+                    None,
+                    Some(&hint),
+                );
+            }
+        }
         IpcKind::CalRecapture => {
+            apply_rois_from_json(&val, &mut state.config);
             let had_hud = host
                 .hud
                 .as_ref()
@@ -602,6 +645,190 @@ pub(crate) fn handle_cal_ipc(
                 }
             }
         }
+        IpcKind::CalTestTactical => {
+            apply_rois_from_json(&val, &mut state.config);
+            if let Some(img) = &state.cal_snapshot {
+                let matcher = PortraitMatcher::load_all();
+                let mut ingame_rad_res = Vec::with_capacity(5);
+                let mut ingame_dire_res = Vec::with_capacity(5);
+                let mut rad_ids: Vec<u32> = Vec::new();
+                let mut dire_ids: Vec<u32> = Vec::new();
+
+                for i in 0..5 {
+                    let cr =
+                        capture::crop_norm(img, state.config.tactical.ingame_radiant_topbar[i]);
+                    let mr = matcher.match_slot(
+                        &cr,
+                        state.config.inner_crop_ratio,
+                        state.config.match_threshold,
+                        state.config.match_margin,
+                    );
+                    if let MatchOutcome::Matched { hero_id, .. } = mr {
+                        if !rad_ids.contains(&hero_id) {
+                            rad_ids.push(hero_id);
+                        }
+                    }
+                    ingame_rad_res.push(format_match(&mr, &state.hero_db));
+
+                    let cd = capture::crop_norm(img, state.config.tactical.ingame_dire_topbar[i]);
+                    let md = matcher.match_slot(
+                        &cd,
+                        state.config.inner_crop_ratio,
+                        state.config.match_threshold,
+                        state.config.match_margin,
+                    );
+                    if let MatchOutcome::Matched { hero_id, .. } = md {
+                        if !dire_ids.contains(&hero_id) {
+                            dire_ids.push(hero_id);
+                        }
+                    }
+                    ingame_dire_res.push(format_match(&md, &state.hero_db));
+                }
+
+                // Minimap detection preview (uses configured ONNX/ZNCC backend + visual mode)
+                let mm_raw = capture::crop_norm(img, state.config.tactical.minimap_rect);
+                let mm_img = image::imageops::resize(
+                    &mm_raw,
+                    288,
+                    288,
+                    image::imageops::FilterType::Triangle,
+                );
+                let bg_name = if state.config.tactical.minimap_simple_bg {
+                    "map_overview_minimal_7.42a.png"
+                } else {
+                    "map_overview_7.42a.png"
+                };
+                let bg_path = AppConfig::cache_dir().join(bg_name);
+                let backdrop = image::open(&bg_path).ok().map(|im| im.to_rgba8());
+                let backend_tag = match state.config.tactical.minimap_detector_backend {
+                    config::MinimapDetectorBackend::NeuralOnnx => "ONNX",
+                    config::MinimapDetectorBackend::LegacyZncc => "ZNCC",
+                };
+                let minimap_summary = if let Ok(geom) =
+                    map_data::load_or_extract_map_geometry(false)
+                {
+                    if !dire_ids.is_empty() {
+                        let mut tracker = minimap_tracker::MinimapTracker::new(
+                            Side::Radiant,
+                            &dire_ids,
+                            state.config.tactical.minimap_visual_mode,
+                            state.config.tactical.minimap_icon_px,
+                            &geom,
+                            bg_path.exists().then_some(bg_path.as_path()),
+                        );
+                        tracker
+                            .set_detector_backend(state.config.tactical.minimap_detector_backend);
+                        if !rad_ids.is_empty() {
+                            tracker.set_ally_hero_ids(&rad_ids);
+                        }
+                        let frame = tracker.process_minimap_frame(&mm_img, &geom, 600);
+                        let names: Vec<String> = frame
+                            .detections
+                            .iter()
+                            .filter_map(|d| d.hero_id.map(|id| state.hero_db.hero_name(id)))
+                            .collect();
+                        if !names.is_empty() {
+                            format!("{backend_tag}: 识别 {} ({})", names.len(), names.join("/"))
+                        } else if !frame.anonymous_enemy_clusters.is_empty() {
+                            format!(
+                                "{backend_tag}: {} 个敌方目标点",
+                                frame.anonymous_enemy_clusters.len()
+                            )
+                        } else {
+                            format!("{backend_tag}: 未检出敌方图标")
+                        }
+                    } else if let Ok(nn) = minimap_nn::NeuralMinimapEngine::global() {
+                        let peaks = nn
+                            .detect_peaks(&mm_img, backdrop.as_ref(), 0.06, 12)
+                            .unwrap_or_default();
+                        format!("{backend_tag}: 检测到 {} 个小地图图标峰", peaks.len())
+                    } else {
+                        format!("{backend_tag}: 顶栏未检出英雄")
+                    }
+                } else if let Ok(nn) = minimap_nn::NeuralMinimapEngine::global() {
+                    let peaks = nn
+                        .detect_peaks(&mm_img, backdrop.as_ref(), 0.06, 12)
+                        .unwrap_or_default();
+                    format!(
+                        "{backend_tag}: 检测到 {} 个图标峰（缺地图缓存）",
+                        peaks.len()
+                    )
+                } else {
+                    "小地图引擎未就绪".to_string()
+                };
+
+                // Unit query panel portrait & item slot test
+                let mut candidate_ids: Vec<u32> =
+                    rad_ids.iter().chain(dire_ids.iter()).copied().collect();
+                if candidate_ids.is_empty() {
+                    candidate_ids = state.hero_db.heroes.keys().copied().collect();
+                }
+                let inspector = enemy_items::EnemyItemInspector::load_for_enemies(
+                    state.config.tactical.unit_query_mode,
+                    &candidate_ids,
+                );
+                let item_db = ItemDb::load_from_cache();
+                let fmt_item = |r: NormRect| -> String {
+                    let crop = capture::crop_norm(img, r);
+                    match inspector.match_item_slot(&crop) {
+                        Some((slug, sc)) => {
+                            let (zh_name, _) = item_db.display_by_slug(&slug);
+                            format!("{} {:.2}", zh_name, sc)
+                        }
+                        None => "空".to_string(),
+                    }
+                };
+                let (port_rect, item_rects, bp_rects, neut_rect) =
+                    match state.config.tactical.unit_query_mode {
+                        UnitQueryPanelMode::SideQueryPanel => (
+                            state.config.tactical.side_query_portrait,
+                            state.config.tactical.side_query_items.to_vec(),
+                            Vec::new(),
+                            None,
+                        ),
+                        UnitQueryPanelMode::BottomConsole => (
+                            state.config.tactical.bottom_query_portrait,
+                            state.config.tactical.bottom_query_items.to_vec(),
+                            state.config.tactical.bottom_query_backpack.to_vec(),
+                            Some(state.config.tactical.bottom_query_neutral),
+                        ),
+                    };
+                let q_port_crop = capture::crop_norm(img, port_rect);
+                let q_port_res = match inspector.detect_inspected_enemy(&q_port_crop) {
+                    Some((hid, sc)) => format!("{} {:.2}", state.hero_db.hero_name(hid), sc),
+                    None => "未检出".to_string(),
+                };
+                let q_items_res: Vec<String> = item_rects.into_iter().map(fmt_item).collect();
+                let q_bp_res: Vec<String> = bp_rects.into_iter().map(fmt_item).collect();
+                let q_neut_res = neut_rect.map(fmt_item).unwrap_or_default();
+                let item_hits = q_items_res
+                    .iter()
+                    .chain(q_bp_res.iter())
+                    .filter(|s| s.as_str() != "空")
+                    .count()
+                    + usize::from(!q_neut_res.is_empty() && q_neut_res != "空");
+
+                let res = serde_json::json!({
+                    "ingame_rad_heroes": ingame_rad_res,
+                    "ingame_dire_heroes": ingame_dire_res,
+                    "minimap_result": minimap_summary,
+                    "query_portrait": q_port_res,
+                    "query_items": q_items_res,
+                    "query_backpack": q_bp_res,
+                    "query_neutral": q_neut_res,
+                });
+                let hint = format!(
+                    "局内测试完成 · 顶栏识别 天辉 {}/5 夜魇 {}/5 · {} · 查询栏装备命中 {} 格",
+                    rad_ids.len(),
+                    dire_ids.len(),
+                    minimap_summary,
+                    item_hits
+                );
+                if let Some(c) = &host.cal {
+                    push_calibration_state(&c.webview, &state.config, None, Some(res), Some(&hint));
+                }
+            }
+        }
         IpcKind::CalSave => {
             apply_rois_from_json(&val, &mut state.config);
             let _ = state.config.save();
@@ -644,6 +871,19 @@ mod tests {
         assert_eq!(
             snap.map(|(kind, _)| kind),
             Some(IpcKind::RefreshMetaSnapshot)
+        );
+
+        assert_eq!(
+            parse_ipc_body(r#"{"type":"cal_test_tactical"}"#).map(|(k, _)| k),
+            Some(IpcKind::CalTestTactical)
+        );
+        assert_eq!(
+            parse_ipc_body(r#"{"type":"cal_auto_aspect"}"#).map(|(k, _)| k),
+            Some(IpcKind::CalAutoAspect)
+        );
+        assert_eq!(
+            parse_ipc_body(r#"{"type":"set_primary_role","position":3}"#).map(|(k, _)| k),
+            Some(IpcKind::SetPrimaryRole)
         );
 
         let unknown = parse_ipc_body(r#"{"type":"future_message"}"#);

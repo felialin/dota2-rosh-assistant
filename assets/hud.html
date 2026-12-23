@@ -898,7 +898,7 @@
 
     <div class="player-id-bar">
       <span>我的ID</span>
-      <input class="player-id-input" id="playerIdInput" type="text" maxlength="64" placeholder="输入顶部玩家名，例如 WIND" />
+      <input class="player-id-input" id="playerIdInput" type="text" maxlength="64" placeholder="输入顶部玩家名（留空可点头像设我）" />
       <button class="mini-btn" id="btnSavePlayerId" title="保存后用于识别顶部玩家名">保存</button>
       <span id="playerIdHint" style="font-size:9px;color:var(--dim);white-space:nowrap">用于识别“我”</span>
     </div>
@@ -935,9 +935,12 @@
     <div class="draft-only" id="draftPane">
       <div class="rec-toolbar">
         <div class="seg" id="modeSeg">
-          <button data-mode="mid" class="active">中路为主</button>
-          <button data-mode="safe">优势路为主</button>
-          <button data-mode="all">全位置</button>
+          <button data-mode="pos1" title="优势路 1 号位为主">1优</button>
+          <button data-mode="pos2" class="active" title="中路 2 号位为主">2中</button>
+          <button data-mode="pos3" title="劣势路 3 号位为主">3劣</button>
+          <button data-mode="pos4" title="半辅助 4 号位为主">4辅</button>
+          <button data-mode="pos5" title="纯辅助 5 号位为主">5纯</button>
+          <button data-mode="all" title="显示全部 1–5 号位">全位</button>
         </div>
         <input class="filter-input" id="filterInput" type="text" placeholder="筛选推荐..." />
         <label class="chk-pill" title="仅显示该位置常规出场英雄">
@@ -990,7 +993,8 @@ const BRACKET_LABELS = {
 
 let state = null;
 let cachedHeroes = {};
-let viewMode = "mid";
+let viewMode = "pos2";
+let viewModeInitialized = false;
 let mainTab = "draft";
 let autoSwitchedForKey = "";
 let modalCtx = null;
@@ -1058,7 +1062,14 @@ document.getElementById("modeSeg").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-mode]");
   if (!b) return;
   viewMode = b.dataset.mode;
+  viewModeInitialized = true;
   document.querySelectorAll("#modeSeg button").forEach((x) => x.classList.toggle("active", x === b));
+  if (viewMode.startsWith("pos")) {
+    const posNum = parseInt(viewMode.slice(3), 10);
+    if (posNum >= 1 && posNum <= 5) {
+      send({ type: "set_primary_role", position: posNum });
+    }
+  }
   renderRecs();
 });
 
@@ -1229,12 +1240,18 @@ function renderRecs() {
   const allyRecs = state.ally_recs || [[], [], [], [], []];
 
   let sections = [];
-  if (viewMode === "mid") {
+  if (viewMode === "pos2") {
     sections = [{ pos: 2, limit: 10, primary: true }, { pos: 1, limit: 5, primary: false }];
-  } else if (viewMode === "safe") {
+  } else if (viewMode === "pos1") {
     sections = [{ pos: 1, limit: 10, primary: true }, { pos: 2, limit: 5, primary: false }];
+  } else if (viewMode === "pos3") {
+    sections = [{ pos: 3, limit: 10, primary: true }, { pos: 4, limit: 5, primary: false }];
+  } else if (viewMode === "pos4") {
+    sections = [{ pos: 4, limit: 10, primary: true }, { pos: 5, limit: 5, primary: false }];
+  } else if (viewMode === "pos5") {
+    sections = [{ pos: 5, limit: 10, primary: true }, { pos: 4, limit: 5, primary: false }];
   } else {
-    sections = [2, 1, 3, 4, 5].map((p, idx) => ({ pos: p, limit: 5, primary: idx === 0 }));
+    sections = [1, 2, 3, 4, 5].map((p, idx) => ({ pos: p, limit: 5, primary: idx === 0 }));
   }
 
   for (const sec of sections) {
@@ -1349,6 +1366,12 @@ function renderAll() {
   } else {
     sBadge.textContent = "离线 7.42a";
     sBadge.className = "badge badge-stratz ok";
+  }
+
+  if (!viewModeInitialized && state.primary_role >= 1 && state.primary_role <= 5) {
+    viewMode = "pos" + state.primary_role;
+    viewModeInitialized = true;
+    document.querySelectorAll("#modeSeg button").forEach((x) => x.classList.toggle("active", x.dataset.mode === viewMode));
   }
 
   document.querySelectorAll("#sideSeg button").forEach((b) => {
@@ -1619,7 +1642,7 @@ function renderBuilds() {
   if (d2pt && d2pt.lategame && d2pt.lategame.length > 0) {
     const lgCard = document.createElement("div");
     lgCard.className = "build-card";
-    lgCard.innerHTML = `<div class="build-card-hdr"><span>后期六神装（分时段）</span><span class="build-sub">D2PT 真实常见成装栏</span></div>`;
+    lgCard.innerHTML = `<div class="build-card-hdr"><span>后期六神装（分时段）</span><span class="build-sub">7.42a 快照常见成装栏</span></div>`;
     d2pt.lategame.forEach((bk) => {
       const row = document.createElement("div");
       row.className = "start-row";
@@ -1637,7 +1660,7 @@ function renderBuilds() {
   if (d2pt && d2pt.starting && d2pt.starting.length > 0) {
     const stCard = document.createElement("div");
     stCard.className = "build-card";
-    stCard.innerHTML = `<div class="build-card-hdr"><span>出门装推荐</span><span class="build-sub">D2PT 常见开局</span></div>`;
+    stCard.innerHTML = `<div class="build-card-hdr"><span>出门装推荐</span><span class="build-sub">7.42a 快照常见开局</span></div>`;
     d2pt.starting.forEach((sb) => {
       const row = document.createElement("div");
       row.className = "start-row";
@@ -1654,7 +1677,7 @@ function renderBuilds() {
   if (adv.matchup_tips && adv.matchup_tips.length > 0) {
     const tipCard = document.createElement("div");
     tipCard.className = "build-card";
-    tipCard.innerHTML = `<div class="build-card-hdr"><span>对策装速查</span><span class="build-sub">敌方威胁 × D2PT 局势装</span></div>`;
+    tipCard.innerHTML = `<div class="build-card-hdr"><span>对策装速查</span><span class="build-sub">敌方威胁 × 7.42a 快照局势装</span></div>`;
     adv.matchup_tips.forEach((tip) => {
       const disp = itemDisplay(tip.slug, tip.zh_name, tip.icon_url);
       const r = document.createElement("div");

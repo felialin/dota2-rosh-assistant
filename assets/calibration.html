@@ -126,6 +126,9 @@
     </div>
   </div>
   <div class="group">
+    <select class="opt-sel" id="selMonitor" title="选择捕获与局内叠加所在显示器（默认自动跟随 Dota 2 窗口）">
+      <option value="auto">显示器：自动跟随 Dota 2</option>
+    </select>
     <button class="btn" id="btnRecapture">重新截屏</button>
     <button class="btn" id="btnOpenImg">打开截图文件</button>
 
@@ -139,14 +142,29 @@
     <span class="group" id="tacticalActions" style="display:none">
       <label class="opt-chk"><input type="checkbox" id="chkEnabled" checked /> 启用局内叠加</label>
       <label class="opt-chk"><input type="checkbox" id="chkSimpleBg" checked /> 简化小地图底图</label>
+      <label class="opt-chk" title="调节局内小地图向量叠加层透明度 (20%–100%)">
+        透明度 <input type="range" id="rngOpacity" min="20" max="100" step="5" value="75" style="width:68px;accent-color:#38bdf8" />
+        <span id="opacityVal" style="min-width:28px;color:#38bdf8">75%</span>
+      </label>
+      <select class="opt-sel" id="selDetectorBackend" title="小地图英雄检测后端：ONNX 神经网络（默认推荐）或传统 ZNCC 模板匹配">
+        <option value="neural_onnx">小地图：ONNX 神经网络</option>
+        <option value="legacy_zncc">小地图：传统 ZNCC 兜底</option>
+      </select>
+      <select class="opt-sel" id="selVisualMode" title="对应 Dota 2 小地图英雄图标显示设置">
+        <option value="hero_icons">样式：英雄头像 (推荐)</option>
+        <option value="colored_arrows">样式：彩色箭头</option>
+        <option value="simple_red_green_arrows">样式：红绿简箭头</option>
+      </select>
       <select class="opt-sel" id="selQueryMode" title="对应 Dota 2 界面选项：单位查询覆盖当前控制面板">
         <option value="side_query_panel">右侧独立查询栏 (6主装·推荐)</option>
         <option value="bottom_console">底部主控面板 (6+3+1)</option>
       </select>
       <button class="btn" id="btnFlipMinimap" title="切换小地图到左下角 / 右下角">切换左右小地图</button>
       <button class="btn" id="btnSpreadIngame" title="按第1和第5格均匀排开局内顶栏">均匀分布顶栏</button>
+      <button class="btn" id="btnTestTactical" title="在当前局内截图上测试顶栏、小地图与查询栏装备识别">测试局内识别</button>
     </span>
 
+    <button class="btn" id="btnAutoAspect" title="按当前截图/显示器分辨率自动适配 16:9 / 16:10 / 21:9 预设框">按比例适配</button>
     <button class="btn" id="btnDefault">恢复16:9默认</button>
     <button class="btn primary" id="btnSave">保存并生效</button>
     <button class="btn danger" id="btnCancel">关闭</button>
@@ -172,8 +190,11 @@ let tacticalOpts = {
   enabled_in_match: true,
   minimap_on_right: false,
   minimap_simple_bg: true,
+  minimap_detector_backend: "neural_onnx",
+  minimap_visual_mode: "hero_icons",
   unit_query_mode: "side_query_panel",
   map_overlay_opacity: 0.75,
+  capture_monitor_index: null,
 };
 let selected = null;
 let drag = null;
@@ -192,21 +213,21 @@ const DRAFT_GROUPS = [
 
 function getTacticalGroups() {
   const base = [
-    { key: "minimap_rect", cls: "minimap_b", label: "小地图", array: false },
-    { key: "ingame_radiant_topbar", cls: "rad_p", label: "内天辉", array: true },
-    { key: "ingame_dire_topbar", cls: "dire_p", label: "内夜魇", array: true },
+    { key: "minimap_rect", cls: "minimap_b", label: "小地图", resKey: "minimap_result", array: false },
+    { key: "ingame_radiant_topbar", cls: "rad_p", label: "内天辉", resKey: "ingame_rad_heroes", array: true },
+    { key: "ingame_dire_topbar", cls: "dire_p", label: "内夜魇", resKey: "ingame_dire_heroes", array: true },
   ];
   if (tacticalOpts.unit_query_mode === "bottom_console") {
     base.push(
-      { key: "bottom_query_portrait", cls: "query_p", label: "底头像", array: false },
-      { key: "bottom_query_items", cls: "query_i", label: "底装", array: true },
-      { key: "bottom_query_backpack", cls: "query_i", label: "背包", array: true },
-      { key: "bottom_query_neutral", cls: "query_i", label: "中立", array: false },
+      { key: "bottom_query_portrait", cls: "query_p", label: "底头像", resKey: "query_portrait", array: false },
+      { key: "bottom_query_items", cls: "query_i", label: "底装", resKey: "query_items", array: true },
+      { key: "bottom_query_backpack", cls: "query_i", label: "背包", resKey: "query_backpack", array: true },
+      { key: "bottom_query_neutral", cls: "query_i", label: "中立", resKey: "query_neutral", array: false },
     );
   } else {
     base.push(
-      { key: "side_query_portrait", cls: "query_p", label: "侧头像", array: false },
-      { key: "side_query_items", cls: "query_i", label: "侧装", array: true },
+      { key: "side_query_portrait", cls: "query_p", label: "侧头像", resKey: "query_portrait", array: false },
+      { key: "side_query_items", cls: "query_i", label: "侧装", resKey: "query_items", array: true },
     );
   }
   return base;
@@ -248,11 +269,14 @@ function appendBox(ov, g, idx, r, title) {
   box.style.width = (r.w * 100) + "%";
   box.style.height = (r.h * 100) + "%";
   box.innerHTML = `<span class="roi-tag">${title}</span>`;
-  if (activeTab === "draft" && g.resKey && testResults && testResults[g.resKey] && testResults[g.resKey][idx]) {
-    const res = document.createElement("span");
-    res.className = "roi-res";
-    res.textContent = testResults[g.resKey][idx];
-    box.appendChild(res);
+  if (g.resKey && testResults && testResults[g.resKey] !== undefined) {
+    const val = g.array ? (testResults[g.resKey] && testResults[g.resKey][idx]) : testResults[g.resKey];
+    if (val) {
+      const res = document.createElement("span");
+      res.className = "roi-res";
+      res.textContent = val;
+      box.appendChild(res);
+    }
   }
   const handle = document.createElement("div");
   handle.className = "resize-handle";
@@ -360,11 +384,26 @@ document.getElementById("btnMirror").onclick = () => {
   renderBoxes();
 };
 
+document.getElementById("selMonitor").onchange = (e) => {
+  const v = e.target.value;
+  tacticalOpts.capture_monitor_index = v === "auto" ? null : parseInt(v, 10);
+};
 document.getElementById("chkEnabled").onchange = (e) => {
   tacticalOpts.enabled_in_match = !!e.target.checked;
 };
 document.getElementById("chkSimpleBg").onchange = (e) => {
   tacticalOpts.minimap_simple_bg = !!e.target.checked;
+};
+document.getElementById("rngOpacity").oninput = (e) => {
+  const pct = Math.max(20, Math.min(100, parseInt(e.target.value, 10) || 75));
+  tacticalOpts.map_overlay_opacity = pct / 100.0;
+  document.getElementById("opacityVal").textContent = `${pct}%`;
+};
+document.getElementById("selDetectorBackend").onchange = (e) => {
+  tacticalOpts.minimap_detector_backend = e.target.value;
+};
+document.getElementById("selVisualMode").onchange = (e) => {
+  tacticalOpts.minimap_visual_mode = e.target.value;
 };
 document.getElementById("selQueryMode").onchange = (e) => {
   tacticalOpts.unit_query_mode = e.target.value;
@@ -382,9 +421,13 @@ document.getElementById("btnSpreadIngame").onclick = () => {
   spreadArray(rois.ingame_dire_topbar);
   renderBoxes();
 };
+document.getElementById("btnTestTactical").onclick = () => {
+  send({ type: "cal_test_tactical", rois, tactical_opts: tacticalOpts });
+};
 
+document.getElementById("btnAutoAspect").onclick = () => send({ type: "cal_auto_aspect", rois, tactical_opts: tacticalOpts });
 document.getElementById("btnDefault").onclick = () => send({ type: "cal_reset_default" });
-document.getElementById("btnRecapture").onclick = () => send({ type: "cal_recapture" });
+document.getElementById("btnRecapture").onclick = () => send({ type: "cal_recapture", tactical_opts: tacticalOpts });
 document.getElementById("btnOpenImg").onclick = () => send({ type: "cal_open_file" });
 document.getElementById("btnTest").onclick = () => send({ type: "cal_test", rois });
 document.getElementById("btnSave").onclick = () => send({ type: "cal_save", rois, tactical_opts: tacticalOpts });
@@ -393,11 +436,28 @@ document.getElementById("btnCancel").onclick = () => send({ type: "cal_close" })
 window.__calLoad = function (data) {
   if (data.image_url) document.getElementById("bgImg").src = data.image_url;
   if (data.rois) rois = data.rois;
+  if (Array.isArray(data.monitors)) {
+    const sel = document.getElementById("selMonitor");
+    sel.innerHTML = `<option value="auto">显示器：自动跟随 Dota 2</option>`;
+    for (const m of data.monitors) {
+      const opt = document.createElement("option");
+      opt.value = String(m.index);
+      opt.textContent = m.label || `显示器 ${m.index + 1} (${m.width}×${m.height})`;
+      sel.appendChild(opt);
+    }
+  }
   if (data.tactical_opts) {
     tacticalOpts = { ...tacticalOpts, ...data.tactical_opts };
     document.getElementById("chkEnabled").checked = !!tacticalOpts.enabled_in_match;
     document.getElementById("chkSimpleBg").checked = !!tacticalOpts.minimap_simple_bg;
+    const opPct = Math.round(Math.max(0.2, Math.min(1.0, Number(tacticalOpts.map_overlay_opacity ?? 0.75))) * 100);
+    document.getElementById("rngOpacity").value = String(opPct);
+    document.getElementById("opacityVal").textContent = `${opPct}%`;
+    document.getElementById("selDetectorBackend").value = tacticalOpts.minimap_detector_backend || "neural_onnx";
+    document.getElementById("selVisualMode").value = tacticalOpts.minimap_visual_mode || "hero_icons";
     document.getElementById("selQueryMode").value = tacticalOpts.unit_query_mode || "side_query_panel";
+    const monVal = tacticalOpts.capture_monitor_index;
+    document.getElementById("selMonitor").value = (monVal === null || monVal === undefined) ? "auto" : String(monVal);
   }
   if (data.test_results) testResults = data.test_results;
   if (data.hint) document.getElementById("hint").textContent = data.hint;

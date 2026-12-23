@@ -92,6 +92,7 @@ struct HudStatePayload {
     snapshot_refreshing: bool,
     side_pref: SidePref,
     ally_side: Side,
+    primary_role: u8,
     player_name: String,
     my_hero_id: Option<u32>,
     radiant_score: Option<f32>,
@@ -235,6 +236,21 @@ fn merge_gsi_draft_picks(
             }
         }
     }
+}
+
+fn build_ocr_hero_names(db: &HeroDb) -> Vec<(u32, String)> {
+    let mut out = Vec::with_capacity(db.heroes.len() * 2);
+    for (id, h) in &db.heroes {
+        if let Some(z) = &h.zh_name {
+            if !z.trim().is_empty() {
+                out.push((*id, z.clone()));
+            }
+        }
+        if !h.localized_name.trim().is_empty() {
+            out.push((*id, h.localized_name.clone()));
+        }
+    }
+    out
 }
 
 fn compute_top_strip(cfg: &AppConfig) -> NormRect {
@@ -402,11 +418,7 @@ fn spawn_vision_worker(
         let mut last_grid_layout: Option<String> = None;
         let mut last_gsi_active = false;
         let mut saved_grid_debug = false;
-        let mut zh_heroes: Vec<(u32, String)> = worker_db
-            .heroes
-            .iter()
-            .filter_map(|(id, h)| h.zh_name.clone().map(|z| (*id, z)))
-            .collect();
+        let mut zh_heroes = build_ocr_hero_names(&worker_db);
 
         loop {
             // Adaptive sleep: zero busy-waiting when idle!
@@ -594,11 +606,7 @@ fn spawn_vision_worker(
                     }
                     WorkerCmd::ApplyLibrary(new_db) => {
                         worker_db = new_db;
-                        zh_heroes = worker_db
-                            .heroes
-                            .iter()
-                            .filter_map(|(id, h)| h.zh_name.clone().map(|z| (*id, z)))
-                            .collect();
+                        zh_heroes = build_ocr_hero_names(&worker_db);
                         if let Some(m) = matcher.as_mut() {
                             m.reload();
                         }
@@ -914,7 +922,13 @@ fn run_one_scan(
         let strip = capture::capture_primary_region(strip_rect).ok()?;
         (gp, format!("GSI:{}", gsi_snap.game_state), strip)
     } else {
-        let center_rect = NormRect::new(0.43, 0.00, 0.14, 0.11);
+        let mon = capture::active_monitor_info();
+        let center_rect = config::adapt_16x9_rect_to_aspect(
+            NormRect::new(0.43, 0.00, 0.14, 0.11),
+            mon.width,
+            mon.height,
+            config::HudAnchor::Center,
+        );
         let center_crop = capture::capture_primary_region(center_rect).ok()?;
         let ocr = ocr_opt.get_or_insert_with(RoleOcr::new);
         *ocr_lang = ocr.lang_tag.clone();
@@ -1047,9 +1061,14 @@ fn run_one_scan(
         let grid_scanner = grid_scanner_opt.get_or_insert_with(|| HeroGridScanner::load(worker_db));
         if grid_scanner.has_templates() {
             // Downscale 4K HeroGrid capture in GDI to max 1280x800 (~3.8 MB vs 16 MB!).
-            if let Ok(grid_img) =
-                capture::capture_primary_region_scaled(GRID_CAPTURE_RECT, 1280, 800)
-            {
+            let mon = capture::active_monitor_info();
+            let grid_rect = config::adapt_16x9_rect_to_aspect(
+                GRID_CAPTURE_RECT,
+                mon.width,
+                mon.height,
+                config::HudAnchor::Center,
+            );
+            if let Ok(grid_img) = capture::capture_primary_region_scaled(grid_rect, 1280, 800) {
                 let mut picked_set: HashSet<u32> = HashSet::with_capacity(10);
                 for id in observed
                     .iter()
@@ -1066,7 +1085,7 @@ fn run_one_scan(
 
                 let grid_out = grid_scanner.scan_grid_crop(
                     &grid_img,
-                    GRID_CAPTURE_RECT,
+                    grid_rect,
                     &picked_set,
                     unknown_slots.len(),
                 );
@@ -1128,9 +1147,14 @@ fn run_one_scan(
         // Strategy's "使用英雄" banner is the strongest signal because it names the hero that
         // the local player is currently using, independent of lobby slot ordering.
         if phase == DraftPhase::Strategy {
-            if let Ok(left_crop) =
-                capture::capture_primary_region(NormRect::new(0.05, 0.10, 0.28, 0.14))
-            {
+            let mon = capture::active_monitor_info();
+            let banner_rect = config::adapt_16x9_rect_to_aspect(
+                NormRect::new(0.05, 0.10, 0.28, 0.14),
+                mon.width,
+                mon.height,
+                config::HudAnchor::Center,
+            );
+            if let Ok(left_crop) = capture::capture_primary_region(banner_rect) {
                 let (found, _) = ocr.read_self_hero(&left_crop, zh_heroes);
                 if let Some(found) = found {
                     if Some(found) != *last_my_hero {
@@ -1404,18 +1428,13 @@ impl WebViewHost {
             webview_opt::apply_memory_profile(&h.webview, true);
             return false;
         }
-        let (screen_w, screen_h) = capture::primary_screen_size();
+        let mon = capture::active_monitor_info();
         let hud_w = cfg.hud_w.max(440);
         let hud_h = cfg.hud_h.max(560);
-        let hud_x = cfg
-            .hud_x
-            .unwrap_or((screen_w as i32) - (hud_w as i32) - 24)
-            .clamp(0, (screen_w as i32 - 120).max(0));
-        let default_hud_y = ((screen_h as f32 * 0.145).round() as i32).max(260);
-        let hud_y = cfg
-            .hud_y
-            .unwrap_or(default_hud_y)
-            .clamp(0, (screen_h as i32 - 120).max(0));
+        let default_hud_x = mon.x + (mon.width as i32) - (hud_w as i32) - 24;
+        let default_hud_y = mon.y + ((mon.height as f32 * 0.145).round() as i32).max(260);
+        let hud_x = cfg.hud_x.unwrap_or(default_hud_x);
+        let hud_y = cfg.hud_y.unwrap_or(default_hud_y);
 
         let Ok(window) = WindowBuilder::new()
             .with_title("R.O.S.H. 选人助手")
@@ -2053,6 +2072,7 @@ impl AppState {
             snapshot_refreshing: self.snapshot_refreshing,
             side_pref: self.config.side_pref,
             ally_side: self.ally_side,
+            primary_role: self.config.primary_role,
             player_name: self.config.player_name.clone(),
             my_hero_id: self.my_hero_id,
             radiant_score: self.radiant_score,
@@ -2327,17 +2347,34 @@ fn push_calibration_state(
         "bottom_query_backpack": cfg.tactical.bottom_query_backpack,
         "bottom_query_neutral": cfg.tactical.bottom_query_neutral,
     });
+    let monitors: Vec<serde_json::Value> = capture::enumerate_monitors()
+        .into_iter()
+        .map(|m| {
+            let label = m.label();
+            serde_json::json!({
+                "index": m.index,
+                "label": label,
+                "width": m.width,
+                "height": m.height,
+                "is_primary": m.is_primary,
+            })
+        })
+        .collect();
     let tactical_opts = serde_json::json!({
         "enabled_in_match": cfg.tactical.enabled_in_match,
         "minimap_on_right": cfg.tactical.minimap_on_right,
         "minimap_simple_bg": cfg.tactical.minimap_simple_bg,
+        "minimap_detector_backend": cfg.tactical.minimap_detector_backend,
+        "minimap_visual_mode": cfg.tactical.minimap_visual_mode,
         "unit_query_mode": cfg.tactical.unit_query_mode,
         "map_overlay_opacity": cfg.tactical.map_overlay_opacity,
+        "capture_monitor_index": cfg.capture_monitor_index,
     });
     let payload = serde_json::json!({
         "image_url": image_url,
         "rois": rois,
         "tactical_opts": tactical_opts,
+        "monitors": monitors,
         "test_results": test_results,
         "hint": hint,
     });
@@ -2612,6 +2649,7 @@ fn main() {
     diagnostics::info("启动基线", format!("Dota 2 {}", config::TARGET_DOTA_PATCH));
 
     let cfg = AppConfig::load();
+    capture::set_capture_monitor_index(cfg.capture_monitor_index);
     let start_active = std::env::var("ROSH_START_ACTIVE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -3457,6 +3495,18 @@ fn apply_rois_from_json(val: &serde_json::Value, cfg: &mut AppConfig) {
             cfg.tactical.minimap_simple_bg = v;
         }
         if let Some(v) = opts
+            .get("minimap_detector_backend")
+            .and_then(|v| serde_json::from_value::<config::MinimapDetectorBackend>(v.clone()).ok())
+        {
+            cfg.tactical.minimap_detector_backend = v;
+        }
+        if let Some(v) = opts
+            .get("minimap_visual_mode")
+            .and_then(|v| serde_json::from_value::<config::MinimapVisualMode>(v.clone()).ok())
+        {
+            cfg.tactical.minimap_visual_mode = v;
+        }
+        if let Some(v) = opts
             .get("unit_query_mode")
             .and_then(|v| serde_json::from_value::<UnitQueryPanelMode>(v.clone()).ok())
         {
@@ -3464,6 +3514,14 @@ fn apply_rois_from_json(val: &serde_json::Value, cfg: &mut AppConfig) {
         }
         if let Some(v) = opts.get("map_overlay_opacity").and_then(|v| v.as_f64()) {
             cfg.tactical.map_overlay_opacity = (v as f32).clamp(0.2, 1.0);
+        }
+        if let Some(mon_val) = opts.get("capture_monitor_index") {
+            if mon_val.is_null() {
+                cfg.capture_monitor_index = None;
+            } else if let Some(idx) = mon_val.as_u64() {
+                cfg.capture_monitor_index = Some(idx as usize);
+            }
+            capture::set_capture_monitor_index(cfg.capture_monitor_index);
         }
     }
 }

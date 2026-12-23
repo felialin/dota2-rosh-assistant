@@ -407,6 +407,11 @@ impl EnemyItemInspector {
         }
     }
 
+    /// Matches a single item icon slot crop against the cached Dota 2 7.42a item templates.
+    pub fn match_item_slot(&self, crop: &RgbaImage) -> Option<(String, f32)> {
+        self.item_matcher.match_slot(crop)
+    }
+
     /// Runs the complete passive inspection cycle when the player clicks an enemy top-bar portrait.
     /// In default `SideQueryPanel` mode, expects 6 main item slot crops; in `BottomConsole` mode,
     /// accepts up to 10 crops (6 main + 3 backpack + 1 neutral).

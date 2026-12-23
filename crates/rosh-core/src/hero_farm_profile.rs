@@ -5,8 +5,8 @@
 //! online clear-time observations from `CampStateTracker`.
 
 use crate::farm_state::ClearTimeObservation;
-use crate::gsi::SelfLiveHeroState;
 use crate::map_data::{CampTier, MapGeometry742a};
+use crate::types::SelfLiveHeroState;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -435,10 +435,10 @@ fn compute_adaptive_calibration(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TARGET_DOTA_PATCH;
     use crate::map_data::{
         MapOverviewBounds, TacticalZone, TacticalZoneId, MAP_GEOMETRY_SCHEMA_VERSION,
     };
+    use crate::types::TARGET_DOTA_PATCH;
     use std::collections::HashMap;
 
     fn minimal_geom() -> MapGeometry742a {

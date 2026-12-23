@@ -13,7 +13,6 @@
 use crate::config::{AppConfig, Side, TARGET_DOTA_PATCH};
 use crate::storage;
 use crate::vpk::{self, VpkArchive};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -24,494 +23,56 @@ use std::time::UNIX_EPOCH;
 // Public 7.42a Map & Tactical Graph Data Structures
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MapOverviewBounds {
-    pub patch: String,
-    pub pos_x: f32,
-    pub pos_y: f32,
-    pub scale: f32,
-    pub overview_res: f32,
+pub use rosh_core::map_data::*;
+
+pub fn map_geometry_cache_path() -> PathBuf {
+    AppConfig::cache_dir().join(format!("map_geometry_{TARGET_DOTA_PATCH}.json"))
 }
 
-impl MapOverviewBounds {
-    pub fn validate_patch(&self) -> Result<(), String> {
-        if self.patch != TARGET_DOTA_PATCH {
-            return Err(format!(
-                "地图投影版本不匹配: 期望 {}, 实际 {}",
-                TARGET_DOTA_PATCH, self.patch
-            ));
-        }
-        if self.scale <= 0.0 || self.overview_res <= 0.0 {
-            return Err("地图投影参数无效".to_string());
-        }
-        Ok(())
-    }
-
-    pub fn world_span(&self) -> f32 {
-        self.scale * self.overview_res
-    }
-
-    /// Valve `hud_reborn.vcss_c`: `#minimap` (260px) overflows `#minimap_block` (244px) with bezel.
-    /// Empirically verified across all 12 outer towers on live 4K `7.42a` Dota 2 (<1px error).
-    pub const MINIMAP_BLOCK_INNER_SCALE: f32 = 516.0 / 488.0;
-    pub const MINIMAP_BLOCK_OFFSET_U: f32 = -22.0 / 488.0;
-    pub const MINIMAP_BLOCK_OFFSET_V: f32 = -24.0 / 488.0;
-
-    /// Projects raw `dota.txt` overview UV `[0..1]` into visible `#minimap_block` screen UV `[0..1]`.
-    pub fn overview_uv_to_block_uv(u_ov: f32, v_ov: f32) -> [f32; 2] {
-        [
-            Self::MINIMAP_BLOCK_OFFSET_U + u_ov * Self::MINIMAP_BLOCK_INNER_SCALE,
-            Self::MINIMAP_BLOCK_OFFSET_V + v_ov * Self::MINIMAP_BLOCK_INNER_SCALE,
-        ]
-    }
-
-    /// Projects visible `#minimap_block` screen UV `[0..1]` back into raw `dota.txt` overview UV `[0..1]`.
-    pub fn block_uv_to_overview_uv(u_blk: f32, v_blk: f32) -> [f32; 2] {
-        [
-            ((u_blk - Self::MINIMAP_BLOCK_OFFSET_U) / Self::MINIMAP_BLOCK_INNER_SCALE)
-                .clamp(0.0, 1.0),
-            ((v_blk - Self::MINIMAP_BLOCK_OFFSET_V) / Self::MINIMAP_BLOCK_INNER_SCALE)
-                .clamp(0.0, 1.0),
-        ]
-    }
-
-    /// Converts Dota 2 world coordinates `(world_x, world_y)` into normalized minimap UV `[0..1, 0..1]`
-    /// (origin top-left, V pointing down, matching screen pixels).
-    pub fn world_to_uv(&self, world_x: f32, world_y: f32) -> [f32; 2] {
-        let span = self.world_span().max(1.0);
-        let u = ((world_x - self.pos_x) / span).clamp(0.0, 1.0);
-        let v = ((self.pos_y - world_y) / span).clamp(0.0, 1.0);
-        [u, v]
-    }
-
-    /// Converts normalized minimap UV `[0..1, 0..1]` back into Dota 2 world coordinates.
-    pub fn uv_to_world(&self, u: f32, v: f32) -> [f32; 2] {
-        let span = self.world_span();
-        [self.pos_x + u * span, self.pos_y - v * span]
-    }
+/// Loads cached `7.42a` map geometry if fresh and patch-validated; otherwise parses local
+/// `maps/dota.vpk` and `pak01_dir.vpk` statically (read-only) and persists the cache.
+pub fn load_or_extract_map_geometry(force: bool) -> Result<MapGeometry742a, String> {
+    let dota_dir =
+        vpk::find_dota_dir().ok_or_else(|| "未检测到本地 Dota 2 安装目录".to_string())?;
+    load_or_extract_map_geometry_from_dir(&dota_dir, force)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum TacticalZoneId {
-    RadiantBase = 0,
-    RadiantMainJungle = 1,
-    RadiantTriangle = 2,
-    RadiantSafeOuter = 3,
-    RadiantOffOuter = 4,
-    RadiantTormentor = 5,
-    DireBase = 6,
-    DireMainJungle = 7,
-    DireTriangle = 8,
-    DireSafeOuter = 9,
-    DireOffOuter = 10,
-    DireTormentor = 11,
-    TopRiverRoshan = 12,
-    MidRiver = 13,
-    BotRiverRoshan = 14,
-    TopLaneMidpoint = 15,
-    BotLaneMidpoint = 16,
-    RiverFloodedMid = 17,
-}
+pub fn load_or_extract_map_geometry_from_dir(
+    dota_dir: &Path,
+    force: bool,
+) -> Result<MapGeometry742a, String> {
+    let map_vpk_path = dota_dir.join("maps").join("dota.vpk");
+    let map_meta =
+        fs::metadata(&map_vpk_path).map_err(|e| format!("读取 maps/dota.vpk 失败: {e}"))?;
+    let map_len = map_meta.len();
+    let map_mtime = map_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
 
-impl TacticalZoneId {
-    pub const COUNT: usize = 18;
-    pub const ALL: [TacticalZoneId; Self::COUNT] = [
-        Self::RadiantBase,
-        Self::RadiantMainJungle,
-        Self::RadiantTriangle,
-        Self::RadiantSafeOuter,
-        Self::RadiantOffOuter,
-        Self::RadiantTormentor,
-        Self::DireBase,
-        Self::DireMainJungle,
-        Self::DireTriangle,
-        Self::DireSafeOuter,
-        Self::DireOffOuter,
-        Self::DireTormentor,
-        Self::TopRiverRoshan,
-        Self::MidRiver,
-        Self::BotRiverRoshan,
-        Self::TopLaneMidpoint,
-        Self::BotLaneMidpoint,
-        Self::RiverFloodedMid,
-    ];
-
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
-    pub fn zh_name(self) -> &'static str {
-        match self {
-            Self::RadiantBase => "天辉高地",
-            Self::RadiantMainJungle => "天辉主野区",
-            Self::RadiantTriangle => "天辉三角区",
-            Self::RadiantSafeOuter => "天辉下路外野",
-            Self::RadiantOffOuter => "天辉上路外野",
-            Self::RadiantTormentor => "天辉魔方区",
-            Self::DireBase => "夜魇高地",
-            Self::DireMainJungle => "夜魇主野区",
-            Self::DireTriangle => "夜魇三角区",
-            Self::DireSafeOuter => "夜魇上路外野",
-            Self::DireOffOuter => "夜魇下路外野",
-            Self::DireTormentor => "夜魇魔方区",
-            Self::TopRiverRoshan => "上肉山/双门",
-            Self::MidRiver => "中路河道",
-            Self::BotRiverRoshan => "下肉山/双门",
-            Self::TopLaneMidpoint => "上路交战线",
-            Self::BotLaneMidpoint => "下路交战线",
-            Self::RiverFloodedMid => "河道两栖野区",
-        }
-    }
-
-    pub fn owner_side(self) -> Option<Side> {
-        match self {
-            Self::RadiantBase
-            | Self::RadiantMainJungle
-            | Self::RadiantTriangle
-            | Self::RadiantSafeOuter
-            | Self::RadiantOffOuter
-            | Self::RadiantTormentor => Some(Side::Radiant),
-            Self::DireBase
-            | Self::DireMainJungle
-            | Self::DireTriangle
-            | Self::DireSafeOuter
-            | Self::DireOffOuter
-            | Self::DireTormentor => Some(Side::Dire),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CampTier {
-    Small,
-    Medium,
-    Large,
-    Ancient,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CampOrigin {
-    RadiantHome,
-    DireHome,
-    Flooded { max_tier: CampTier },
-    Ancient,
-}
-
-fn default_avg_creep_count() -> f32 {
-    3.0
-}
-
-fn default_pull_second() -> u8 {
-    54
-}
-
-pub const MAP_GEOMETRY_SCHEMA_VERSION: u32 = 2;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NeutralCampAnchor {
-    pub entity_name: String,
-    pub world_x: f32,
-    pub world_y: f32,
-    pub uv: [f32; 2],
-    pub base_tier: CampTier,
-    pub origin: CampOrigin,
-    pub zone_id: TacticalZoneId,
-    /// 0-minute expected camp gold derived from 7.42a `npc_units.txt` Home Jungle rosters.
-    pub base_expected_gold: f32,
-    /// 0-minute expected camp XP derived from 7.42a `npc_units.txt` Home Jungle rosters.
-    pub base_expected_xp: f32,
-    /// Average creep count per spawn in 7.42a (used for per-cycle bounty scaling).
-    #[serde(default = "default_avg_creep_count")]
-    pub avg_creep_count: f32,
-    /// Recommended stack-pull start second within the minute (53..=55).
-    #[serde(default = "default_pull_second")]
-    pub pull_second: u8,
-}
-
-impl NeutralCampAnchor {
-    /// Computes effective 7.42a camp tier at `clock_secs`, accounting for Flooded camp evolution
-    /// (every 15 minutes up to camp-specific `max_tier`).
-    pub fn effective_tier(&self, clock_secs: i32) -> CampTier {
-        match self.origin {
-            CampOrigin::Flooded { max_tier } => {
-                let upgrades = (clock_secs.max(0) / 900) as usize; // 15:00 / 30:00 evolution steps
-                let base_rank = tier_rank(self.base_tier);
-                let cap_rank = tier_rank(max_tier);
-                rank_to_tier((base_rank + upgrades).min(cap_rank))
-            }
-            _ => self.base_tier,
-        }
-    }
-
-    /// Computes 7.42a scaled gold & XP bounty at `clock_secs`.
-    /// 7.42 invariant: neutral bounty upgrades every 7:30 by alternating +1 min and +1 max
-    /// (+0.5 mean gold per creep per cycle) and +4 XP per cycle.
-    pub fn expected_bounty_at(&self, clock_secs: i32, avg_creeps_in_camp: f32) -> (f32, f32) {
-        let cycles = (clock_secs.max(0) / 450) as f32; // every 7:30
-        let tier_mult = match (self.base_tier, self.effective_tier(clock_secs)) {
-            (a, b) if a == b => 1.0,
-            (CampTier::Small, CampTier::Medium) => 1.38,
-            (CampTier::Small, CampTier::Large) => 1.75,
-            (CampTier::Medium, CampTier::Large) => 1.32,
-            (CampTier::Medium, CampTier::Ancient) => 2.10,
-            (CampTier::Large, CampTier::Ancient) => 1.65,
-            _ => 1.25,
-        };
-        // Alternating +1 min / +1 max per upgrade cycle => +0.5 avg gold per creep per cycle.
-        let gold_bonus = cycles * 0.5 * avg_creeps_in_camp;
-        let xp_bonus = cycles * 4.0 * avg_creeps_in_camp;
-        (
-            self.base_expected_gold * tier_mult + gold_bonus,
-            self.base_expected_xp * tier_mult + xp_bonus,
-        )
-    }
-}
-
-fn tier_rank(t: CampTier) -> usize {
-    match t {
-        CampTier::Small => 0,
-        CampTier::Medium => 1,
-        CampTier::Large => 2,
-        CampTier::Ancient => 3,
-    }
-}
-
-fn rank_to_tier(r: usize) -> CampTier {
-    match r {
-        0 => CampTier::Small,
-        1 => CampTier::Medium,
-        2 => CampTier::Large,
-        _ => CampTier::Ancient,
-    }
-}
-
-/// 7.42a lane creep wave expected gold (4+ creeps + flagbearer every 2nd wave; melee & flagbearer scale every 7:30).
-pub fn lane_wave_expected_gold_742a(clock_secs: i32) -> f32 {
-    let cycles = (clock_secs.max(0) / 450) as f32;
-    let extra_melee = if clock_secs >= 2700 {
-        3.0
-    } else if clock_secs >= 1800 {
-        2.0
-    } else if clock_secs >= 900 {
-        1.0
-    } else {
-        0.0
-    };
-    let melee_cnt = 3.0 + extra_melee;
-    let melee_gold = 36.5 + cycles * 1.0;
-    // In 7.42a the 7:30 neutral-style lane bounty upgrade applies to melee creeps and the
-    // flagbearer bonus. Ranged creep bounty stays at its current value and must not be given a
-    // second, independent scaling curve.
-    let ranged_gold = 47.5;
-    // Flagbearer spawns every odd minute from 2:00 onward (50% of waves) and grants its team-wide
-    // 1500 AoE bonus. The half-wave average follows the melee bounty upgrade.
-    let flagbearer_avg_bonus = if clock_secs >= 120 {
-        0.5 * (melee_gold * 0.9)
-    } else {
-        0.0
-    };
-    melee_cnt * melee_gold + ranged_gold + flagbearer_avg_bonus
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TowerAnchor {
-    pub entity_name: String,
-    pub side: Side,
-    /// 0 = top, 1 = mid, 2 = bot, 3 = ancient/tier4
-    pub lane: u8,
-    pub tier: u8,
-    pub world_x: f32,
-    pub world_y: f32,
-    pub uv: [f32; 2],
-    pub zone_id: TacticalZoneId,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ObjectiveAnchor {
-    pub kind: String,
-    pub entity_name: String,
-    pub world_x: f32,
-    pub world_y: f32,
-    pub uv: [f32; 2],
-    pub zone_id: TacticalZoneId,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ZoneEdge {
-    pub to: TacticalZoneId,
-    pub walk_distance: f32,
-    pub via_twin_gate: bool,
-    pub twin_gate_channel_sec: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TacticalZone {
-    pub id: TacticalZoneId,
-    pub zh_name: String,
-    pub owner_side: Option<Side>,
-    pub center_world: [f32; 2],
-    pub center_uv: [f32; 2],
-    pub radius_world: f32,
-    pub tower_names: Vec<String>,
-    pub camp_indices: Vec<usize>,
-    pub is_dead_lane_for: Option<Side>,
-    pub edges: Vec<ZoneEdge>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MapGeometry742a {
-    pub patch: String,
-    #[serde(default)]
-    pub schema_version: u32,
-    pub source_map_vpk_len: u64,
-    pub source_map_vpk_mtime: u64,
-    pub overview: MapOverviewBounds,
-    pub towers: Vec<TowerAnchor>,
-    pub camps: Vec<NeutralCampAnchor>,
-    pub objectives: Vec<ObjectiveAnchor>,
-    /// Lane creep path_corner polylines: [top, mid, bot] in world coordinates (Radiant -> Dire).
-    pub lane_splines: [Vec<[f32; 2]>; 3],
-    pub zones: Vec<TacticalZone>,
-    /// Exact 7.42a hero base move speeds extracted from `scripts/npc/heroes/*.txt` (`hero_id -> ms`).
-    #[serde(default)]
-    pub hero_move_speeds: HashMap<u32, f32>,
-}
-
-impl MapGeometry742a {
-    pub fn validate_patch(&self) -> Result<(), String> {
-        if self.patch != TARGET_DOTA_PATCH {
-            return Err(format!(
-                "地图数据版本校验失败: 要求 {}, 实际 {}",
-                TARGET_DOTA_PATCH, self.patch
-            ));
-        }
-        self.overview.validate_patch()?;
-        if self.zones.len() != TacticalZoneId::COUNT {
-            return Err(format!(
-                "战术分区数量异常: 期望 {}, 实际 {}",
-                TacticalZoneId::COUNT,
-                self.zones.len()
-            ));
-        }
-        Ok(())
-    }
-
-    /// Validates the minimum source coverage required by the live tactical models.
-    ///
-    /// A cache with the right patch string but incomplete anchors is worse than no cache at
-    /// all because the route planner would continue with invented centroids and empty splines.
-    /// Keep this check separate from `validate_patch` so small synthetic geometries used by
-    /// offline unit tests can still exercise individual algorithms.
-    pub fn validate_source_quality(&self) -> Result<(), String> {
-        self.validate_patch()?;
-        if self.towers.len() < 18 {
-            return Err(format!(
-                "7.42a 地图塔楼实体不完整: 至少需要 18 个, 实际 {}",
-                self.towers.len()
-            ));
-        }
-        for side in [Side::Radiant, Side::Dire] {
-            for lane in 0..3u8 {
-                for tier in 1..=2u8 {
-                    if !self
-                        .towers
-                        .iter()
-                        .any(|t| t.side == side && t.lane == lane && t.tier == tier)
-                    {
-                        return Err(format!(
-                            "7.42a 地图缺少 {:?} lane={} T{} 塔楼实体",
-                            side, lane, tier
-                        ));
-                    }
+    let cache_file = map_geometry_cache_path();
+    if !force {
+        if let Ok(text) = fs::read_to_string(&cache_file) {
+            if let Ok(cached) = serde_json::from_str::<MapGeometry742a>(&text) {
+                if cached.validate_source_quality().is_ok()
+                    && cached.schema_version == MAP_GEOMETRY_SCHEMA_VERSION
+                    && cached.source_map_vpk_len == map_len
+                    && cached.source_map_vpk_mtime == map_mtime
+                {
+                    return Ok(cached);
                 }
             }
         }
-        if self.camps.len() < 24 {
-            return Err(format!(
-                "7.42a 中立营地实体不完整: 至少需要 24 个, 实际 {}",
-                self.camps.len()
-            ));
-        }
-        if self.lane_splines.iter().any(|s| s.len() < 4) {
-            return Err("7.42a lane path_corner spline 不完整，拒绝使用塔楼连线代替".to_string());
-        }
-        Ok(())
     }
 
-    pub fn cache_path() -> PathBuf {
-        AppConfig::cache_dir().join(format!("map_geometry_{TARGET_DOTA_PATCH}.json"))
+    let extracted = extract_map_geometry_742a(dota_dir, map_len, map_mtime)?;
+    extracted.validate_source_quality()?;
+    if let Ok(json) = serde_json::to_string_pretty(&extracted) {
+        let _ = storage::atomic_write(&cache_file, json.as_bytes());
     }
-
-    /// Loads cached `7.42a` map geometry if fresh and patch-validated; otherwise parses local
-    /// `maps/dota.vpk` and `pak01_dir.vpk` statically (read-only) and persists the cache.
-    pub fn load_or_extract(force: bool) -> Result<Self, String> {
-        let dota_dir =
-            vpk::find_dota_dir().ok_or_else(|| "未检测到本地 Dota 2 安装目录".to_string())?;
-        Self::load_or_extract_from_dir(&dota_dir, force)
-    }
-
-    pub fn load_or_extract_from_dir(dota_dir: &Path, force: bool) -> Result<Self, String> {
-        let map_vpk_path = dota_dir.join("maps").join("dota.vpk");
-        let map_meta =
-            fs::metadata(&map_vpk_path).map_err(|e| format!("读取 maps/dota.vpk 失败: {e}"))?;
-        let map_len = map_meta.len();
-        let map_mtime = map_meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let cache_file = Self::cache_path();
-        if !force {
-            if let Ok(text) = fs::read_to_string(&cache_file) {
-                if let Ok(cached) = serde_json::from_str::<MapGeometry742a>(&text) {
-                    if cached.validate_source_quality().is_ok()
-                        && cached.schema_version == MAP_GEOMETRY_SCHEMA_VERSION
-                        && cached.source_map_vpk_len == map_len
-                        && cached.source_map_vpk_mtime == map_mtime
-                    {
-                        return Ok(cached);
-                    }
-                }
-            }
-        }
-
-        let extracted = extract_map_geometry_742a(dota_dir, map_len, map_mtime)?;
-        extracted.validate_source_quality()?;
-        if let Ok(json) = serde_json::to_string_pretty(&extracted) {
-            let _ = storage::atomic_write(&cache_file, json.as_bytes());
-        }
-        Ok(extracted)
-    }
-
-    /// Maps any Dota 2 world position to its nearest tactical zone.
-    pub fn locate_zone(&self, world_x: f32, world_y: f32) -> TacticalZoneId {
-        let mut best_id = TacticalZoneId::MidRiver;
-        let mut best_d2 = f32::MAX;
-        for z in &self.zones {
-            let dx = world_x - z.center_world[0];
-            let dy = world_y - z.center_world[1];
-            let d2 = dx * dx + dy * dy;
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_id = z.id;
-            }
-        }
-        best_id
-    }
-
-    /// Returns the 12 outer towers (Tier 1 & Tier 2 across top/mid/bot for both sides).
-    pub fn outer_towers(&self) -> Vec<&TowerAnchor> {
-        self.towers
-            .iter()
-            .filter(|t| t.tier == 1 || t.tier == 2)
-            .collect()
-    }
+    Ok(extracted)
 }
 
 // ============================================================================
@@ -2789,7 +2350,7 @@ dota
     #[test]
     #[ignore = "reads locally installed Dota 2 7.42a VPKs (read-only)"]
     fn extracts_real_local_742a_map_geometry() {
-        let geom = MapGeometry742a::load_or_extract(true).expect("extract real 7.42a map");
+        let geom = load_or_extract_map_geometry(true).expect("extract real 7.42a map");
         assert_eq!(geom.patch, "7.42a");
         println!(
             "7.42a Map Extracted: overview=({}, {}, scale={}) towers={} (outer={}) camps={} objectives={} splines=[{},{},{}]",

@@ -129,7 +129,7 @@ impl LiveTacticalSession {
             allow_screen_scan,
             prescanned,
         } = inputs;
-        let geom = MapGeometry742a::load_or_extract(false)?;
+        let geom = crate::map_data::load_or_extract_map_geometry(false)?;
         let _ = vpk::ensure_tactical_vpk_assets_extracted(hero_db, false);
         let priors = TacticalPriorsCatalog::load_embedded()?;
 
@@ -250,6 +250,7 @@ impl LiveTacticalSession {
             &geom,
             backdrop_opt,
         );
+        tracker.set_detector_backend(cfg.tactical.minimap_detector_backend);
         tracker.set_ally_hero_ids(&all_ally_ids);
         tracker.set_ally_core_ids(&ally_core_ids);
         let inspector =
@@ -1967,7 +1968,7 @@ mod live_audit_tests {
             .expect("Failed to load live screenshot");
         let cfg = AppConfig::load();
         let hero_db = HeroDb::load_from_cache();
-        let geom = MapGeometry742a::load_or_extract(false).expect("load 7.42a geom");
+        let geom = crate::map_data::load_or_extract_map_geometry(false).expect("load 7.42a geom");
         let _ = vpk::ensure_tactical_vpk_assets_extracted(&hero_db, false);
         let matcher = PortraitMatcher::load_all();
 
@@ -2578,7 +2579,7 @@ mod live_audit_tests {
 
         let cfg = AppConfig::load();
         let hero_db = HeroDb::load_from_cache();
-        let geom = MapGeometry742a::load_or_extract(false).expect("load 7.42a geom");
+        let geom = crate::map_data::load_or_extract_map_geometry(false).expect("load 7.42a geom");
         let _ = vpk::ensure_tactical_vpk_assets_extracted(&hero_db, false);
         let priors = TacticalPriorsCatalog::load_embedded().expect("load 7.42a priors");
 
@@ -3098,7 +3099,7 @@ mod live_audit_tests {
 
         let cfg = AppConfig::load();
         let hero_db = HeroDb::load_from_cache();
-        let geom = MapGeometry742a::load_or_extract(false).expect("load 7.42a geom");
+        let geom = crate::map_data::load_or_extract_map_geometry(false).expect("load 7.42a geom");
         let priors = TacticalPriorsCatalog::load_embedded().expect("load 7.42a priors");
         let backdrop_name = if cfg.tactical.minimap_simple_bg {
             format!("map_overview_minimal_{TARGET_DOTA_PATCH}.png")

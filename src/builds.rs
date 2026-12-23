@@ -280,6 +280,14 @@ pub struct D2ptProgItem {
     pub slug: String,
     pub name: String,
     pub timing: String,
+    #[serde(default)]
+    pub time_range: String,
+    #[serde(default)]
+    pub p25_min: u8,
+    #[serde(default)]
+    pub p50_min: u8,
+    #[serde(default)]
+    pub p75_min: u8,
     pub is_core: bool,
     pub icon_url: String,
 }
@@ -291,6 +299,12 @@ pub struct D2ptStatItem {
     pub buy_rate: String,
     pub avg_time: String,
     pub time_range: String,
+    #[serde(default)]
+    pub p25_min: u8,
+    #[serde(default)]
+    pub p50_min: u8,
+    #[serde(default)]
+    pub p75_min: u8,
     pub lift: String,
     pub is_core: bool,
     pub icon_url: String,
@@ -436,6 +450,8 @@ pub struct PlannedBuildStep {
     pub zh_name: String,
     pub icon_url: String,
     pub target_min: String,
+    #[serde(default)]
+    pub quantile_range: String,
     /// "核心" | "提前" | "对策" | "替换" | "后期"
     pub tag: String,
     pub replaces: Option<String>,
@@ -467,12 +483,8 @@ pub struct FullBuildAdvice {
     pub ally_ids: Vec<u32>,
     #[serde(default)]
     pub enemy_positions: Vec<(u32, u8)>,
-    pub loading_d2pt: bool,
-    #[serde(default)]
-    pub loading_vs: bool,
     pub loading_matches: bool,
     pub d2pt_url: String,
-    pub d2pt_error: Option<String>,
     pub d2pt: Option<D2ptBuildReport>,
     #[serde(default)]
     pub vs_stats: Option<D2ptVsStatsReport>,
@@ -639,6 +651,10 @@ fn is_major_timeline_item(slug: &str) -> bool {
         "refresher_shard",
         "magic_stick",
         "orb_of_blight",
+        "oblivion_staff",
+        "pers",
+        "soul_booster",
+        "ring_of_tarrasque",
     ];
     !SKIP.contains(&slug)
 }
@@ -1121,18 +1137,6 @@ fn parse_lift_pct(s: &str) -> Option<f32> {
         return None;
     }
     clean.parse::<f32>().ok()
-}
-
-/// Pools a STRATZ Divine+ winning guide slice into an existing `D2ptVsStatsReport`
-/// (combining match counts and weighted buy% + timing with any existing D2PT slice for that enemy).
-pub fn merge_stratz_guide_slice(vs: &mut D2ptVsStatsReport, incoming: D2ptVsEnemySlice) {
-    if incoming.matches == 0 || incoming.items.is_empty() {
-        return;
-    }
-    // Keep as a dedicated high-confidence Divine+ WIN slice so its label ("超凡+胜局") stays explicit
-    vs.per_enemy
-        .retain(|s| !(s.source == "stratz_divine" && s.enemy_id == incoming.enemy_id));
-    vs.per_enemy.push(incoming);
 }
 
 fn is_starter_or_trinket(slug: &str) -> bool {
@@ -1629,22 +1633,41 @@ pub fn synthesize_match_plan(
     }
 
     let mut stat_min_map: HashMap<String, u32> = HashMap::new();
+    let mut quantile_map: HashMap<String, String> = HashMap::new();
     let mut d2pt_pool: HashSet<String> = HashSet::new();
     if let Some(rep) = d2pt {
         for pr in &rep.progression {
             let n = normalize_item_slug(&pr.slug);
             d2pt_pool.insert(n.clone());
-            let m = parse_min_str(&pr.timing);
+            let m = if pr.p50_min > 0 {
+                pr.p50_min as u32
+            } else {
+                parse_min_str(&pr.timing)
+            };
             if m > 0 {
-                stat_min_map.entry(n).or_insert(m);
+                stat_min_map.entry(n.clone()).or_insert(m);
+            }
+            if pr.p25_min > 0 && pr.p75_min > 0 {
+                quantile_map
+                    .entry(n)
+                    .or_insert_with(|| format!("P25 {}m–P75 {}m", pr.p25_min, pr.p75_min));
             }
         }
         for st in &rep.stats {
             let n = normalize_item_slug(&st.slug);
             d2pt_pool.insert(n.clone());
-            let m = parse_min_str(&st.avg_time);
+            let m = if st.p50_min > 0 {
+                st.p50_min as u32
+            } else {
+                parse_min_str(&st.avg_time)
+            };
             if m > 0 {
-                stat_min_map.entry(n).or_insert(m);
+                stat_min_map.entry(n.clone()).or_insert(m);
+            }
+            if st.p25_min > 0 && st.p75_min > 0 {
+                quantile_map
+                    .entry(n)
+                    .or_insert_with(|| format!("P25 {}m–P75 {}m", st.p25_min, st.p75_min));
             }
         }
         for bk in &rep.lategame {
@@ -1690,7 +1713,7 @@ pub fn synthesize_match_plan(
                 },
                 replaces: None,
                 reason: if pr.is_core {
-                    "D2PT 高分局核心必出节奏装".to_string()
+                    "7.42a 离线快照核心节奏装（中位完成时机）".to_string()
                 } else {
                     "常规后期成型装".to_string()
                 },
@@ -1972,12 +1995,14 @@ pub fn synthesize_match_plan(
                 "后期".to_string()
             };
             let wr_lift_text = wr_lift_text_map.get(&s.slug).cloned();
+            let quantile_range = quantile_map.get(&s.slug).cloned().unwrap_or_default();
             PlannedBuildStep {
                 order: (i + 1) as u8,
                 slug: s.slug,
                 zh_name,
                 icon_url,
                 target_min,
+                quantile_range,
                 tag: s.tag,
                 replaces: s.replaces,
                 wr_lift_text,
@@ -1986,19 +2011,15 @@ pub fn synthesize_match_plan(
         })
         .collect();
 
-    let data_source_note = if vs_stats.is_some() {
-        if total_stratz_divine_wins > 0 {
-            format!(
-                "D2PT 胜局({}场) + STRATZ 超凡+胜局({}场)",
-                total_d2pt_vs_games, total_stratz_divine_wins
-            )
-        } else {
-            format!("已融合 D2PT 胜局对抗（{} 场）", total_d2pt_vs_games)
-        }
+    let data_source_note = if total_d2pt_vs_games > 0 || total_stratz_divine_wins > 0 {
+        format!(
+            "离线快照 7.42a · 分位数 + 对抗实盘({}场)",
+            total_d2pt_vs_games.saturating_add(total_stratz_divine_wins)
+        )
     } else if d2pt.is_some() {
-        "正在融合 D2PT + 超凡胜局实盘...".to_string()
+        "离线快照 7.42a · 分段出装分位数 (<1ms)".to_string()
     } else {
-        "等待高分数据加载...".to_string()
+        "离线快照对策推演".to_string()
     };
 
     MatchBuildPlan {
@@ -2053,6 +2074,9 @@ mod tests {
                 buy_rate: "8.4%".into(),
                 avg_time: "36m".into(),
                 time_range: "(30m-43m)".into(),
+                p25_min: 30,
+                p50_min: 36,
+                p75_min: 43,
                 lift: "+26.9%".into(),
                 is_core: false,
                 icon_url: String::new(),
@@ -2085,6 +2109,10 @@ mod tests {
                     slug: "power_treads".into(),
                     name: "Power Treads".into(),
                     timing: "7m".into(),
+                    time_range: "P25 6m–P75 9m".into(),
+                    p25_min: 6,
+                    p50_min: 7,
+                    p75_min: 9,
                     is_core: true,
                     icon_url: String::new(),
                 },
@@ -2092,6 +2120,10 @@ mod tests {
                     slug: "witch_blade".into(),
                     name: "Witch Blade".into(),
                     timing: "14m".into(),
+                    time_range: "P25 12m–P75 16m".into(),
+                    p25_min: 12,
+                    p50_min: 14,
+                    p75_min: 16,
                     is_core: true,
                     icon_url: String::new(),
                 },
@@ -2099,6 +2131,10 @@ mod tests {
                     slug: "blink".into(),
                     name: "Blink".into(),
                     timing: "21m".into(),
+                    time_range: "P25 18m–P75 24m".into(),
+                    p25_min: 18,
+                    p50_min: 21,
+                    p75_min: 24,
                     is_core: true,
                     icon_url: String::new(),
                 },
@@ -2106,6 +2142,10 @@ mod tests {
                     slug: "hurricane_pike".into(),
                     name: "Hurricane Pike".into(),
                     timing: "26m".into(),
+                    time_range: "P25 23m–P75 30m".into(),
+                    p25_min: 23,
+                    p50_min: 26,
+                    p75_min: 30,
                     is_core: true,
                     icon_url: String::new(),
                 },
@@ -2113,6 +2153,10 @@ mod tests {
                     slug: "black_king_bar".into(),
                     name: "BKB".into(),
                     timing: "33m".into(),
+                    time_range: "P25 28m–P75 37m".into(),
+                    p25_min: 28,
+                    p50_min: 33,
+                    p75_min: 37,
                     is_core: false,
                     icon_url: String::new(),
                 },
@@ -2120,6 +2164,10 @@ mod tests {
                     slug: "sheepstick".into(),
                     name: "Hex".into(),
                     timing: "38m".into(),
+                    time_range: "P25 33m–P75 43m".into(),
+                    p25_min: 33,
+                    p50_min: 38,
+                    p75_min: 43,
                     is_core: false,
                     icon_url: String::new(),
                 },

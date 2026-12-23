@@ -8,20 +8,20 @@
 //!   viewport centroid (for double-click top-bar last-seen fallback calibration).
 //! - Detects enemy alive/dead status from in-game top-bar portrait saturation/luminance.
 
-use crate::config::{MinimapVisualMode, Side};
+use crate::config::{MinimapDetectorBackend, MinimapVisualMode, Side};
 use crate::map_data::{MapGeometry742a, MapOverviewBounds, TacticalZoneId};
+use crate::minimap_nn::{NeuralHeroGallery, NeuralMinimapEngine};
 use crate::vpk;
 use image::imageops::{crop_imm, resize, FilterType};
 use image::RgbaImage;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 const ICON_TW: u32 = 18;
 const ICON_TH: u32 = 18;
 const ICON_PIXELS: usize = (ICON_TW * ICON_TH) as usize;
-const VISION_GRID_DIM: usize = 32;
 
 // ============================================================================
 // Alpha-Masked Joint-RGB Single-Pass Minimap Icon Feature Matcher
@@ -491,6 +491,7 @@ fn sample_patch_f32_bilinear(
 /// Lightweight matcher containing ONLY the 5 active enemy heroes for the current match.
 pub struct MinimapIconMatcher {
     templates: Vec<IconFeature>,
+    raw_icons: Vec<(u32, RgbaImage)>,
     enemy_ids: Vec<u32>,
 }
 
@@ -498,17 +499,21 @@ impl MinimapIconMatcher {
     pub fn load_for_enemies(enemy_hero_ids: &[u32]) -> Self {
         let paths_map = vpk::load_minimap_icon_paths_for_heroes(enemy_hero_ids);
         let mut templates = Vec::new();
+        let mut raw_icons = Vec::new();
         for (&hero_id, paths) in &paths_map {
             for p in paths {
                 if let Ok(img) = image::open(p) {
-                    if let Some(feat) = IconFeature::from_template_image(hero_id, &img.to_rgba8()) {
+                    let rgba = img.to_rgba8();
+                    if let Some(feat) = IconFeature::from_template_image(hero_id, &rgba) {
                         templates.push(feat);
                     }
+                    raw_icons.push((hero_id, rgba));
                 }
             }
         }
         Self {
             templates,
+            raw_icons,
             enemy_ids: enemy_hero_ids
                 .iter()
                 .copied()
@@ -519,10 +524,14 @@ impl MinimapIconMatcher {
 
     pub fn from_in_memory_icons(icons: &[(u32, RgbaImage)]) -> Self {
         let mut templates = Vec::new();
+        let mut raw_icons = Vec::new();
         let mut enemy_ids = Vec::new();
         for (hero_id, img) in icons {
             if let Some(feat) = IconFeature::from_template_image(*hero_id, img) {
                 templates.push(feat);
+            }
+            if *hero_id > 0 {
+                raw_icons.push((*hero_id, img.clone()));
                 if !enemy_ids.contains(hero_id) {
                     enemy_ids.push(*hero_id);
                 }
@@ -530,8 +539,13 @@ impl MinimapIconMatcher {
         }
         Self {
             templates,
+            raw_icons,
             enemy_ids,
         }
+    }
+
+    pub fn raw_icons(&self) -> &[(u32, RgbaImage)] {
+        &self.raw_icons
     }
 
     pub fn template_count(&self) -> usize {
@@ -611,213 +625,7 @@ impl MinimapIconMatcher {
     }
 }
 
-// ============================================================================
-// Observation & Tracking State Types
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DetectionSource {
-    MinimapIcon,
-    ColoredArrow,
-    AnonymousRedCluster,
-    DoubleClickCameraBox,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnemyDetection {
-    /// `Some(hero_id)` for identified heroes, `None` in degraded `SimpleRedGreenArrows` mode.
-    pub hero_id: Option<u32>,
-    pub uv: [f32; 2],
-    pub world: [f32; 2],
-    pub zone_id: TacticalZoneId,
-    pub confidence: f32,
-    pub source: DetectionSource,
-    /// Unit facing vector `[hx, hy]` in Dota 2 world coordinates (`+x` East, `+y` North)
-    /// extracted from the hero's minimap directional arrow, if clearly observed.
-    #[serde(default)]
-    pub facing_world: Option<[f32; 2]>,
-    /// Reliability `[0..1]` of `facing_world` (`0.0` when arrow is absent or occluded).
-    #[serde(default)]
-    pub facing_confidence: f32,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CreepFrontState {
-    /// 0 = top, 1 = mid, 2 = bot
-    pub lane: u8,
-    /// Normalized lane progress `[0..1]` from Radiant base (0.0) to Dire base (1.0).
-    pub progress_rad_to_dire: Option<f32>,
-    /// Leading Radiant creep cluster progress along the lane spline `[0..1]`, if observed.
-    #[serde(default)]
-    pub rad_front_progress: Option<f32>,
-    /// Leading Dire creep cluster progress along the lane spline `[0..1]`, if observed.
-    #[serde(default)]
-    pub dire_front_progress: Option<f32>,
-    /// True when Radiant and Dire creep clusters are actively clashing adjacent to each other.
-    #[serde(default)]
-    pub is_clashing: bool,
-    pub world_pos: Option<[f32; 2]>,
-    pub zone_id: Option<TacticalZoneId>,
-    /// Positive = pushing toward Dire, Negative = pushing toward Radiant.
-    pub velocity_progress_per_sec: f32,
-}
-
-#[derive(Debug, Clone)]
-pub struct VisionGrid32 {
-    pub visible: [bool; VISION_GRID_DIM * VISION_GRID_DIM],
-    /// True when grid cells represent Dota 2 `#minimap_block` screen space (overflow-clipped `#minimap`).
-    pub live_hud_block_projection: bool,
-}
-
-impl Default for VisionGrid32 {
-    fn default() -> Self {
-        Self {
-            visible: [false; VISION_GRID_DIM * VISION_GRID_DIM],
-            live_hud_block_projection: false,
-        }
-    }
-}
-
-impl VisionGrid32 {
-    pub fn is_uv_visible(&self, u: f32, v: f32) -> bool {
-        let [su, sv] = if self.live_hud_block_projection {
-            MapOverviewBounds::overview_uv_to_block_uv(u, v)
-        } else {
-            [u, v]
-        };
-        let gx = ((su.clamp(0.0, 0.9999)) * VISION_GRID_DIM as f32) as usize;
-        let gy = ((sv.clamp(0.0, 0.9999)) * VISION_GRID_DIM as f32) as usize;
-        self.visible[gy * VISION_GRID_DIM + gx]
-    }
-
-    /// Computes fraction `[0..1]` of the zone's footprint currently covered by ally vision.
-    pub fn zone_coverage(&self, geom: &MapGeometry742a, zone_id: TacticalZoneId) -> f32 {
-        let z = &geom.zones[zone_id.index()];
-        let scale = if self.live_hud_block_projection {
-            MapOverviewBounds::MINIMAP_BLOCK_INNER_SCALE
-        } else {
-            1.0
-        };
-        let r_uv = (z.radius_world / geom.overview.world_span().max(1.0)) * scale;
-        let [cu, cv] = if self.live_hud_block_projection {
-            MapOverviewBounds::overview_uv_to_block_uv(z.center_uv[0], z.center_uv[1])
-        } else {
-            z.center_uv
-        };
-        let mut total = 0usize;
-        let mut lit = 0usize;
-        for gy in 0..VISION_GRID_DIM {
-            let v = (gy as f32 + 0.5) / VISION_GRID_DIM as f32;
-            let dv = v - cv;
-            if dv.abs() > r_uv {
-                continue;
-            }
-            for gx in 0..VISION_GRID_DIM {
-                let u = (gx as f32 + 0.5) / VISION_GRID_DIM as f32;
-                let du = u - cu;
-                if du * du + dv * dv <= r_uv * r_uv {
-                    total += 1;
-                    if self.visible[gy * VISION_GRID_DIM + gx] {
-                        lit += 1;
-                    }
-                }
-            }
-        }
-        if total == 0 {
-            if self.is_uv_visible(cu, cv) {
-                1.0
-            } else {
-                0.0
-            }
-        } else {
-            lit as f32 / total as f32
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct TrackedEnemyMotion {
-    pub hero_id: u32,
-    pub alive: bool,
-    pub visible_now: bool,
-    pub last_seen_uv: Option<[f32; 2]>,
-    pub last_seen_world: Option<[f32; 2]>,
-    pub last_seen_zone: Option<TacticalZoneId>,
-    pub last_seen_clock: Option<i32>,
-    pub velocity_world_per_sec: [f32; 2],
-    /// Last reliable minimap arrow facing unit vector in Dota 2 world coords (`+x` East, `+y` North).
-    /// Frozen the instant the hero enters occlusion grace / fog so pre-disappearance heading is preserved.
-    pub last_facing_world: Option<[f32; 2]>,
-    pub last_facing_confidence: f32,
-    pub missing_secs: f32,
-    /// Confidence of the most recent identified minimap observation. This is kept with the
-    /// track so the tactical HMM can widen the fog prior after a marginal template match.
-    pub observation_confidence: f32,
-    /// Monotonic timestamp of the last accepted icon sample. GSI game time is integer seconds,
-    /// so it cannot provide a reliable sub-second delta for minimap motion.
-    last_seen_wall: Option<Instant>,
-    /// Number of consecutive detections during the current visibility episode.
-    /// Brief flashes (`<= 3`) transition quickly back to a map ghost once vision drops.
-    visible_streak_frames: u8,
-    occlusion_grace_frames: u8,
-    dead_votes: u8,
-    alive_votes: u8,
-}
-
-impl TrackedEnemyMotion {
-    pub fn new(hero_id: u32) -> Self {
-        Self {
-            hero_id,
-            alive: true,
-            visible_now: false,
-            last_seen_uv: None,
-            last_seen_world: None,
-            last_seen_zone: None,
-            last_seen_clock: None,
-            velocity_world_per_sec: [0.0, 0.0],
-            last_facing_world: None,
-            last_facing_confidence: 0.0,
-            missing_secs: 0.0,
-            observation_confidence: 0.0,
-            last_seen_wall: None,
-            visible_streak_frames: 0,
-            occlusion_grace_frames: 0,
-            dead_votes: 0,
-            alive_votes: 0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CampIconProbe {
-    /// Warm yellow/amber neutral camp icon clearly detected at this camp's UV.
-    Present,
-    /// Camp UV is unobstructed and lacks neutral icon pixels (cleared or unspawned).
-    Absent,
-    /// Covered by a hero/creep/camera box; preserve prior state instead of flickering.
-    Occluded,
-}
-
-#[derive(Debug, Clone)]
-pub struct MinimapFrameResult {
-    pub detections: Vec<EnemyDetection>,
-    pub anonymous_enemy_clusters: Vec<[f32; 2]>,
-    /// Detected allied Pos 1/2/3 core world positions `(hero_id, [world_x, world_y])`
-    /// (explicitly excludes Pos 4/5 supports so TP-to-safe-wave knows if an allied core is
-    /// already clearing a wave).
-    pub ally_core_positions: Vec<(u32, [f32; 2])>,
-    pub outer_tower_alive: HashMap<String, bool>,
-    pub creep_fronts: [CreepFrontState; 3],
-    pub vision_grid: VisionGrid32,
-    pub camera_box_uv: Option<[f32; 2]>,
-    /// Per-camp minimap icon probes aligned 1:1 with `geom.camps`.
-    pub camp_icon_probes: Vec<CampIconProbe>,
-    /// Per-zone lower bound on enemy headcount combining identified icons plus crowded teamfight
-    /// hotspot evidence (multiple distinct enemy player-slot colors or oversized enemy halo cluster
-    /// around detected enemies) so stacked 4–5 man fights on one lane never trigger false fog smoke.
-    pub zone_crowded_enemy_floor: [u8; TacticalZoneId::COUNT],
-}
+pub use rosh_core::vision::*;
 
 // ============================================================================
 // Main MinimapTracker Stateful Engine
@@ -848,11 +656,16 @@ struct ConfirmedCandidate {
 pub struct MinimapTracker {
     ally_side: Side,
     visual_mode: MinimapVisualMode,
+    detector_backend: MinimapDetectorBackend,
     icon_px_override: Option<f32>,
     /// Online EMA-calibrated hero icon diameter learned from strong live detections when
     /// `icon_px_override` is `None` (adapts automatically to custom `dota_minimap_hero_size`).
     calibrated_icon_px: Option<f32>,
     matcher: MinimapIconMatcher,
+    /// Optional pure-Rust `tract-onnx` Option A engine + zero-shot Siamese galleries.
+    neural_engine: Option<Arc<NeuralMinimapEngine>>,
+    neural_enemy_gallery: NeuralHeroGallery,
+    neural_ally_gallery: NeuralHeroGallery,
     /// Optional matcher for all known allied heroes so enemy candidates standing next to
     /// green ally creeps/wards are never dropped while true allied hero icons are rejected cleanly.
     ally_matcher: MinimapIconMatcher,
@@ -940,12 +753,21 @@ impl MinimapTracker {
         for &hid in matcher.enemy_ids() {
             enemies.insert(hid, TrackedEnemyMotion::new(hid));
         }
+        let neural_engine = NeuralMinimapEngine::global().ok();
+        let neural_enemy_gallery = neural_engine
+            .as_ref()
+            .map(|eng| NeuralHeroGallery::from_rgba_icons(eng, matcher.raw_icons()))
+            .unwrap_or_default();
         Self {
             ally_side,
             visual_mode,
+            detector_backend: MinimapDetectorBackend::NeuralOnnx,
             icon_px_override,
             calibrated_icon_px: None,
             matcher,
+            neural_engine,
+            neural_enemy_gallery,
+            neural_ally_gallery: NeuralHeroGallery::empty(),
             ally_matcher: MinimapIconMatcher::from_in_memory_icons(&[]),
             ally_core_matcher: MinimapIconMatcher::from_in_memory_icons(&[]),
             static_backdrop,
@@ -969,6 +791,19 @@ impl MinimapTracker {
         }
     }
 
+    /// Selects whether hero icon detection uses pure-Rust `tract-onnx` Option A (`NeuralOnnx`)
+    /// or the legacy ZNCC template matcher (`LegacyZncc`).
+    pub fn set_detector_backend(&mut self, backend: MinimapDetectorBackend) {
+        self.detector_backend = backend;
+    }
+
+    #[inline]
+    fn use_neural_backend(&self) -> bool {
+        self.detector_backend == MinimapDetectorBackend::NeuralOnnx
+            && self.neural_engine.is_some()
+            && !self.neural_enemy_gallery.is_empty()
+    }
+
     /// Loads minimap templates for all known allied heroes so candidate scoring can tell an
     /// allied hero apart from an enemy hero standing next to green ally creeps/wards/towers.
     pub fn set_ally_hero_ids(&mut self, ally_ids: &[u32]) {
@@ -982,6 +817,11 @@ impl MinimapTracker {
         } else {
             MinimapIconMatcher::load_for_enemies(&filtered)
         };
+        self.neural_ally_gallery = self
+            .neural_engine
+            .as_ref()
+            .map(|eng| NeuralHeroGallery::from_rgba_icons(eng, self.ally_matcher.raw_icons()))
+            .unwrap_or_default();
     }
 
     /// Loads minimap templates for the 2–3 allied Pos 1/2/3 core heroes (excluding self & Pos 4/5)
@@ -992,6 +832,12 @@ impl MinimapTracker {
         } else {
             MinimapIconMatcher::load_for_enemies(ally_core_ids)
         };
+        if self.neural_ally_gallery.is_empty() && !self.ally_core_matcher.raw_icons().is_empty() {
+            if let Some(eng) = self.neural_engine.as_ref() {
+                self.neural_ally_gallery =
+                    NeuralHeroGallery::from_rgba_icons(eng, self.ally_core_matcher.raw_icons());
+            }
+        }
     }
 
     /// Copies existing enemy tracking anchors across mid-match session rebuilds for shared heroes
@@ -1010,6 +856,11 @@ impl MinimapTracker {
 
     #[cfg(test)]
     pub fn set_ally_matcher_for_test(&mut self, matcher: MinimapIconMatcher) {
+        self.neural_ally_gallery = self
+            .neural_engine
+            .as_ref()
+            .map(|eng| NeuralHeroGallery::from_rgba_icons(eng, matcher.raw_icons()))
+            .unwrap_or_default();
         self.ally_matcher = matcher;
     }
 
@@ -1623,6 +1474,64 @@ impl MinimapTracker {
                     return false;
                 }
 
+                if self.use_neural_backend() {
+                    const STEP: usize = 3;
+                    let (_flash_mask, has_any_active) =
+                        self.build_flash_diff_mask(minimap, STEP, 5, geom);
+                    let any_visible = all_alive_enemies
+                        .iter()
+                        .any(|id| self.enemies.get(id).map(|e| e.visible_now).unwrap_or(false));
+                    if has_any_active || any_visible {
+                        let (dets, _) = self.match_heroes_neural(minimap, scaled_bg.as_ref(), geom);
+                        let mut seen: HashMap<u32, &EnemyDetection> = HashMap::new();
+                        for d in &dets {
+                            if let Some(hid) = d.hero_id {
+                                seen.insert(hid, d);
+                            }
+                        }
+                        for hid in all_alive_enemies {
+                            if let Some(det) = seen.get(&hid) {
+                                let was_vis = self
+                                    .enemies
+                                    .get(&hid)
+                                    .map(|s| s.visible_now)
+                                    .unwrap_or(false);
+                                if let Some(st) = self.enemies.get_mut(&hid) {
+                                    Self::apply_enemy_detection(st, det, clock_time, now);
+                                    if !was_vis {
+                                        changed = true;
+                                    }
+                                }
+                            } else if self
+                                .enemies
+                                .get(&hid)
+                                .map(|s| s.visible_now)
+                                .unwrap_or(false)
+                            {
+                                let spot_empty = self
+                                    .enemies
+                                    .get(&hid)
+                                    .map(|st| {
+                                        self.is_last_seen_spot_empty(
+                                            minimap,
+                                            scaled_bg.as_ref(),
+                                            st,
+                                            icon_px,
+                                        )
+                                    })
+                                    .unwrap_or(true);
+                                if let Some(st) = self.enemies.get_mut(&hid) {
+                                    if Self::advance_enemy_miss(st, clock_time, now, spot_empty) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.prev_minimap = Some(minimap.clone());
+                    return changed;
+                }
+
                 let probe_targets: Vec<u32> = all_alive_enemies
                     .iter()
                     .copied()
@@ -2178,21 +2087,29 @@ impl MinimapTracker {
         // 1. Detect enemies according to configured minimap mode
         let mut detections = Vec::new();
         let mut anonymous_clusters = Vec::new();
+        let mut neural_ally_cores: Option<Vec<(u32, [f32; 2])>> = None;
 
         match self.visual_mode {
             MinimapVisualMode::HeroIcons => {
-                let default_icon_px = (minimap.width() as f32 * 0.0833).clamp(16.0, 32.0);
-                let icon_px = self
-                    .icon_px_override
-                    .or(self.calibrated_icon_px)
-                    .unwrap_or(default_icon_px);
-                detections = self.match_and_assign_enemies_unified(
-                    minimap,
-                    scaled_bg.as_ref(),
-                    icon_px,
-                    geom,
-                    now,
-                );
+                if self.use_neural_backend() {
+                    let (dets, ally_cores) =
+                        self.match_heroes_neural(minimap, scaled_bg.as_ref(), geom);
+                    detections = dets;
+                    neural_ally_cores = Some(ally_cores);
+                } else {
+                    let default_icon_px = (minimap.width() as f32 * 0.0833).clamp(16.0, 32.0);
+                    let icon_px = self
+                        .icon_px_override
+                        .or(self.calibrated_icon_px)
+                        .unwrap_or(default_icon_px);
+                    detections = self.match_and_assign_enemies_unified(
+                        minimap,
+                        scaled_bg.as_ref(),
+                        icon_px,
+                        geom,
+                        now,
+                    );
+                }
             }
             MinimapVisualMode::ColoredArrows => {
                 let enemy_side = self.ally_side.opposite();
@@ -2267,7 +2184,9 @@ impl MinimapTracker {
 
         // 3. Outer towers, vision grid, lane creep fronts, camp icons, white camera box,
         //    and lightweight allied Pos 1/2/3 core positions (same frame, 0 extra capture)
-        let ally_core_positions = if self.visual_mode == MinimapVisualMode::HeroIcons
+        let ally_core_positions = if let Some(cores) = neural_ally_cores {
+            cores
+        } else if self.visual_mode == MinimapVisualMode::HeroIcons
             && self.live_hud_block_projection
             && self.ally_core_matcher.template_count() > 0
         {
@@ -2514,6 +2433,271 @@ impl MinimapTracker {
         }
         st.observation_confidence = 0.72;
         true
+    }
+
+    /// Pure-Rust `tract-onnx` Option A hero detector + zero-shot Siamese Re-ID pass.
+    /// Runs once per minimap frame to recover BOTH alive enemy hero detections AND allied
+    /// Pos 1/2/3 core positions simultaneously across teamfight overlap and arbitrary icon sizes.
+    fn match_heroes_neural(
+        &mut self,
+        minimap: &RgbaImage,
+        backdrop: Option<&RgbaImage>,
+        geom: &MapGeometry742a,
+    ) -> (Vec<EnemyDetection>, Vec<(u32, [f32; 2])>) {
+        let Some(engine) = self.neural_engine.as_ref().cloned() else {
+            return (Vec::new(), Vec::new());
+        };
+        let w = minimap.width() as f32;
+        let h = minimap.height() as f32;
+        if w < 32.0 || h < 32.0 {
+            return (Vec::new(), Vec::new());
+        }
+
+        let alive_enemies: Vec<u32> = self
+            .matcher
+            .enemy_ids()
+            .iter()
+            .copied()
+            .filter(|id| self.enemies.get(id).map(|e| e.alive).unwrap_or(true))
+            .collect();
+        if alive_enemies.is_empty() {
+            self.pending_confirm.clear();
+            return (Vec::new(), Vec::new());
+        }
+
+        let ally_ids: Vec<u32> = self.neural_ally_gallery.hero_ids().to_vec();
+        let matches = match engine.detect_and_match(
+            minimap,
+            backdrop,
+            &alive_enemies,
+            &self.neural_enemy_gallery,
+            &ally_ids,
+            &self.neural_ally_gallery,
+            self.icon_px_override,
+            0.045,
+            0.44,
+            0.48,
+        ) {
+            Ok(m) => m,
+            Err(_) => return (Vec::new(), Vec::new()),
+        };
+
+        let enemy_side = self.ally_side.opposite();
+        let enemy_is_red = self.enemy_is_red();
+        let enemy_tower_px: Vec<[f32; 2]> = geom
+            .towers
+            .iter()
+            .filter(|t| {
+                t.side == enemy_side
+                    && self
+                        .tower_alive
+                        .get(&t.entity_name)
+                        .copied()
+                        .unwrap_or(true)
+            })
+            .map(|t| {
+                let [tu, tv] = self.ov_to_img_uv(t.uv[0], t.uv[1]);
+                [tu * w, tv * h]
+            })
+            .collect();
+
+        // Only mask out OTHER CONFIRMED heroes during arrow-tip extraction (never raw noise peaks!)
+        let confirmed_hero_centers: Vec<[f32; 2]> = matches
+            .enemies
+            .iter()
+            .chain(matches.allies.iter())
+            .map(|h| [h.cx, h.cy])
+            .collect();
+        let min_side = (w * 0.055).max(14.0);
+        let max_side = (w * 0.145).min(38.0);
+
+        let mut snap_patch = PatchF32::zeroed();
+        let mut candidate_hits: Vec<crate::minimap_nn::NeuralMatchHit> = matches.enemies.clone();
+        // Recover shifted unclaimed enemy peaks (e.g. long directional arrow pulling initial centroid
+        // 5-6px off center): snap ±6px first, re-encode once, and accept only on high cosine (>=0.70).
+        for cand in &matches.snap_candidates {
+            let snap_px = self.icon_px_override.unwrap_or(cand.icon_px);
+            let mut coarse_cx = cand.cx;
+            let mut coarse_cy = cand.cy;
+            let mut best_snap = f32::NEG_INFINITY;
+            for dy in [-6, -4, -2, 0, 2, 4, 6] {
+                let fy = (cand.cy + dy as f32).clamp(6.0, h - 6.0);
+                for dx in [-6, -4, -2, 0, 2, 4, 6] {
+                    let fx = (cand.cx + dx as f32).clamp(6.0, w - 6.0);
+                    sample_patch_f32_bilinear(minimap, fx, fy, snap_px, &mut snap_patch);
+                    let sc = self.matcher.score_patch_for_hero(&snap_patch, cand.hero_id);
+                    if sc > best_snap {
+                        best_snap = sc;
+                        coarse_cx = fx;
+                        coarse_cy = fy;
+                    }
+                }
+            }
+            if best_snap < 0.56 {
+                continue;
+            }
+            if let Ok(emb) = engine.encode_minimap_crop(minimap, coarse_cx, coarse_cy, snap_px) {
+                let new_cos = self
+                    .neural_enemy_gallery
+                    .max_sim_for_hero(cand.hero_id, &emb);
+                let new_joint = 0.35 * cand.det_score + 0.65 * new_cos;
+                if new_cos >= 0.70 && new_joint >= 0.48 {
+                    let mut recovered = cand.clone();
+                    recovered.cx = coarse_cx;
+                    recovered.cy = coarse_cy;
+                    recovered.cos_sim = new_cos;
+                    candidate_hits.push(recovered);
+                }
+            }
+        }
+
+        let mut enemy_dets = Vec::with_capacity(candidate_hits.len());
+        let mut next_pending: HashMap<u32, PendingEnemyConfirm> = HashMap::new();
+        for hit in &candidate_hits {
+            let joint_conf = 0.35 * hit.det_score + 0.65 * hit.cos_sim;
+            if joint_conf < 0.48 {
+                continue;
+            }
+
+            // Fast 0.06ms two-stage (±6px coarse step-2 -> ±2px fine) sub-pixel snap around neural
+            // center so protruding arrow centroids and teamfight overlaps align to <0.5px exact face center.
+            let snap_px = self.icon_px_override.unwrap_or(hit.icon_px);
+            let mut coarse_cx = hit.cx;
+            let mut coarse_cy = hit.cy;
+            let mut best_snap = f32::NEG_INFINITY;
+            for dy in [-6, -4, -2, 0, 2, 4, 6] {
+                let fy = (hit.cy + dy as f32).clamp(6.0, h - 6.0);
+                for dx in [-6, -4, -2, 0, 2, 4, 6] {
+                    let fx = (hit.cx + dx as f32).clamp(6.0, w - 6.0);
+                    sample_patch_f32_bilinear(minimap, fx, fy, snap_px, &mut snap_patch);
+                    let sc = self.matcher.score_patch_for_hero(&snap_patch, hit.hero_id);
+                    if sc > best_snap {
+                        best_snap = sc;
+                        coarse_cx = fx;
+                        coarse_cy = fy;
+                    }
+                }
+            }
+            let mut refined_cx = coarse_cx;
+            let mut refined_cy = coarse_cy;
+            for dy in -2i32..=2 {
+                let fy = (coarse_cy + dy as f32).clamp(6.0, h - 6.0);
+                for dx in -2i32..=2 {
+                    let fx = (coarse_cx + dx as f32).clamp(6.0, w - 6.0);
+                    sample_patch_f32_bilinear(minimap, fx, fy, snap_px, &mut snap_patch);
+                    let sc = self.matcher.score_patch_for_hero(&snap_patch, hit.hero_id);
+                    if sc > best_snap {
+                        best_snap = sc;
+                        refined_cx = fx;
+                        refined_cy = fy;
+                    }
+                }
+            }
+            let (cx, cy) = if best_snap >= 0.48 {
+                (refined_cx, refined_cy)
+            } else {
+                (hit.cx, hit.cy)
+            };
+
+            // When ally roster is unknown, guard marginal cosine matches against clear allied halos
+            if ally_ids.is_empty() && hit.cos_sim < 0.62 {
+                let (a_ring, e_ring, p_ring) = sample_halo_counts(
+                    minimap,
+                    backdrop,
+                    cx,
+                    cy,
+                    snap_px,
+                    enemy_side,
+                    enemy_is_red,
+                );
+                if a_ring >= 16 && e_ring <= 3 && p_ring < 10 {
+                    continue;
+                }
+            }
+
+            let [u_ov, v_ov] = self.img_to_ov_uv(cx / w, cy / h);
+            let world = geom.overview.uv_to_world(u_ov, v_ov);
+
+            // 2-frame confirmation guard against single-frame cross-map teleports/blips
+            // while an enemy is already visibly tracked at another map location
+            if let Some(st) = self.enemies.get(&hit.hero_id) {
+                if st.visible_now {
+                    if let Some(prev_uv) = st.last_seen_uv {
+                        let uv_jump =
+                            ((u_ov - prev_uv[0]).powi(2) + (v_ov - prev_uv[1]).powi(2)).sqrt();
+                        if uv_jump > 0.16 {
+                            let confirmed_2nd =
+                                self.pending_confirm.get(&hit.hero_id).is_some_and(|p| {
+                                    ((p.world[0] - world[0]).powi(2)
+                                        + (p.world[1] - world[1]).powi(2))
+                                    .sqrt()
+                                        <= 1350.0
+                                });
+                            if !confirmed_2nd {
+                                next_pending.insert(hit.hero_id, PendingEnemyConfirm { world });
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if self.icon_px_override.is_none() && hit.cos_sim >= 0.56 {
+                let clamped = hit.icon_px.clamp(min_side, max_side);
+                self.calibrated_icon_px = Some(match self.calibrated_icon_px {
+                    Some(prev) => prev * 0.80 + clamped * 0.20,
+                    None => clamped,
+                });
+            }
+
+            let zone_id = geom.locate_zone(world[0], world[1]);
+
+            let other_centers: Vec<[f32; 2]> = confirmed_hero_centers
+                .iter()
+                .copied()
+                .filter(|&[ox, oy]| (ox - cx).powi(2) + (oy - cy).powi(2) > 25.0)
+                .collect();
+            let (facing_world, facing_confidence) = extract_icon_arrow_heading(
+                minimap,
+                backdrop,
+                cx,
+                cy,
+                snap_px,
+                enemy_side,
+                enemy_is_red,
+                &other_centers,
+                &enemy_tower_px,
+            )
+            .map(|(dir, conf)| (Some(dir), conf))
+            .unwrap_or((None, 0.0));
+
+            let conf = (0.45 * hit.det_score + 0.55 * hit.cos_sim).clamp(0.45, 0.99);
+            enemy_dets.push(EnemyDetection {
+                hero_id: Some(hit.hero_id),
+                uv: [u_ov, v_ov],
+                world,
+                zone_id,
+                confidence: conf,
+                source: DetectionSource::MinimapIcon,
+                facing_world,
+                facing_confidence,
+            });
+        }
+
+        let core_ids = self.ally_core_matcher.enemy_ids();
+        let mut ally_core_positions = Vec::new();
+        if !core_ids.is_empty() {
+            for hit in &matches.allies {
+                if core_ids.contains(&hit.hero_id) && hit.cos_sim >= 0.45 {
+                    let [u_ov, v_ov] = self.img_to_ov_uv(hit.cx / w, hit.cy / h);
+                    let world = geom.overview.uv_to_world(u_ov, v_ov);
+                    ally_core_positions.push((hit.hero_id, world));
+                }
+            }
+        }
+
+        self.pending_confirm = next_pending;
+        (enemy_dets, ally_core_positions)
     }
 
     /// Unified polarity-aware, foreground-aware, multi-scale minimap hero detector.
@@ -5640,7 +5824,7 @@ mod tests {
     #[test]
     #[ignore = "uses real extracted local Dota 2 7.42a minimap backdrop and hero icons"]
     fn tracks_real_742a_enemy_icons_over_real_minimal_backdrop() {
-        let geom = MapGeometry742a::load_or_extract(false).expect("load 7.42a map");
+        let geom = crate::map_data::load_or_extract_map_geometry(false).expect("load 7.42a map");
         let bg_path = crate::config::AppConfig::cache_dir()
             .join(format!("map_overview_minimal_{TARGET_DOTA_PATCH}.png"));
         let raw_bg = image::open(&bg_path)
@@ -5954,7 +6138,7 @@ mod tests {
     #[test]
     #[ignore = "uses real extracted local Dota 2 7.42a assets to verify 0 FP + 5/5 player-color recall"]
     fn real_742a_player_color_reappearance_and_zero_false_positives() {
-        let geom = MapGeometry742a::load_or_extract(false).expect("load 7.42a map");
+        let geom = crate::map_data::load_or_extract_map_geometry(false).expect("load 7.42a map");
         let bg_path = crate::config::AppConfig::cache_dir()
             .join(format!("map_overview_minimal_{TARGET_DOTA_PATCH}.png"));
         let raw_bg = image::open(&bg_path)
@@ -6584,5 +6768,171 @@ mod tests {
         // Dark alt-tab desktop frame -> returns None (defers calibration)
         let dark = RgbaImage::from_pixel(288, 288, Rgba([6, 6, 8, 255]));
         assert_eq!(calibrate_backdrop_xy_shift(&dark, &base), None);
+    }
+
+    #[test]
+    fn neural_onnx_detects_real_vpk_heroes_and_benchmarks_vs_legacy_zncc() {
+        let geom = make_synthetic_geom();
+        // Use 5 real local VPK enemy icons + 5 ally icons (gracefully skip if VPK not extracted)
+        let enemy_ids = [1u32, 2, 7, 11, 14];
+        let ally_ids = [5u32, 8, 17, 25, 44];
+        let enemy_matcher_nn = MinimapIconMatcher::load_for_enemies(&enemy_ids);
+        if enemy_matcher_nn.raw_icons().len() < 5 {
+            return;
+        }
+        let enemy_matcher_zncc = MinimapIconMatcher::load_for_enemies(&enemy_ids);
+
+        let bg_path = crate::config::AppConfig::cache_dir()
+            .join(format!("map_overview_{TARGET_DOTA_PATCH}.png"));
+        let bg = image::open(&bg_path)
+            .map(|im| resize(&im.to_rgba8(), 256, 256, FilterType::Triangle))
+            .unwrap_or_else(|_| RgbaImage::from_pixel(256, 256, Rgba([28, 34, 38, 255])));
+
+        // Build a challenging 5-enemy scene: 2 isolated + 3 tightly clumped in a teamfight
+        // alongside 3 allied heroes with green halos
+        let mut frame = bg.clone();
+        for p in frame.pixels_mut() {
+            p[0] = (p[0] as f32 * 0.58) as u8;
+            p[1] = (p[1] as f32 * 0.58) as u8;
+            p[2] = (p[2] as f32 * 0.58) as u8;
+        }
+        let placements: [(u32, i32, i32); 5] = [
+            (1, 56, 72),    // isolated top-left
+            (2, 198, 184),  // isolated bot-right
+            (7, 122, 124),  // teamfight clump A
+            (11, 136, 132), // teamfight clump B (~16px overlap)
+            (14, 116, 140), // teamfight clump C (~17px overlap)
+        ];
+        for &(hid, cx, cy) in &placements {
+            if let Some((_, icon)) = enemy_matcher_nn
+                .raw_icons()
+                .iter()
+                .find(|(id, _)| *id == hid)
+            {
+                draw_arrow_halo(&mut frame, cx, cy, 12, Rgba([235, 48, 42, 255]));
+                stamp_icon(&mut frame, icon, cx, cy, 22);
+            }
+        }
+        let ally_matcher_tmp = MinimapIconMatcher::load_for_enemies(&ally_ids);
+        let ally_spots = [(5u32, 94, 152), (8, 152, 110), (17, 174, 68)];
+        for &(hid, cx, cy) in &ally_spots {
+            if let Some((_, icon)) = ally_matcher_tmp
+                .raw_icons()
+                .iter()
+                .find(|(id, _)| *id == hid)
+            {
+                draw_arrow_halo(&mut frame, cx, cy, 12, Rgba([40, 230, 62, 255]));
+                stamp_icon(&mut frame, icon, cx, cy, 22);
+            }
+        }
+
+        let mut tr_nn = MinimapTracker::with_matcher(
+            Side::Radiant,
+            enemy_matcher_nn,
+            MinimapVisualMode::HeroIcons,
+            None,
+            &geom,
+            Some(bg.clone()),
+        );
+        tr_nn.set_detector_backend(MinimapDetectorBackend::NeuralOnnx);
+        tr_nn.set_ally_hero_ids(&ally_ids);
+        tr_nn.set_ally_core_ids(&[8, 17]);
+
+        let mut tr_zncc = MinimapTracker::with_matcher(
+            Side::Radiant,
+            enemy_matcher_zncc,
+            MinimapVisualMode::HeroIcons,
+            None,
+            &geom,
+            Some(bg.clone()),
+        );
+        tr_zncc.set_detector_backend(MinimapDetectorBackend::LegacyZncc);
+        tr_zncc.set_ally_hero_ids(&ally_ids);
+        tr_zncc.set_ally_core_ids(&[8, 17]);
+
+        // Warmup 1 frame then time 5 frames (and inspect neural peak breakdown)
+        let eng = NeuralMinimapEngine::global().expect("neural engine");
+        let td0 = Instant::now();
+        let peaks_dbg = eng
+            .detect_peaks(&frame, Some(&bg), 0.16, 24)
+            .expect("peaks");
+        let det_only_ms = td0.elapsed().as_secs_f64() * 1000.0;
+        let te0 = Instant::now();
+        for p in &peaks_dbg {
+            let _ = eng.encode_minimap_crop(&frame, p.cx, p.cy, p.icon_px);
+        }
+        let enc_all_ms = te0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[Neural Timing Split] detector={det_only_ms:.2}ms | encoder({} crops)={enc_all_ms:.2}ms",
+            peaks_dbg.len()
+        );
+        for p in &peaks_dbg {
+            println!(
+                "  peak cx={:.1} cy={:.1} sz={:.1} hm={:.2}",
+                p.cx, p.cy, p.icon_px, p.det_score
+            );
+        }
+
+        let res_nn = tr_nn.process_minimap_frame(&frame, &geom, 900);
+        for d in &res_nn.detections {
+            println!(
+                "  NN det hero={:?} px=({:.1},{:.1}) conf={:.2}",
+                d.hero_id,
+                d.uv[0] * 256.0,
+                d.uv[1] * 256.0,
+                d.confidence
+            );
+        }
+        let t0 = Instant::now();
+        for k in 1..=5 {
+            let _ = tr_nn.process_minimap_frame(&frame, &geom, 900 + k);
+        }
+        let nn_ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        let res_zncc = tr_zncc.process_minimap_frame(&frame, &geom, 900);
+        let t1 = Instant::now();
+        for k in 1..=5 {
+            let _ = tr_zncc.process_minimap_frame(&frame, &geom, 900 + k);
+        }
+        let zncc_ms = t1.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        let score_dets = |dets: &[EnemyDetection]| -> (usize, usize, f32) {
+            let mut tp = 0usize;
+            let mut fp = 0usize;
+            let mut err_sum = 0.0f32;
+            for d in dets {
+                let Some(hid) = d.hero_id else { continue };
+                let px = d.uv[0] * 256.0;
+                let py = d.uv[1] * 256.0;
+                if let Some(&(_, gx, gy)) = placements.iter().find(|&&(h, _, _)| h == hid) {
+                    let dist = ((px - gx as f32).powi(2) + (py - gy as f32).powi(2)).sqrt();
+                    if dist <= 7.0 {
+                        tp += 1;
+                        err_sum += dist;
+                    } else {
+                        fp += 1;
+                    }
+                } else {
+                    fp += 1;
+                }
+            }
+            (tp, fp, if tp > 0 { err_sum / tp as f32 } else { 0.0 })
+        };
+
+        let (nn_tp, nn_fp, nn_err) = score_dets(&res_nn.detections);
+        let (zn_tp, zn_fp, zn_err) = score_dets(&res_zncc.detections);
+        println!(
+            "[A/B Benchmark] NeuralOnnx (tract-onnx): TP={nn_tp}/5 FP={nn_fp} err={nn_err:.2}px ally_cores={} latency={nn_ms:.2}ms/frame",
+            res_nn.ally_core_positions.len()
+        );
+        println!(
+            "[A/B Benchmark] LegacyZncc:              TP={zn_tp}/5 FP={zn_fp} err={zn_err:.2}px ally_cores={} latency={zncc_ms:.2}ms/frame",
+            res_zncc.ally_core_positions.len()
+        );
+
+        assert!(
+            nn_tp >= 4 && nn_fp == 0,
+            "NeuralOnnx should recover >=4/5 enemies (incl. teamfight clump) with 0 FP, got TP={nn_tp} FP={nn_fp}"
+        );
     }
 }

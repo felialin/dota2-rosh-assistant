@@ -1,89 +1,10 @@
 use crate::diagnostics;
 use crate::storage;
+pub use rosh_core::types::{Position, Side, TacticalHudMode, TARGET_DOTA_PATCH};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-
-/// Strictly enforced Dota 2 patch baseline for map geometry, neutral camps, and creep rules.
-/// Legacy map/camp datasets from older patches must never be loaded or hardcoded.
-pub const TARGET_DOTA_PATCH: &str = "7.42a";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum Position {
-    Safe = 1,
-    Mid = 2,
-    Off = 3,
-    SoftSupport = 4,
-    HardSupport = 5,
-}
-
-impl Position {
-    pub const ALL: [Position; 5] = [
-        Position::Safe,
-        Position::Mid,
-        Position::Off,
-        Position::SoftSupport,
-        Position::HardSupport,
-    ];
-
-    pub fn pos_id(self) -> u8 {
-        self as u8
-    }
-
-    pub fn index(self) -> usize {
-        (self as usize) - 1
-    }
-
-    pub fn from_index(idx: usize) -> Option<Self> {
-        match idx {
-            0 => Some(Position::Safe),
-            1 => Some(Position::Mid),
-            2 => Some(Position::Off),
-            3 => Some(Position::SoftSupport),
-            4 => Some(Position::HardSupport),
-            _ => None,
-        }
-    }
-
-    pub fn from_pos_id(id: u8) -> Option<Self> {
-        match id {
-            1 => Some(Position::Safe),
-            2 => Some(Position::Mid),
-            3 => Some(Position::Off),
-            4 => Some(Position::SoftSupport),
-            5 => Some(Position::HardSupport),
-            _ => None,
-        }
-    }
-
-    pub fn label_zh(self) -> &'static str {
-        match self {
-            Position::Safe => "优势路",
-            Position::Mid => "中路",
-            Position::Off => "劣势路",
-            Position::SoftSupport => "辅助",
-            Position::HardSupport => "纯辅助",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    Radiant,
-    Dire,
-}
-
-impl Side {
-    pub fn opposite(self) -> Self {
-        match self {
-            Side::Radiant => Side::Dire,
-            Side::Dire => Side::Radiant,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -153,14 +74,14 @@ pub enum MinimapVisualMode {
     SimpleRedGreenArrows,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum TacticalHudMode {
+pub enum MinimapDetectorBackend {
+    /// Pure-Rust `tract-onnx` Option A neural detector + zero-shot Siamese Re-ID (default).
     #[default]
-    Farm,
-    Hunt,
-    Hidden,
+    NeuralOnnx,
+    /// Legacy hand-crafted alpha-masked ZNCC template matcher (kept for A/B benchmarking & fallback).
+    LegacyZncc,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +92,8 @@ pub struct TacticalConfig {
     /// False = bottom-left minimap (default); true = bottom-right minimap.
     pub minimap_on_right: bool,
     pub minimap_visual_mode: MinimapVisualMode,
+    /// Minimap hero icon recognition backend (`neural_onnx` default vs `legacy_zncc`).
+    pub minimap_detector_backend: MinimapDetectorBackend,
     /// True = simple minimap background (`dota_minimap_simple_background 1`).
     pub minimap_simple_bg: bool,
     /// Optional calibrated minimap hero icon diameter in pixels (at capture scale).
@@ -211,6 +134,7 @@ impl Default for TacticalConfig {
             enabled_in_match: true,
             minimap_on_right: false,
             minimap_visual_mode: MinimapVisualMode::HeroIcons,
+            minimap_detector_backend: MinimapDetectorBackend::NeuralOnnx,
             minimap_simple_bg: true,
             minimap_icon_px: None,
             unit_query_mode: UnitQueryPanelMode::SideQueryPanel,
@@ -330,8 +254,12 @@ pub fn default_16x9_bottom_query_rois() -> (NormRect, [NormRect; 6], [NormRect; 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// STRATZ bracketIds query value. Default: DIVINE (超凡)
+    /// Meta snapshot bracket selector (`DIVINE` | `ANCIENT` | `ALL`). Default: `DIVINE` (超凡)
     pub bracket_id: String,
+    /// HTTPS URL for daily static meta snapshot updates (strictly validated for `TARGET_DOTA_PATCH`).
+    pub snapshot_url: String,
+    /// Automatically check and download fresher daily static snapshots in background.
+    pub auto_update_snapshot: bool,
     /// Primary recommended role (1..=5). Default: 2 (中路)
     pub primary_role: u8,
     /// Secondary recommended role (1..=5). Default: 1 (优势路)
@@ -350,16 +278,12 @@ pub struct AppConfig {
     pub debounce_frames: u8,
     /// Outer margin cropped away from each portrait slot before matching
     pub inner_crop_ratio: f32,
-    /// Whether HUD defaults to showing only STRATZ-qualified heroes
+    /// Whether HUD defaults to showing only role-qualified heroes
     pub only_qualified: bool,
-    /// Automatically sync detected draft into embedded STRATZ page
-    pub auto_sync_stratz: bool,
     /// Automatically scan Dota 2 Hero Grid for banned/grayed-out heroes during Picking
     pub auto_detect_bans: bool,
     /// Local port for official Valve Dota 2 Game State Integration (GSI)
     pub gsi_port: u16,
-    /// Show STRATZ window on startup
-    pub stratz_visible_on_start: bool,
     /// Favorite hero IDs highlighted in recommendations
     pub favorite_heroes: Vec<u32>,
     /// Optional user-defined role overrides per heroId (e.g. [2, 1])
@@ -388,6 +312,8 @@ impl Default for AppConfig {
             default_16x9_draft_rois();
         Self {
             bracket_id: "DIVINE".to_string(),
+            snapshot_url: crate::meta_snapshot::DEFAULT_SNAPSHOT_URL.to_string(),
+            auto_update_snapshot: true,
             primary_role: Position::Mid.pos_id(),
             secondary_role: Position::Safe.pos_id(),
             side_pref: SidePref::Auto,
@@ -398,10 +324,8 @@ impl Default for AppConfig {
             debounce_frames: 2,
             inner_crop_ratio: 0.07,
             only_qualified: true,
-            auto_sync_stratz: true,
             auto_detect_bans: true,
             gsi_port: 41937,
-            stratz_visible_on_start: false,
             favorite_heroes: Vec::new(),
             role_overrides: HashMap::new(),
             radiant_portraits,
@@ -561,15 +485,6 @@ impl AppConfig {
         storage::atomic_write_with_backup(&path, json.as_bytes()).map_err(|e| e.to_string())
     }
 
-    pub fn stratz_url(&self) -> String {
-        let bracket = if self.bracket_id.trim().is_empty() {
-            "DIVINE"
-        } else {
-            self.bracket_id.trim()
-        };
-        format!("https://stratz.com/rosh/analysis?bracketIds={}", bracket)
-    }
-
     pub fn reset_rois_to_default(&mut self) {
         let (rp, dp, rr, dr) = default_16x9_draft_rois();
         self.radiant_portraits = rp;
@@ -590,11 +505,15 @@ mod tests {
                 "bracket_id": "DIVINE",
                 "primary_role": 2,
                 "secondary_role": 1,
-                "side_pref": "auto"
+                "side_pref": "auto",
+                "auto_sync_stratz": true,
+                "stratz_visible_on_start": false
             }"#,
         )
         .expect("legacy config should remain readable");
         assert_eq!(cfg.player_name, "WIND");
+        assert!(cfg.auto_update_snapshot);
+        assert!(cfg.snapshot_url.starts_with("https://"));
         assert_eq!(TARGET_DOTA_PATCH, "7.42a");
         assert!(!cfg.tactical.minimap_on_right);
         assert_eq!(

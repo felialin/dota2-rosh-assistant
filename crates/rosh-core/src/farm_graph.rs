@@ -2,9 +2,9 @@
 //!
 //! Built directly from extracted `MapGeometry742a` entities (zero legacy hardcoded coordinates).
 
-use crate::config::Side;
 use crate::hero_farm_profile::HeroFarmProfile;
 use crate::map_data::{CampOrigin, CampTier, MapGeometry742a, ObjectiveAnchor, TacticalZoneId};
+use crate::types::Side;
 use std::collections::HashMap;
 
 /// Channel + step-out duration for traversing the `7.42a` Twin Gate (seconds).
@@ -325,9 +325,8 @@ pub fn dist2d(a: [f32; 2], b: [f32; 2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TARGET_DOTA_PATCH;
-    use crate::gsi::SelfLiveHeroState;
     use crate::map_data::{MapOverviewBounds, TacticalZone, MAP_GEOMETRY_SCHEMA_VERSION};
+    use crate::types::{SelfLiveHeroState, TARGET_DOTA_PATCH};
     use std::collections::{HashMap, VecDeque};
 
     #[test]

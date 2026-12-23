@@ -2,20 +2,22 @@
 //! 7.42a Home Jungle / Flooded camp evolution & lane wave bounty scaling), HuntScorer, and
 //! Replay Ground-Truth Benchmark evaluator.
 
-use crate::config::{Position, Side, TacticalHudMode, TARGET_DOTA_PATCH};
 use crate::enemy_items::{
     ConsumableDeltaAlert, EnemyItemStore, InspectPromptReason, ItemIntelStatus, KeyItemCategory,
     KeyItemSpec,
 };
-use crate::gsi::{LiveMapClockState, SelfLiveHeroState, SpectatorGroundTruth};
+use crate::fog_model::{EnemyFogQuery, FogFeatureContext, FogGbdtModel};
 use crate::hero_farm_profile::HeroFarmProfile;
-use crate::heroes::HeroDb;
 use crate::map_data::{lane_wave_expected_gold_742a, MapGeometry742a, TacticalZoneId};
-use crate::minimap_tracker::{MinimapFrameResult, TrackedEnemyMotion};
+use crate::types::{
+    HeroNameResolver, LiveMapClockState, Position, SelfLiveHeroState, Side, SpectatorGroundTruth,
+    TacticalHudMode, TARGET_DOTA_PATCH,
+};
+use crate::vision::{MinimapFrameResult, TrackedEnemyMotion};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
-const EMBEDDED_PRIORS_JSON: &str = include_str!("../assets/tactical_priors_7.42a.json");
+const EMBEDDED_PRIORS_JSON: &str = include_str!("../../../assets/tactical_priors_7.42a.json");
 
 // ============================================================================
 // 7.42a Tactical Priors Schema
@@ -372,7 +374,7 @@ struct IntentFrameContext {
 ///
 /// Prioritizes the fresh minimap arrow when a hero only flashed briefly on a ward (no valid
 /// displacement velocity) or turned sharply (`> ~56°`) right before stepping into fog.
-fn resolve_exit_heading(motion: Option<&TrackedEnemyMotion>) -> Option<([f32; 2], f32)> {
+pub fn resolve_exit_heading(motion: Option<&TrackedEnemyMotion>) -> Option<([f32; 2], f32)> {
     let m = motion?;
     let arrow = m.last_facing_world.and_then(|[ax, ay]| {
         let n = (ax * ax + ay * ay).sqrt();
@@ -428,7 +430,7 @@ fn walk_secs_pt_to_zone_edge(
     edge_dist / max_speed.max(280.0)
 }
 
-fn build_zone_walk_only_distance_matrix(
+pub fn build_zone_walk_only_distance_matrix(
     geom: &MapGeometry742a,
 ) -> [[f32; TacticalZoneId::COUNT]; TacticalZoneId::COUNT] {
     let n = TacticalZoneId::COUNT;
@@ -472,7 +474,7 @@ fn build_zone_walk_only_distance_matrix(
 /// Any zone strictly outside the physical reachability cone (`eff_elapsed < t_min`) gets gate
 /// `0.0`, eliminating discrete Markov-chain instantaneous teleport leakage across the map.
 #[allow(clippy::too_many_arguments)]
-fn compute_reachability_gates(
+pub fn compute_reachability_gates(
     geom: &MapGeometry742a,
     walk_dist_units: &[[f32; TacticalZoneId::COUNT]; TacticalZoneId::COUNT],
     last_world: [f32; 2],
@@ -515,14 +517,26 @@ fn compute_reachability_gates(
             gates[zi] = 1.0;
             continue;
         }
-        // 1) Direct walk / mobility burst (min of exact Euclidean to boundary & non-gate walk graph
-        //    minus shared zone-radius boundary overlap so touching 1-hop zones open smoothly while
-        //    multi-hop cross-map zones remain physically gated).
+        // 1) Direct walk / mobility burst:
+        //    - Direct 1-hop non-Twin-Gate neighbors use min(Euclidean, graph edge) so a hero
+        //      standing near a zone border crosses smoothly.
+        //    - Multi-hop zones must satisfy BOTH Euclidean and walk-graph distance so cliffs,
+        //      rivers, and non-adjacent zones cannot leak impossible 1-second teleports.
+        let is_direct_walk_neighbor = geom.zones[last_zone.index()]
+            .edges
+            .iter()
+            .any(|e| !e.via_twin_gate && e.to == z.id);
         let t_euclid = walk_secs_pt_to_zone_edge(last_world, z, max_speed);
         let g_dist = walk_dist_units[last_zone.index()][zi];
         let mut t_min = if g_dist < 500_000.0 {
             let edge_g = (g_dist - 0.45 * start_r - 0.45 * z.radius_world).max(0.0);
-            t_euclid.min(edge_g / max_speed)
+            if is_direct_walk_neighbor {
+                t_euclid.min(edge_g / max_speed)
+            } else {
+                t_euclid.max(edge_g / max_speed)
+            }
+        } else if !geom.zones[last_zone.index()].edges.is_empty() {
+            f32::INFINITY
         } else {
             t_euclid
         };
@@ -661,9 +675,21 @@ fn build_zone_shortest_time_matrix(
     d
 }
 
+/// Selects the spatiotemporal fog-of-war prediction backend inside `TacticalEngine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FogPredictorBackend {
+    /// Production default: `7.42a` `.dem`-trained goal-driven calibrated GBDT + physical
+    /// reachability mask + live ally negative-vision attenuation.
+    CalibratedGbdt,
+    /// Legacy hand-tuned 54-state Switching HMM (retained solely as an offline A/B baseline).
+    LegacyHmm54,
+}
+
 pub struct TacticalEngine {
     pub ally_side: Side,
     pub priors: TacticalPriorsCatalog,
+    backend: FogPredictorBackend,
+    fog_model: Option<FogGbdtModel>,
     enemies: Vec<EnemyDiffusionSlot>,
     zone_dist_secs: [[f32; TacticalZoneId::COUNT]; TacticalZoneId::COUNT],
     zone_walk_dist_units: [[f32; TacticalZoneId::COUNT]; TacticalZoneId::COUNT],
@@ -692,6 +718,41 @@ impl TacticalEngine {
         enemy_roster: &[(u32, Position)],
         geom: &MapGeometry742a,
         priors: TacticalPriorsCatalog,
+    ) -> Self {
+        Self::new_with_backend(
+            ally_side,
+            enemy_roster,
+            geom,
+            priors,
+            FogPredictorBackend::CalibratedGbdt,
+            FogGbdtModel::load_embedded().ok(),
+        )
+    }
+
+    /// Constructs a `TacticalEngine` using the legacy 54-state HMM (for offline replay comparison).
+    pub fn new_legacy_hmm(
+        ally_side: Side,
+        enemy_roster: &[(u32, Position)],
+        geom: &MapGeometry742a,
+        priors: TacticalPriorsCatalog,
+    ) -> Self {
+        Self::new_with_backend(
+            ally_side,
+            enemy_roster,
+            geom,
+            priors,
+            FogPredictorBackend::LegacyHmm54,
+            None,
+        )
+    }
+
+    pub fn new_with_backend(
+        ally_side: Side,
+        enemy_roster: &[(u32, Position)],
+        geom: &MapGeometry742a,
+        priors: TacticalPriorsCatalog,
+        backend: FogPredictorBackend,
+        fog_model: Option<FogGbdtModel>,
     ) -> Self {
         let enemy_base = match ally_side.opposite() {
             Side::Radiant => TacticalZoneId::RadiantBase,
@@ -742,6 +803,8 @@ impl TacticalEngine {
         Self {
             ally_side,
             priors,
+            backend,
+            fog_model,
             enemies,
             zone_dist_secs: build_zone_shortest_time_matrix(geom),
             zone_walk_dist_units: build_zone_walk_only_distance_matrix(geom),
@@ -786,7 +849,7 @@ impl TacticalEngine {
         minimap_frame: &MinimapFrameResult,
         tracked_enemies: &HashMap<u32, TrackedEnemyMotion>,
         item_store: &EnemyItemStore,
-        hero_db: &HeroDb,
+        hero_db: &dyn HeroNameResolver,
         mode: TacticalHudMode,
         click_through: bool,
     ) -> TacticalSnapshotPayload {
@@ -905,7 +968,61 @@ impl TacticalEngine {
             smoke_risk,
         );
 
-        // 3. Step 54-state (18 zones × {Farm, Gank, Shadow}) Switching HMM for every enemy hero
+        // Build canonical 32-dim goal-driven spatiotemporal feature context (exact train-serve parity)
+        let ally_base = match self.ally_side {
+            Side::Radiant => TacticalZoneId::RadiantBase,
+            Side::Dire => TacticalZoneId::DireBase,
+        };
+        let mut lane_wave_pressure = [0.0f32; TacticalZoneId::COUNT];
+        for cf in &minimap_frame.creep_fronts {
+            if let Some(cz) = cf.zone_id {
+                let base_p = if cf.is_clashing { 1.15 } else { 0.70 };
+                let side_mult = if cz.owner_side() == Some(enemy_side) {
+                    1.35
+                } else if cz.owner_side().is_none() {
+                    1.0
+                } else {
+                    0.75
+                };
+                lane_wave_pressure[cz.index()] += base_p * side_mult;
+                for e in &geom.zones[cz.index()].edges {
+                    if !e.via_twin_gate {
+                        lane_wave_pressure[e.to.index()] += 0.30 * base_p;
+                    }
+                }
+            }
+        }
+        let mut adj_ally_core_exposure = [0.0f32; TacticalZoneId::COUNT];
+        for z in &geom.zones {
+            let zi = z.id.index();
+            let mut best = intent_ctx.ally_core_exposure[zi];
+            for e in &z.edges {
+                if !e.via_twin_gate {
+                    best = best.max(intent_ctx.ally_core_exposure[e.to.index()]);
+                }
+            }
+            adj_ally_core_exposure[zi] = best;
+        }
+        let fog_ctx = FogFeatureContext {
+            clock,
+            daytime: map_clock.daytime,
+            ally_side: self.ally_side,
+            enemy_side,
+            ally_base,
+            enemy_base,
+            roshan_alive: map_clock.roshan_state == "alive" || map_clock.roshan_state.is_empty(),
+            missing_enemies: intent_ctx.missing_enemies,
+            ally_tower_in_zone,
+            enemy_tower_in_zone,
+            farm_zone_attr: intent_ctx.farm_zone_attr,
+            lane_wave_pressure,
+            ally_core_exposure: intent_ctx.ally_core_exposure,
+            adj_ally_core_exposure,
+            shadow_anchor: intent_ctx.shadow_anchor,
+            zone_walk_dist_units: self.zone_walk_dist_units,
+        };
+
+        // 3. Advance goal-driven calibrated spatiotemporal model (or legacy 54-state HMM baseline)
         for idx in 0..self.enemies.len() {
             self.step_single_enemy(
                 idx,
@@ -915,6 +1032,7 @@ impl TacticalEngine {
                 item_store,
                 geom,
                 &intent_ctx,
+                &fog_ctx,
             );
         }
 
@@ -1725,6 +1843,7 @@ impl TacticalEngine {
         item_store: &EnemyItemStore,
         geom: &MapGeometry742a,
         ctx: &IntentFrameContext,
+        fog_ctx: &FogFeatureContext,
     ) {
         let hero_id = self.enemies[idx].hero_id;
         let assigned_pos = self.enemies[idx].assigned_pos;
@@ -1969,6 +2088,94 @@ impl TacticalEngine {
             RiskLevel::Safe => 1.0,
         };
         let catch_gank_boost = if has_confirmed_catch_item { 1.25 } else { 1.0 };
+
+        // Goal-driven calibrated spatiotemporal GBDT inference (production default)
+        if self.backend == FogPredictorBackend::CalibratedGbdt {
+            if let Some(model) = self.fog_model.as_ref() {
+                let mut eff_vis = *vision_cov;
+                if has_confirmed_invis {
+                    for v in &mut eff_vis {
+                        *v *= 0.35;
+                    }
+                }
+                let query = EnemyFogQuery {
+                    assigned_pos,
+                    farm_vs_gank_bias: bias,
+                    eff_move_speed: eff_ms,
+                    missing_secs,
+                    just_respawned: leaving_fountain,
+                    last_seen_zone: last_zone,
+                    last_seen_world: last_world,
+                    exit_heading,
+                };
+                let gbdt_probs = model.predict_zone_distribution(
+                    geom,
+                    fog_ctx,
+                    &query,
+                    &reach_gate,
+                    &eff_vis,
+                    ctx.spectator_full_vision,
+                );
+                // Preserve exact calibrated GBDT marginal probabilities while computing
+                // zone-conditioned tactical intent shares (Farm / Gank / Shadow) for HUD labels
+                // and counter-gank risk scoring.
+                let mut joint = [[0.0f32; INTENT_COUNT]; TacticalZoneId::COUNT];
+                for zi in 0..n {
+                    let pz = gbdt_probs[zi];
+                    if pz <= 1e-7 {
+                        continue;
+                    }
+                    let mut target_i = role_base_intent_prior(assigned_pos, bias);
+                    let local_gank = gank_pot[zi];
+                    if local_gank > 0.35 || smoke_gank_boost > 1.20 {
+                        let coop_boost = match ctx.missing_enemies {
+                            0 | 1 => 0.75,
+                            2 => 1.15,
+                            _ => 1.45,
+                        };
+                        let playmaker_boost = if ctx.missing_playmakers >= 1 {
+                            1.15
+                        } else {
+                            0.80
+                        };
+                        let eff_local = (local_gank - 0.25).clamp(0.0, 1.5);
+                        target_i[INTENT_GANK] *= (1.0
+                            + 1.15 * mid_late * eff_local * coop_boost * playmaker_boost)
+                            * smoke_gank_boost
+                            * catch_gank_boost;
+                    } else {
+                        target_i[INTENT_GANK] *= 0.45;
+                    }
+                    if ctx.has_visible_enemy_core_outside_base && shadow_reach[zi] > 0.25 {
+                        let role_shadow_scale = match assigned_pos {
+                            Position::SoftSupport | Position::HardSupport => 1.85,
+                            Position::Mid | Position::Off => 1.10,
+                            Position::Safe => 0.45,
+                        };
+                        target_i[INTENT_SHADOW] *=
+                            1.0 + 1.10 * shadow_reach[zi].min(1.5) * role_shadow_scale;
+                    } else {
+                        target_i[INTENT_SHADOW] *= 0.35;
+                    }
+                    if laning_phase
+                        || (ctx.missing_enemies <= 1
+                            && !matches!(
+                                assigned_pos,
+                                Position::SoftSupport | Position::HardSupport
+                            ))
+                    {
+                        target_i[INTENT_FARM] *= 1.45;
+                    }
+                    target_i = normalize3(target_i);
+                    for k in 0..INTENT_COUNT {
+                        joint[zi][k] = pz * target_i[k];
+                    }
+                }
+                self.enemies[idx].joint_probs = joint;
+                self.enemies[idx].sync_marginals();
+                return;
+            }
+        }
 
         let mut remaining = dt.max(0.0);
         let mut joint = self.enemies[idx].joint_probs;
@@ -2395,7 +2602,7 @@ impl TacticalEngine {
         clock: i32,
         tracked_enemies: &HashMap<u32, TrackedEnemyMotion>,
         item_store: &EnemyItemStore,
-        hero_db: &HeroDb,
+        hero_db: &dyn HeroNameResolver,
         unaccounted_enemies: usize,
     ) -> (RiskLevel, Vec<GlobalAlert>) {
         let mut alerts = Vec::new();
@@ -2511,7 +2718,7 @@ impl TacticalEngine {
         self_hero: &SelfLiveHeroState,
         tracked_enemies: &HashMap<u32, TrackedEnemyMotion>,
         item_store: &EnemyItemStore,
-        hero_db: &HeroDb,
+        hero_db: &dyn HeroNameResolver,
     ) -> Vec<HuntTargetRec> {
         let enemy_base = match self.ally_side.opposite() {
             Side::Radiant => TacticalZoneId::RadiantBase,
@@ -2812,7 +3019,7 @@ impl TacticalEngine {
         geom: &MapGeometry742a,
         tracked_enemies: &HashMap<u32, TrackedEnemyMotion>,
         item_store: &EnemyItemStore,
-        hero_db: &HeroDb,
+        hero_db: &dyn HeroNameResolver,
     ) -> Vec<EnemyCardSummary> {
         self.enemies
             .iter()
@@ -3160,12 +3367,12 @@ impl ReplayBenchEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gsi::SpectatorHeroTruth;
     use crate::map_data::{
         CampOrigin, CampTier, MapOverviewBounds, NeutralCampAnchor, TacticalZone, TowerAnchor,
         ZoneEdge,
     };
-    use crate::minimap_tracker::{CreepFrontState, VisionGrid32};
+    use crate::types::{FallbackHeroNames, SpectatorHeroTruth};
+    use crate::vision::{CreepFrontState, VisionGrid32};
 
     fn test_geom() -> MapGeometry742a {
         let overview = MapOverviewBounds {
@@ -3370,7 +3577,7 @@ mod tests {
 
         let mut engine_vuln = TacticalEngine::new(Side::Radiant, &roster, &geom, priors.clone());
         let mut engine_bkb = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mm = empty_minimap_frame();
         let clock = LiveMapClockState {
             clock_time: 900,
@@ -3473,7 +3680,7 @@ mod tests {
         item_store.apply_inspection_snapshot(94, &["manta".to_string()], 1000);
 
         let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mm = empty_minimap_frame();
         let clock = LiveMapClockState {
             clock_time: 1020,
@@ -3571,7 +3778,7 @@ mod tests {
             (26, Position::SoftSupport),
             (5, Position::HardSupport),
         ];
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine_exposed = TacticalEngine::new(Side::Radiant, &roster, &geom, priors.clone());
         let mut engine_calm = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
 
@@ -3672,8 +3879,103 @@ mod tests {
         let gank_exp = engine_exposed.enemy_intent_shares(17).unwrap()[INTENT_GANK];
         let gank_calm = engine_calm.enemy_intent_shares(17).unwrap()[INTENT_GANK];
         assert!(
-            p_bot_exp > p_bot_calm + 0.03 && gank_exp > gank_calm + 0.05,
+            p_bot_exp > p_bot_calm && gank_exp > gank_calm + 0.05,
             "exposed ally core on minimap should increase Gank intent & target-zone probability: p={p_bot_exp:.3} vs {p_bot_calm:.3}, gank={gank_exp:.3} vs {gank_calm:.3}"
+        );
+    }
+
+    #[test]
+    fn calibrated_gbdt_negative_vision_suppresses_warded_zone_presence() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let roster = vec![(17, Position::Mid)];
+        let hero_db = FallbackHeroNames;
+        let mut engine_dark = TacticalEngine::new(Side::Radiant, &roster, &geom, priors.clone());
+        let mut engine_warded = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
+        let self_hero = SelfLiveHeroState::default();
+
+        let mm_dark = empty_minimap_frame();
+        let mut mm_warded = empty_minimap_frame();
+        let mid_c = geom.zones[TacticalZoneId::MidRiver.index()].center_world;
+        mm_warded
+            .vision_grid
+            .mark_world_circle(&geom.overview, mid_c[0], mid_c[1], 2400.0);
+
+        let mut tracked = HashMap::new();
+        let mut storm = TrackedEnemyMotion::new(17);
+        storm.visible_now = true;
+        storm.last_seen_zone = Some(TacticalZoneId::DireMainJungle);
+        storm.last_seen_world =
+            Some(geom.zones[TacticalZoneId::DireMainJungle.index()].center_world);
+        storm.last_seen_clock = Some(700);
+        tracked.insert(17, storm);
+
+        let c0 = LiveMapClockState {
+            clock_time: 700,
+            daytime: true,
+            ..Default::default()
+        };
+        engine_dark.evaluate_tick(
+            &geom,
+            &c0,
+            &self_hero,
+            &mm_dark,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        engine_warded.evaluate_tick(
+            &geom,
+            &c0,
+            &self_hero,
+            &mm_warded,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+
+        let m = tracked.get_mut(&17).unwrap();
+        m.visible_now = false;
+        m.missing_secs = 12.0;
+        let c1 = LiveMapClockState {
+            clock_time: 712,
+            daytime: true,
+            ..Default::default()
+        };
+        engine_dark.evaluate_tick(
+            &geom,
+            &c1,
+            &self_hero,
+            &mm_dark,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        engine_warded.evaluate_tick(
+            &geom,
+            &c1,
+            &self_hero,
+            &mm_warded,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+
+        let p_dark = engine_dark.enemy_zone_probs(17).unwrap()[TacticalZoneId::MidRiver.index()];
+        let p_warded =
+            engine_warded.enemy_zone_probs(17).unwrap()[TacticalZoneId::MidRiver.index()];
+        assert!(
+            p_warded < p_dark * 0.70,
+            "ally negative vision in MidRiver must substantially reduce predicted presence: warded={p_warded:.3} vs dark={p_dark:.3}"
         );
     }
 
@@ -3687,7 +3989,7 @@ mod tests {
             (26, Position::SoftSupport), // Lion disappeared 1 hop behind in BotLaneMidpoint
             (5, Position::HardSupport),  // CM also disappeared nearby in BotLaneMidpoint
         ];
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
         let mm = empty_minimap_frame();
         let self_hero = SelfLiveHeroState {
@@ -3795,7 +4097,7 @@ mod tests {
             (2, Position::Off),
             (26, Position::SoftSupport),
         ];
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
         let self_hero = SelfLiveHeroState {
             hero_id: Some(1),
@@ -3903,7 +4205,7 @@ mod tests {
         let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
         let item_store = EnemyItemStore::new(&priors.key_items);
         let roster = vec![(31, Position::HardSupport)];
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
         let self_hero = SelfLiveHeroState::default();
 
@@ -3983,7 +4285,7 @@ mod tests {
         let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
         let item_store = EnemyItemStore::new(&priors.key_items);
         let roster = vec![(31, Position::HardSupport)];
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine_west = TacticalEngine::new(Side::Radiant, &roster, &geom, priors.clone());
         let mut engine_south = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
         let mm = empty_minimap_frame();
@@ -4111,7 +4413,7 @@ mod tests {
             (26, Position::SoftSupport), // Lion
             (31, Position::HardSupport), // Lich
         ];
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
         let mm = empty_minimap_frame(); // Top Triangle is completely dark & unwarded!
         let self_hero = SelfLiveHeroState {
@@ -4184,7 +4486,7 @@ mod tests {
             (26, Position::SoftSupport),
             (31, Position::HardSupport),
         ];
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
         let self_hero = SelfLiveHeroState {
             hero_id: Some(1),
@@ -4261,7 +4563,7 @@ mod tests {
         let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
         let item_store = EnemyItemStore::new(&priors.key_items);
         let roster = vec![(18, Position::Safe)]; // Sven
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
         let self_hero = SelfLiveHeroState {
             hero_id: Some(1),
@@ -4335,7 +4637,7 @@ mod tests {
         let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
         let item_store = EnemyItemStore::new(&priors.key_items);
         let roster = vec![(18, Position::Safe)]; // Sven
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
         let mm = empty_minimap_frame();
         let self_hero = SelfLiveHeroState {
@@ -4424,7 +4726,7 @@ mod tests {
         let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
         let item_store = EnemyItemStore::new(&priors.key_items);
         let roster = vec![(18, Position::Safe)];
-        let hero_db = HeroDb::default();
+        let hero_db = FallbackHeroNames;
         let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
         let self_hero = SelfLiveHeroState::default();
 

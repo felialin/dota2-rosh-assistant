@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/rosh-core", "tools/replay_audit"]
+resolver = "2"
+
 [package]
 name = "dota2-rosh-assistant"
 version = "0.2.0"
@@ -9,6 +13,7 @@ keywords = ["dota2", "desktop", "ocr", "webview2"]
 categories = ["gui", "games"]
 
 [dependencies]
+rosh-core = { path = "crates/rosh-core" }
 tao = "0.34"
 wry = "0.51"
 serde = { version = "1", features = ["derive"] }
@@ -19,9 +24,10 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 base64 = "0.22"
 rfd = "0.15"
 global-hotkey = "0.6"
-webview2-com = "0.37"
 ruzstd = "0.7"
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
+tract-onnx = "0.23"
+windows-numerics = "0.2"
 windows = { version = "0.61", features = [
     "Foundation",
     "Graphics_Imaging",
@@ -29,8 +35,15 @@ windows = { version = "0.61", features = [
     "Media_Ocr",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
-    "Win32_Graphics_GdiPlus",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

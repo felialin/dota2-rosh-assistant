@@ -6,35 +6,34 @@ mod config;
 mod diagnostics;
 #[allow(dead_code)]
 mod enemy_items;
-mod farm_graph;
-mod farm_planner;
-mod farm_state;
+pub use rosh_core::farm_graph;
+pub use rosh_core::farm_planner;
+pub use rosh_core::farm_state;
 mod grid_scanner;
 mod gsi;
-mod hero_farm_profile;
+pub use rosh_core::hero_farm_profile;
 mod heroes;
 mod ipc_handlers;
-mod lane_forecast;
+pub use rosh_core::lane_forecast;
 #[allow(dead_code)]
 mod map_data;
 mod matcher;
+mod meta_snapshot;
+#[allow(dead_code)]
+mod minimap_nn;
 #[allow(dead_code)]
 mod minimap_tracker;
 mod ocr;
 mod solver;
 mod storage;
-#[allow(dead_code)]
-mod tactical_engine;
+pub use rosh_core::tactical_engine;
 mod tactical_overlay;
 mod tactical_runtime;
 mod tray;
 mod vpk;
 mod webview_opt;
 
-use builds::{
-    D2ptBuildReport, D2ptVsEnemySlice, D2ptVsItem, D2ptVsStatsReport, FullBuildAdvice, ItemDb,
-    ItemMeta, RealMatchBuild,
-};
+use builds::{FullBuildAdvice, ItemDb, ItemMeta, RealMatchBuild};
 use config::{
     AppConfig, NormRect, Position, Side, SidePref, TacticalConfig, TacticalHudMode,
     UnitQueryPanelMode,
@@ -45,13 +44,13 @@ use grid_scanner::{HeroGridScanner, GRID_CAPTURE_RECT};
 use gsi::SharedGsi;
 use heroes::HeroDb;
 use image::RgbaImage;
-use ipc_handlers::{handle_cal_ipc, handle_d2pt_ipc, handle_hud_ipc, handle_stratz_ipc};
+use ipc_handlers::{handle_cal_ipc, handle_hud_ipc};
 use matcher::{MatchOutcome, PortraitMatcher, SlotDebouncer};
+use meta_snapshot::{DraftRecHero, MetaSnapshot, SnapshotMetaInfo, SnapshotOrigin};
 use ocr::{DraftPhase, RoleOcr};
 use serde::{Deserialize, Serialize};
 use solver::{AssignedHero, RolePriorData};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -59,7 +58,7 @@ use std::time::{Duration, Instant};
 use tactical_engine::{RiskLevel, TacticalSnapshotPayload};
 use tactical_overlay::{TacticalOverlayAction, TacticalOverlayWindow};
 use tactical_runtime::{MatchContextHandoff, TacticalCmd};
-use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::WindowExtWindows;
@@ -67,32 +66,8 @@ use tao::window::{Window, WindowBuilder};
 use tray::{TrayAction, TrayHandle};
 use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
-const STRATZ_BRIDGE_JS: &str = include_str!("../assets/stratz_bridge.js");
-const D2PT_BRIDGE_JS: &str = include_str!("../assets/d2pt_bridge.js");
 const HUD_HTML: &str = include_str!("../assets/hud.html");
 const CAL_HTML: &str = include_str!("../assets/calibration.html");
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RecHero {
-    #[serde(rename = "heroId")]
-    hero_id: u32,
-    #[serde(rename = "shortName")]
-    short_name: String,
-    #[serde(default)]
-    name: String,
-    #[serde(rename = "imgUrl", default)]
-    img_url: String,
-    #[serde(default)]
-    score: Option<f32>,
-    #[serde(rename = "scoreText", default)]
-    score_text: String,
-    #[serde(default = "default_true")]
-    qualified: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
 
 #[derive(Debug, Clone, Serialize)]
 struct HudHeroInfo {
@@ -112,18 +87,16 @@ struct HudAllySlot {
 #[derive(Debug, Clone, Serialize)]
 struct HudStatePayload {
     monitoring: bool,
-    stratz_active: bool,
-    stratz_ready: bool,
-    stratz_visible: bool,
-    stratz_logged_in: Option<bool>,
-    stratz_needs_verify: bool,
     bracket: String,
+    snapshot_info: SnapshotMetaInfo,
+    snapshot_refreshing: bool,
     side_pref: SidePref,
     ally_side: Side,
     player_name: String,
     my_hero_id: Option<u32>,
     radiant_score: Option<f32>,
     dire_score: Option<f32>,
+    radiant_win_prob: f32,
     only_qualified: bool,
     favorites: Vec<u32>,
     banned_heroes: Vec<u32>,
@@ -137,7 +110,7 @@ struct HudStatePayload {
     heroes: Option<HashMap<String, HudHeroInfo>>,
     ally_slots: [Option<HudAllySlot>; 5],
     enemy_slots: [Option<AssignedHero>; 5],
-    ally_recs: [Vec<RecHero>; 5],
+    ally_recs: [Vec<DraftRecHero>; 5],
     item_map: HashMap<String, ItemMeta>,
     build_advice: Option<FullBuildAdvice>,
 }
@@ -159,7 +132,6 @@ struct ScanTick {
     gsi_side: Option<Side>,
     grid_layout_name: Option<String>,
     slot_crops: Vec<(String, RgbaImage)>,
-    force: bool,
     manual_scan: bool,
     auto_reset: bool,
     draft_phase: DraftPhase,
@@ -175,8 +147,6 @@ struct DesiredTeams {
 #[derive(Debug)]
 enum UserEvent {
     HudIpc(String),
-    StratzIpc(String),
-    D2ptIpc(String),
     CalIpc(String),
     TacticalAction(TacticalOverlayAction),
     TacticalTick(Box<TacticalSnapshotPayload>),
@@ -192,6 +162,10 @@ enum UserEvent {
         templates: usize,
         status: String,
         db: Option<HeroDb>,
+    },
+    MetaSnapshotUpdated {
+        snapshot: Option<Box<MetaSnapshot>>,
+        status: String,
     },
     ItemsUpdated(ItemDb),
     MatchupBuildsLoaded {
@@ -223,6 +197,11 @@ enum WorkerCmd {
     ForceSleep,
     GsiWake,
     RefreshLibrary(bool),
+    RefreshMetaSnapshot {
+        url: String,
+        current_generated_at: u64,
+        force: bool,
+    },
     ApplyLibrary(HeroDb),
     FetchLaneRole(u32),
     FetchMatchupBuilds {
@@ -543,6 +522,33 @@ fn spawn_vision_worker(
                             let _ = worker_tx.send(WorkerCmd::ApplyLibrary(db));
                         });
                     }
+                    WorkerCmd::RefreshMetaSnapshot {
+                        url,
+                        current_generated_at,
+                        force,
+                    } => {
+                        let event_proxy = proxy.clone();
+                        thread::spawn(move || {
+                            let (snapshot, status) =
+                                match MetaSnapshot::fetch_remote(&url, current_generated_at, force)
+                                {
+                                    Ok(Some(snap)) => {
+                                        let msg = format!(
+                                            "离线快照已更新：{} · {} · {} 场",
+                                            snap.patch, snap.source, snap.sample_matches
+                                        );
+                                        (Some(Box::new(snap)), msg)
+                                    }
+                                    Ok(None) => (None, "离线静态快照已是最新版本".to_string()),
+                                    Err(err) => {
+                                        diagnostics::warn("检查远程离线快照失败", &err);
+                                        (None, format!("保留本地快照（远程暂不可用：{err}）"))
+                                    }
+                                };
+                            let _ = event_proxy
+                                .send_event(UserEvent::MetaSnapshotUpdated { snapshot, status });
+                        });
+                    }
                     WorkerCmd::ApplyLibrary(new_db) => {
                         worker_db = new_db;
                         zh_heroes = worker_db
@@ -785,7 +791,6 @@ fn run_one_scan(
             gsi_side,
             grid_layout_name: last_grid_layout.clone(),
             slot_crops: Vec::new(),
-            force: false,
             manual_scan: false,
             auto_reset: false,
             draft_phase: phase,
@@ -1272,7 +1277,6 @@ fn run_one_scan(
         gsi_side,
         grid_layout_name: last_grid_layout.clone(),
         slot_crops,
-        force: (force_ocr && changed) || phase_became_strategy || entered_draft,
         manual_scan,
         auto_reset,
         draft_phase: phase,
@@ -1284,13 +1288,10 @@ struct ManagedWindow {
     // Drop `webview` BEFORE `window` so ICoreWebView2Controller::Close() runs while HWND is alive.
     webview: WebView,
     window: Window,
-    allow_visual: Arc<AtomicBool>,
 }
 
 struct WebViewHost {
     hud: Option<ManagedWindow>,
-    stratz: Option<ManagedWindow>,
-    d2pt: Option<ManagedWindow>,
     cal: Option<ManagedWindow>,
     tactical: Option<TacticalOverlayWindow>,
     hud_heroes_sent: bool,
@@ -1301,8 +1302,6 @@ impl WebViewHost {
     fn new() -> Self {
         Self {
             hud: None,
-            stratz: None,
-            d2pt: None,
             cal: None,
             tactical: None,
             hud_heroes_sent: false,
@@ -1311,11 +1310,7 @@ impl WebViewHost {
     }
 
     fn has_any(&self) -> bool {
-        self.hud.is_some()
-            || self.stratz.is_some()
-            || self.d2pt.is_some()
-            || self.cal.is_some()
-            || self.tactical.is_some()
+        self.hud.is_some() || self.cal.is_some() || self.tactical.is_some()
     }
 
     fn save_hud_position(&self, cfg: &mut AppConfig) {
@@ -1387,11 +1382,7 @@ impl WebViewHost {
         webview_opt::apply_memory_profile(&webview, true);
         self.hud_heroes_sent = false;
         self.last_hud_json.clear();
-        self.hud = Some(ManagedWindow {
-            webview,
-            window,
-            allow_visual: Arc::new(AtomicBool::new(true)),
-        });
+        self.hud = Some(ManagedWindow { webview, window });
         true
     }
 
@@ -1400,146 +1391,6 @@ impl WebViewHost {
         self.hud = None;
         self.hud_heroes_sent = false;
         self.last_hud_json.clear();
-    }
-
-    fn ensure_stratz(
-        &mut self,
-        elwt: &EventLoopWindowTarget<UserEvent>,
-        cfg: &AppConfig,
-        proxy: &EventLoopProxy<UserEvent>,
-        visible: bool,
-    ) -> bool {
-        if let Some(s) = &self.stratz {
-            let was_allowed = s.allow_visual.swap(visible, Ordering::Relaxed);
-            s.window.set_visible(visible);
-            webview_opt::apply_memory_profile(&s.webview, visible);
-            if visible {
-                s.window.set_focus();
-                if !was_allowed {
-                    // Refresh any images that were blocked while hidden without reloading the SPA
-                    let _ = s.webview.evaluate_script(
-                        "document.querySelectorAll('img').forEach(function(i){var s=i.getAttribute('src');if(s&&(!i.complete||i.naturalWidth===0)){i.src='';i.src=s;}});",
-                    );
-                }
-            }
-            return false;
-        }
-
-        let Ok(window) = WindowBuilder::new()
-            .with_title("STRATZ R.O.S.H. (超凡 DIVINE)")
-            .with_inner_size(LogicalSize::new(1280.0, 760.0))
-            .with_min_inner_size(LogicalSize::new(1024.0, 640.0))
-            .with_position(LogicalPosition::new(40.0, 40.0))
-            .with_visible(visible)
-            .build(elwt)
-        else {
-            return false;
-        };
-
-        let mut web_ctx = WebContext::new(Some(AppConfig::webview_profile_dir()));
-        let ipc_proxy = proxy.clone();
-        let Ok(webview) = WebViewBuilder::with_web_context(&mut web_ctx)
-            .with_additional_browser_args(webview_opt::LOW_MEM_BROWSER_ARGS)
-            .with_visible(visible)
-            .with_url(cfg.stratz_url())
-            .with_initialization_script(STRATZ_BRIDGE_JS)
-            .with_new_window_req_handler(|_url| true)
-            .with_ipc_handler(move |req| {
-                let _ = ipc_proxy.send_event(UserEvent::StratzIpc(req.body().to_string()));
-            })
-            .build(&window)
-        else {
-            return false;
-        };
-        let allow_visual = Arc::new(AtomicBool::new(visible));
-        webview_opt::attach_resource_blocker(&webview, Arc::clone(&allow_visual));
-        webview_opt::apply_memory_profile(&webview, visible);
-        if visible {
-            window.set_focus();
-        }
-        self.stratz = Some(ManagedWindow {
-            webview,
-            window,
-            allow_visual,
-        });
-        true
-    }
-
-    fn drop_stratz(&mut self, state: &mut AppState) {
-        if self.stratz.take().is_some() {
-            state.stratz_ready = false;
-            state.stratz_visible = false;
-            state.last_sync_sig.clear();
-            capture::trim_process_memory();
-        }
-    }
-
-    fn ensure_d2pt(
-        &mut self,
-        elwt: &EventLoopWindowTarget<UserEvent>,
-        proxy: &EventLoopProxy<UserEvent>,
-        url: &str,
-        visible: bool,
-    ) {
-        if let Some(d) = &self.d2pt {
-            let was_allowed = d.allow_visual.swap(visible, Ordering::Relaxed);
-            d.window.set_visible(visible);
-            webview_opt::apply_memory_profile(&d.webview, visible);
-            if !url.is_empty() {
-                let _ = d.webview.load_url(url);
-            } else if visible && !was_allowed {
-                let _ = d.webview.evaluate_script(
-                    "document.querySelectorAll('img').forEach(function(i){var s=i.getAttribute('src');if(s&&(!i.complete||i.naturalWidth===0)){i.src='';i.src=s;}});",
-                );
-            }
-            if visible {
-                d.window.set_focus();
-            }
-            return;
-        }
-
-        let Ok(window) = WindowBuilder::new()
-            .with_title("出装参考 (D2PT / STRATZ 指南)")
-            .with_inner_size(LogicalSize::new(1280.0, 760.0))
-            .with_position(LogicalPosition::new(80.0, 60.0))
-            .with_visible(visible)
-            .build(elwt)
-        else {
-            return;
-        };
-
-        let mut web_ctx = WebContext::new(Some(AppConfig::webview_profile_dir()));
-        let ipc_proxy = proxy.clone();
-        let start_url = if url.is_empty() { "about:blank" } else { url };
-        let Ok(webview) = WebViewBuilder::with_web_context(&mut web_ctx)
-            .with_additional_browser_args(webview_opt::LOW_MEM_BROWSER_ARGS)
-            .with_visible(visible)
-            .with_url(start_url)
-            .with_initialization_script(D2PT_BRIDGE_JS)
-            .with_ipc_handler(move |req| {
-                let _ = ipc_proxy.send_event(UserEvent::D2ptIpc(req.body().to_string()));
-            })
-            .build(&window)
-        else {
-            return;
-        };
-        let allow_visual = Arc::new(AtomicBool::new(visible));
-        webview_opt::attach_resource_blocker(&webview, Arc::clone(&allow_visual));
-        webview_opt::apply_memory_profile(&webview, visible);
-        if visible {
-            window.set_focus();
-        }
-        self.d2pt = Some(ManagedWindow {
-            webview,
-            window,
-            allow_visual,
-        });
-    }
-
-    fn drop_d2pt(&mut self) {
-        if self.d2pt.take().is_some() {
-            capture::trim_process_memory();
-        }
     }
 
     fn ensure_cal(
@@ -1574,11 +1425,7 @@ impl WebViewHost {
         };
         webview_opt::apply_memory_profile(&webview, true);
         window.set_focus();
-        self.cal = Some(ManagedWindow {
-            webview,
-            window,
-            allow_visual: Arc::new(AtomicBool::new(true)),
-        });
+        self.cal = Some(ManagedWindow { webview, window });
         true
     }
 
@@ -1629,28 +1476,18 @@ impl WebViewHost {
         }
     }
 
-    /// Drops all heavy Draft-mode windows & vision buffers before entering lightweight LiveTacticalMode.
+    /// Drops Draft-mode HUD & vision buffers before entering lightweight LiveTacticalMode.
     fn drop_draft_for_live_match(&mut self, state: &mut AppState, worker_tx: &Sender<WorkerCmd>) {
-        self.d2pt = None;
-        self.stratz = None;
         self.drop_hud(&mut state.config);
         state.hud_hidden = true;
         state.manual_hud_pinned = false;
-        state.stratz_ready = false;
-        state.stratz_visible = false;
-        state.d2pt_visible = false;
-        state.last_sync_sig.clear();
-        state.pending_stratz_guides.clear();
-        state.stratz_rad_recs = Default::default();
-        state.stratz_dire_recs = Default::default();
-        state.stratz_qual.clear();
         state.last_slot_crops.clear();
         state.item_db = None;
         let _ = worker_tx.send(WorkerCmd::ForceSleep);
         capture::trim_process_memory();
     }
 
-    /// Destroys ALL WebViews (terminating all `msedgewebview2.exe` child processes -> 0 MB!),
+    /// Destroys ALL local UI WebViews (0 `msedgewebview2.exe` processes while idle!),
     /// unloads vision/OCR/cache buffers, and trims the Rust process working set.
     fn sleep_all(
         &mut self,
@@ -1663,21 +1500,11 @@ impl WebViewHost {
             || !state.last_slot_crops.is_empty()
             || state.item_db.is_some();
         self.cal = None;
-        self.d2pt = None;
-        self.stratz = None;
         self.tactical = None;
         self.drop_hud(&mut state.config);
 
         state.hud_hidden = true;
         state.manual_hud_pinned = false;
-        state.stratz_ready = false;
-        state.stratz_visible = false;
-        state.d2pt_visible = false;
-        state.last_sync_sig.clear();
-        state.pending_stratz_guides.clear();
-        state.stratz_rad_recs = Default::default();
-        state.stratz_dire_recs = Default::default();
-        state.stratz_qual.clear();
         state.last_slot_crops.clear();
         state.cal_snapshot = None;
         state.item_db = None;
@@ -1694,9 +1521,11 @@ impl WebViewHost {
 
 struct AppState {
     next_build_request_id: u64,
-    active_stratz_request_id: u64,
     config: AppConfig,
     hero_db: HeroDb,
+    meta_snapshot: MetaSnapshot,
+    snapshot_origin: SnapshotOrigin,
+    snapshot_refreshing: bool,
     /// Lazily loaded only when build advice is active; dropped during idle sleep.
     item_db: Option<ItemDb>,
     monitoring: bool,
@@ -1709,18 +1538,12 @@ struct AppState {
     tactical_mode: TacticalHudMode,
     tactical_click_through: bool,
     last_tactical_snapshot: Option<TacticalSnapshotPayload>,
-    stratz_ready: bool,
-    stratz_visible: bool,
-    d2pt_visible: bool,
-    stratz_logged_in: Option<bool>,
-    stratz_needs_verify: bool,
-    auto_prompted_login: bool,
-    stratz_bracket: String,
     radiant_score: Option<f32>,
     dire_score: Option<f32>,
-    stratz_qual: HashMap<u32, [bool; 5]>,
-    stratz_rad_recs: [Vec<RecHero>; 5],
-    stratz_dire_recs: [Vec<RecHero>; 5],
+    radiant_win_prob: f32,
+    resolved_bracket: String,
+    snapshot_qual: HashMap<u32, [bool; 5]>,
+    ally_recs: [Vec<DraftRecHero>; 5],
     ally_side: Side,
     my_hero_locked: bool,
     my_player_slot: Option<(Side, usize)>,
@@ -1742,11 +1565,8 @@ struct AppState {
     grid_layout_name: Option<String>,
     requested_lane_roles: HashSet<u32>,
     last_slot_crops: HashMap<String, RgbaImage>,
-    last_sync_sig: String,
     build_advice: Option<FullBuildAdvice>,
     last_auto_build_key: String,
-    /// Queue of sparse enemies to enrich with STRATZ Divine+ winning guides: (my_hero_id, pos, enemy_id, is_lane, enemy_pos)
-    pending_stratz_guides: Vec<(u32, u8, u32, bool, u8)>,
     ocr_lang: String,
     status_message: String,
     cal_snapshot: Option<RgbaImage>,
@@ -1754,24 +1574,26 @@ struct AppState {
 
 impl AppState {
     fn new(config: AppConfig) -> Self {
-        let hero_db = HeroDb::load_from_cache();
+        let mut hero_db = HeroDb::load_from_cache();
+        let (meta_snapshot, snapshot_origin) = MetaSnapshot::load_best();
+        let snap_rates = meta_snapshot.pos_rates_map(&config.bracket_id);
+        if snap_rates.len() >= 80 {
+            hero_db.pos_rates = snap_rates;
+        }
+        let snapshot_qual = meta_snapshot.qualification_map(&config.bracket_id);
         let tpl_count = hero_db.template_count();
         let ally_side = match config.side_pref {
             SidePref::Radiant => Side::Radiant,
             SidePref::Dire => Side::Dire,
             SidePref::Auto => Side::Radiant,
         };
-        Self {
+        let mut state = Self {
             next_build_request_id: 1,
-            active_stratz_request_id: 0,
-            stratz_bracket: config.bracket_id.clone(),
-            stratz_visible: config.stratz_visible_on_start,
-            d2pt_visible: false,
-            stratz_logged_in: None,
-            stratz_needs_verify: false,
-            auto_prompted_login: false,
             config,
             hero_db,
+            meta_snapshot,
+            snapshot_origin,
+            snapshot_refreshing: false,
             item_db: None,
             monitoring: true,
             hud_hidden: true,
@@ -1783,12 +1605,12 @@ impl AppState {
             tactical_mode: TacticalHudMode::Farm,
             tactical_click_through: true,
             last_tactical_snapshot: None,
-            stratz_ready: false,
-            radiant_score: None,
-            dire_score: None,
-            stratz_qual: HashMap::new(),
-            stratz_rad_recs: Default::default(),
-            stratz_dire_recs: Default::default(),
+            radiant_score: Some(0.0),
+            dire_score: Some(0.0),
+            radiant_win_prob: 0.5,
+            resolved_bracket: "DIVINE".to_string(),
+            snapshot_qual,
+            ally_recs: Default::default(),
             ally_side,
             my_hero_locked: false,
             my_player_slot: None,
@@ -1810,14 +1632,64 @@ impl AppState {
             grid_layout_name: None,
             requested_lane_roles: HashSet::new(),
             last_slot_crops: HashMap::new(),
-            last_sync_sig: String::new(),
             build_advice: None,
             last_auto_build_key: String::new(),
-            pending_stratz_guides: Vec::new(),
             ocr_lang: "zh-Hans-CN".to_string(),
-            status_message: format!("模板 {} · 休眠待机（进选人自动激活）", tpl_count),
+            status_message: format!(
+                "离线快照 {} 就绪 · 模板 {}（0 爬虫 WebView）",
+                config::TARGET_DOTA_PATCH,
+                tpl_count
+            ),
             cal_snapshot: None,
+        };
+        state.recompute_draft_from_snapshot();
+        state
+    }
+
+    fn apply_snapshot_bracket_priors(&mut self) {
+        let snap_rates = self.meta_snapshot.pos_rates_map(&self.config.bracket_id);
+        if snap_rates.len() >= 80 {
+            self.hero_db.pos_rates = snap_rates;
         }
+        self.snapshot_qual = self
+            .meta_snapshot
+            .qualification_map(&self.config.bracket_id);
+    }
+
+    fn trigger_snapshot_refresh(&mut self, worker_tx: &Sender<WorkerCmd>, force: bool) {
+        if self.snapshot_refreshing {
+            return;
+        }
+        if !force && (!self.config.auto_update_snapshot || !self.meta_snapshot.is_stale()) {
+            return;
+        }
+        self.snapshot_refreshing = true;
+        if force {
+            self.status_message = "正在检查最新 7.42a 静态数据快照...".to_string();
+        }
+        let _ = worker_tx.send(WorkerCmd::RefreshMetaSnapshot {
+            url: self.config.snapshot_url.clone(),
+            current_generated_at: self.meta_snapshot.generated_at,
+            force,
+        });
+    }
+
+    fn recompute_draft_from_snapshot(&mut self) {
+        let DesiredTeams { rad, dire, .. } = self.desired_teams();
+        let banned = self.effective_banned_heroes();
+        let eval = self.meta_snapshot.evaluate_draft(
+            &self.config.bracket_id,
+            rad,
+            dire,
+            &banned,
+            self.ally_side,
+            &self.hero_db,
+        );
+        self.radiant_score = Some(eval.radiant_score);
+        self.dire_score = Some(eval.dire_score);
+        self.radiant_win_prob = eval.radiant_win_prob;
+        self.resolved_bracket = eval.bracket;
+        self.ally_recs = eval.ally_recs;
     }
 
     fn ensure_item_db(&mut self) -> &ItemDb {
@@ -1951,7 +1823,7 @@ impl AppState {
         let enemies = self.effective_enemy_heroes();
         let prior = RolePriorData {
             pos_rates: self.hero_db.pos_rates.clone(),
-            stratz_qualified: self.stratz_qual.clone(),
+            stratz_qualified: self.snapshot_qual.clone(),
             lane_probs: self.hero_db.lane_probs.clone(),
             role_tags: self.hero_db.role_tags_map(),
             user_overrides: self.config.role_overrides.clone(),
@@ -2041,10 +1913,7 @@ impl AppState {
         };
         let ally_slots: [Option<HudAllySlot>; 5] =
             std::array::from_fn(|i| ally_ids[i].map(|hero_id| HudAllySlot { hero_id }));
-        let ally_recs = match self.ally_side {
-            Side::Radiant => self.stratz_rad_recs.clone(),
-            Side::Dire => self.stratz_dire_recs.clone(),
-        };
+        let ally_recs = self.ally_recs.clone();
 
         let mut item_map = HashMap::new();
         if self.build_advice.is_some() {
@@ -2111,18 +1980,18 @@ impl AppState {
 
         let payload = HudStatePayload {
             monitoring: self.monitoring,
-            stratz_active: host.stratz.is_some(),
-            stratz_ready: self.stratz_ready,
-            stratz_visible: self.stratz_visible,
-            stratz_logged_in: self.stratz_logged_in,
-            stratz_needs_verify: self.stratz_needs_verify,
-            bracket: self.stratz_bracket.clone(),
+            bracket: self.resolved_bracket.clone(),
+            snapshot_info: self
+                .meta_snapshot
+                .info(self.snapshot_origin, &self.resolved_bracket),
+            snapshot_refreshing: self.snapshot_refreshing,
             side_pref: self.config.side_pref,
             ally_side: self.ally_side,
             player_name: self.config.player_name.clone(),
             my_hero_id: self.my_hero_id,
             radiant_score: self.radiant_score,
             dire_score: self.dire_score,
+            radiant_win_prob: self.radiant_win_prob,
             only_qualified: self.config.only_qualified,
             favorites: self.config.favorite_heroes.clone(),
             banned_heroes: self.effective_banned_heroes(),
@@ -2149,54 +2018,7 @@ impl AppState {
         }
     }
 
-    fn sync_stratz_if_changed(&mut self, host: &WebViewHost, force: bool) {
-        let Some(stratz) = &host.stratz else { return };
-        if !self.stratz_ready || !self.config.auto_sync_stratz {
-            return;
-        }
-        let DesiredTeams { rad, dire, .. } = self.desired_teams();
-        let banned = self.effective_banned_heroes();
-        let sig = serde_json::json!({
-            "b": self.config.bracket_id,
-            "r": rad,
-            "d": dire,
-            "ban": banned,
-        })
-        .to_string();
-        if !force && sig == self.last_sync_sig {
-            return;
-        }
-        self.last_sync_sig = sig;
-        self.active_stratz_request_id = self.active_stratz_request_id.wrapping_add(1).max(1);
-
-        let mut short_names = HashMap::new();
-        for id in rad
-            .iter()
-            .chain(dire.iter())
-            .flatten()
-            .copied()
-            .chain(banned.iter().copied())
-        {
-            if let Some(h) = self.hero_db.heroes.get(&id) {
-                short_names.insert(id.to_string(), h.short_name.clone());
-            }
-        }
-        let cmd = serde_json::json!({
-            "bracket": self.config.bracket_id,
-            "radiant": rad,
-            "dire": dire,
-            "banned": banned,
-            "shortNames": short_names,
-            "requestId": self.active_stratz_request_id,
-        });
-        let script = format!(
-            "window.__roshBridge && window.__roshBridge.syncDraft({});",
-            cmd
-        );
-        let _ = stratz.webview.evaluate_script(&script);
-    }
-
-    fn reset_draft(&mut self, worker_tx: &Sender<WorkerCmd>, host: &mut WebViewHost) {
+    fn reset_draft(&mut self, worker_tx: &Sender<WorkerCmd>) {
         self.detected_rad = [None; 5];
         self.detected_dire = [None; 5];
         self.detected_rad_roles = [None; 5];
@@ -2211,25 +2033,15 @@ impl AppState {
         self.manual_ban_added.clear();
         self.manual_ban_removed.clear();
         self.grid_layout_name = None;
-        self.last_sync_sig.clear();
         self.build_advice = None;
         self.last_auto_build_key.clear();
-        self.pending_stratz_guides.clear();
         self.my_hero_id = None;
         self.my_hero_locked = false;
         self.my_player_slot = None;
         self.last_slot_crops.clear();
-        self.d2pt_visible = false;
-        host.drop_d2pt();
-        self.status_message = "已重置阵容并保持超凡段位".to_string();
+        self.recompute_draft_from_snapshot();
+        self.status_message = format!("已重置阵容 · {} 离线矩阵已就绪", self.config.bracket_id);
         let _ = worker_tx.send(WorkerCmd::ResetDebouncer);
-        if let Some(stratz) = &host.stratz {
-            let script = format!(
-                "window.__roshBridge && window.__roshBridge.resetDraftKeepBracket({});",
-                serde_json::json!(self.config.bracket_id)
-            );
-            let _ = stratz.webview.evaluate_script(&script);
-        }
     }
 
     fn recompute_matchup_tips(&mut self) {
@@ -2264,13 +2076,10 @@ impl AppState {
         }
     }
 
-    /// Triggers real-match build advice (D2PT + OpenDota matchup overlap + threat adjustments).
-    /// Releases hidden STRATZ WebView BEFORE spawning D2PT so the two heavy SPAs never coexist in RAM!
+    /// Synthesizes match-specific build advice instantaneously (< 1 ms) from the local `7.42a`
+    /// static meta snapshot (zero WebView scraping!), plus optional async OpenDota match timelines.
     fn trigger_builds_if_ready(
         &mut self,
-        elwt: &EventLoopWindowTarget<UserEvent>,
-        proxy: &EventLoopProxy<UserEvent>,
-        host: &mut WebViewHost,
         worker_tx: &Sender<WorkerCmd>,
         manual_pos: Option<Position>,
     ) {
@@ -2318,9 +2127,10 @@ impl AppState {
         let mut sorted_enemies = enemies.clone();
         sorted_enemies.sort_unstable();
         let key = format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
             hero_id,
             target_pos.pos_id(),
+            self.config.bracket_id,
             sorted_enemies
                 .iter()
                 .map(|x| x.to_string())
@@ -2333,12 +2143,6 @@ impl AppState {
         let request_id = self.next_build_request_id;
         self.next_build_request_id = self.next_build_request_id.wrapping_add(1).max(1);
         self.last_auto_build_key = key;
-        self.pending_stratz_guides.clear();
-
-        // Free hidden STRATZ SPA before spawning D2PT scraper once all 10 heroes are picked!
-        if ally_count == 5 && enemies.len() == 5 && !self.stratz_visible {
-            host.drop_stratz(self);
-        }
 
         let localized = self
             .hero_db
@@ -2346,10 +2150,11 @@ impl AppState {
             .get(&hero_id)
             .map(|h| h.localized_name.clone())
             .unwrap_or_default();
-        let d2pt_url = format!(
-            "{}&rosh_request_id={request_id}",
+        let d2pt_url = if !localized.is_empty() {
             builds::d2pt_build_url(&localized, target_pos)
-        );
+        } else {
+            String::new()
+        };
 
         let ally_ids: Vec<u32> = ally.iter().flatten().copied().collect();
         let enemy_assigned = self.solve_enemy_slots();
@@ -2361,9 +2166,24 @@ impl AppState {
 
         let _ = self.ensure_item_db();
         let item_db = self.item_db.as_ref().unwrap();
-        let matchup_tips = builds::build_matchup_tips(&enemies, target_pos, None, item_db, |id| {
-            self.hero_db.hero_name(id)
-        });
+        let report = self.meta_snapshot.build_report_for(
+            hero_id,
+            target_pos,
+            &self.config.bracket_id,
+            &self.hero_db,
+            item_db,
+        );
+        let vs_stats = self.meta_snapshot.vs_stats_for(
+            hero_id,
+            target_pos,
+            &enemies,
+            &enemy_positions,
+            &self.hero_db,
+        );
+        let matchup_tips =
+            builds::build_matchup_tips(&enemies, target_pos, report.as_ref(), item_db, |id| {
+                self.hero_db.hero_name(id)
+            });
         let custom_plan = builds::synthesize_match_plan(
             builds::MatchPlanInputs {
                 my_hero_id: hero_id,
@@ -2371,8 +2191,8 @@ impl AppState {
                 ally_ids: &ally_ids,
                 enemy_ids: &enemies,
                 enemy_positions: &enemy_positions,
-                d2pt: None,
-                vs_stats: None,
+                d2pt: report.as_ref(),
+                vs_stats: vs_stats.as_ref(),
                 tips: &matchup_tips,
             },
             item_db,
@@ -2386,27 +2206,21 @@ impl AppState {
             enemy_ids: enemies.clone(),
             ally_ids,
             enemy_positions,
-            loading_d2pt: !localized.is_empty(),
-            loading_vs: !localized.is_empty() && !enemies.is_empty(),
             loading_matches: true,
-            d2pt_url: d2pt_url.clone(),
-            d2pt_error: None,
-            d2pt: None,
-            vs_stats: None,
+            d2pt_url,
+            d2pt: report,
+            vs_stats,
             custom_plan: Some(custom_plan),
             matchup_tips,
             real_matches: Vec::new(),
             stratz_guide_enemy_id: enemies.first().copied(),
         });
         self.status_message = format!(
-            "10人已选齐，正在获取 {} {} 本局出装...",
+            "已离线秒算 {} {} 7.42a 出装与分位数（0 WebView 爬虫）",
             self.hero_db.hero_name(hero_id),
             target_pos.label_zh()
         );
 
-        if !localized.is_empty() {
-            host.ensure_d2pt(elwt, proxy, &d2pt_url, self.d2pt_visible);
-        }
         let _ = worker_tx.send(WorkerCmd::FetchMatchupBuilds {
             request_id,
             hero_id,
@@ -2502,11 +2316,12 @@ impl AppState {
                 enemy_roster.push((slot.hero_id, pos));
             }
         }
+        let d2pt_timings = self.meta_snapshot.enemy_timing_priors(&enemy_roster);
         MatchContextHandoff {
             ally_side: self.ally_side,
             ally_roster,
             enemy_roster,
-            d2pt_timings: HashMap::new(),
+            d2pt_timings,
         }
     }
 
@@ -2665,11 +2480,7 @@ fn toggle_hud_or_sleep(
         state.push_hud(host);
     } else {
         state.manual_hud_pinned = false;
-        if state.current_phase == DraftPhase::NotDraft
-            && !state.stratz_visible
-            && !state.d2pt_visible
-            && host.cal.is_none()
-        {
+        if state.current_phase == DraftPhase::NotDraft && host.cal.is_none() {
             host.sleep_all(state, worker_tx, tray);
         } else if let Some(h) = &host.hud {
             h.window.set_minimized(true);
@@ -2678,24 +2489,36 @@ fn toggle_hud_or_sleep(
     }
 }
 
-fn toggle_stratz_window(
-    elwt: &EventLoopWindowTarget<UserEvent>,
-    proxy: &EventLoopProxy<UserEvent>,
-    host: &mut WebViewHost,
-    state: &mut AppState,
-) {
-    if state.stratz_visible && host.stratz.is_some() {
-        state.stratz_visible = false;
-        if state.current_phase == DraftPhase::NotDraft {
-            host.drop_stratz(state);
-        } else {
-            host.ensure_stratz(elwt, &state.config, proxy, false);
-        }
-    } else {
-        state.stratz_visible = true;
-        host.ensure_stratz(elwt, &state.config, proxy, true);
+fn open_external_https_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let allowed = trimmed.starts_with("https://dota2protracker.com/")
+        || trimmed.starts_with("https://stratz.com/");
+    if !allowed {
+        return Err("外部链接不在允许的 HTTPS 域名列表中".to_string());
     }
-    state.push_hud(host);
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(trimmed)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let res = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if (res.0 as isize) <= 32 {
+            return Err("无法调用系统默认浏览器打开参考页".to_string());
+        }
+    }
+    Ok(())
 }
 
 fn maybe_auto_sleep(
@@ -2707,24 +2530,11 @@ fn maybe_auto_sleep(
     if state.current_phase != DraftPhase::NotDraft {
         return;
     }
-    if !state.stratz_visible {
-        host.drop_stratz(state);
-    }
-    let build_still_loading = state
-        .build_advice
-        .as_ref()
-        .map(|a| a.loading_d2pt || a.loading_vs)
-        .unwrap_or(false);
-    if !state.d2pt_visible && !build_still_loading {
-        host.drop_d2pt();
-    }
     let keep_pregame_hud = !state.in_live_match && state.build_advice.is_some();
     if !keep_pregame_hud
         && !state.game_in_progress
         && !state.tactical_session_active
         && !state.manual_hud_pinned
-        && !state.stratz_visible
-        && !state.d2pt_visible
         && host.cal.is_none()
     {
         host.sleep_all(state, worker_tx, tray);
@@ -2736,16 +2546,15 @@ fn main() {
     diagnostics::info("启动基线", format!("Dota 2 {}", config::TARGET_DOTA_PATCH));
 
     let cfg = AppConfig::load();
-    let start_active = cfg.stratz_visible_on_start
-        || std::env::var("ROSH_START_ACTIVE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+    let start_active = std::env::var("ROSH_START_ACTIVE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     // Global hotkeys (F6 tactical Farm/Hunt/Hide, Ctrl+F6 unlock/lock click-through,
-    // F7 show/hide draft HUD, F8 pause/resume, F9 STRATZ, F10 calibrate, F11 scan now)
+    // F7 show/hide draft HUD, F8 pause/resume, F9 refresh offline snapshot, F10 calibrate, F11 scan now)
     let hotkey_mgr = GlobalHotKeyManager::new().ok();
     let hk_f6 = HotKey::new(None, Code::F6);
     let hk_ctrl_f6 = HotKey::new(Some(Modifiers::CONTROL), Code::F6);
@@ -2819,11 +2628,11 @@ fn main() {
 
         match event {
             Event::NewEvents(tao::event::StartCause::Init) => {
+                state.trigger_snapshot_refresh(&worker_tx, false);
                 if start_active {
                     state.manual_hud_pinned = true;
                     state.hud_hidden = false;
                     host.ensure_hud(elwt, &state.config, &proxy);
-                    host.ensure_stratz(elwt, &state.config, &proxy, state.stratz_visible);
                     state.push_hud(&mut host);
                 }
             }
@@ -2833,40 +2642,6 @@ fn main() {
                 ..
             } => {
                 if host
-                    .stratz
-                    .as_ref()
-                    .map(|m| m.window.id() == window_id)
-                    .unwrap_or(false)
-                {
-                    state.stratz_visible = false;
-                    if state.current_phase == DraftPhase::NotDraft {
-                        host.drop_stratz(&mut state);
-                    } else {
-                        host.ensure_stratz(elwt, &state.config, &proxy, false);
-                    }
-                    state.push_hud(&mut host);
-                    maybe_auto_sleep(&mut host, &mut state, &worker_tx, &tray);
-                } else if host
-                    .d2pt
-                    .as_ref()
-                    .map(|m| m.window.id() == window_id)
-                    .unwrap_or(false)
-                {
-                    state.d2pt_visible = false;
-                    let still_loading = state
-                        .build_advice
-                        .as_ref()
-                        .map(|a| a.loading_d2pt || a.loading_vs)
-                        .unwrap_or(false);
-                    if !still_loading {
-                        host.drop_d2pt();
-                    } else if let Some(d) = &host.d2pt {
-                        d.allow_visual.store(false, Ordering::Relaxed);
-                        d.window.set_visible(false);
-                        webview_opt::apply_memory_profile(&d.webview, false);
-                    }
-                    maybe_auto_sleep(&mut host, &mut state, &worker_tx, &tray);
-                } else if host
                     .cal
                     .as_ref()
                     .map(|m| m.window.id() == window_id)
@@ -2893,8 +2668,9 @@ fn main() {
                     TrayAction::ToggleHud => {
                         toggle_hud_or_sleep(elwt, &proxy, &mut host, &mut state, &worker_tx, &tray);
                     }
-                    TrayAction::ToggleStratz => {
-                        toggle_stratz_window(elwt, &proxy, &mut host, &mut state);
+                    TrayAction::RefreshSnapshot => {
+                        state.trigger_snapshot_refresh(&worker_tx, true);
+                        state.push_hud(&mut host);
                     }
                     TrayAction::OpenCalibration => {
                         let _ = open_calibration(elwt, &proxy, &mut host, &mut state);
@@ -2966,7 +2742,8 @@ fn main() {
                         };
                         state.push_hud(&mut host);
                     } else if id == f9_id {
-                        toggle_stratz_window(elwt, &proxy, &mut host, &mut state);
+                        state.trigger_snapshot_refresh(&worker_tx, true);
+                        state.push_hud(&mut host);
                     } else if id == f10_id {
                         let _ = open_calibration(elwt, &proxy, &mut host, &mut state);
                     } else if id == f11_id {
@@ -2995,7 +2772,6 @@ fn main() {
                             state.my_hero_id = None;
                             state.my_hero_locked = false;
                             state.my_player_slot = None;
-                            state.my_player_slot = None;
                             state.detected_rad = [None; 5];
                             state.detected_dire = [None; 5];
                             state.detected_rad_roles = [None; 5];
@@ -3009,27 +2785,16 @@ fn main() {
                             state.manual_enemy_removed.clear();
                             state.enemy_pinned.clear();
                             state.requested_lane_roles.clear();
-                            state.last_sync_sig.clear();
-                            state.pending_stratz_guides.clear();
                             state.last_auto_build_key.clear();
                             state.build_advice = None;
-                            host.drop_d2pt();
+                            state.recompute_draft_from_snapshot();
                         }
                         state.hud_hidden = false;
                         host.ensure_hud(elwt, &state.config, &proxy);
-                        // Keep the heavy STRATZ SPA dormant until it is explicitly requested or
-                        // the first draft data needs syncing. The HUD and vision worker are enough
-                        // to wake the app at the start of picking.
-                        if phase == DraftPhase::Picking
-                            && state.stratz_visible
-                            && host.stratz.is_none()
-                        {
-                            host.ensure_stratz(elwt, &state.config, &proxy, state.stratz_visible);
-                        }
                         if let Some(t) = &tray {
-                            t.set_tooltip("R.O.S.H. 选人助手 — 选人阶段运行中");
+                            t.set_tooltip("R.O.S.H. 选人助手 — 选人阶段运行中 (0 爬虫 WebView)");
                         }
-                        state.status_message = "已进入选人阶段，自动唤醒助手...".to_string();
+                        state.status_message = "已进入选人阶段，离线矩阵就绪 (<1ms)".to_string();
                         state.push_hud(&mut host);
                     } else if game_in_progress {
                         state.sync_side_from_gsi(&ui_gsi);
@@ -3047,7 +2812,7 @@ fn main() {
                         maybe_auto_sleep(&mut host, &mut state, &worker_tx, &tray);
                         if host.hud.is_some() {
                             state.status_message =
-                                "准备阶段 · STRATZ 已释放（开局后自动切换局内战术叠加）".to_string();
+                                "准备阶段 · 开局后自动切换局内战术叠加".to_string();
                             state.push_hud(&mut host);
                         }
                     }
@@ -3076,6 +2841,8 @@ fn main() {
                             state.hero_db.merge_zh_names(&existing_zh);
                         }
                         let _ = tactical_tx.send(TacticalCmd::UpdateHeroDb(state.hero_db.clone()));
+                        state.apply_snapshot_bracket_priors();
+                        state.recompute_draft_from_snapshot();
                         host.hud_heroes_sent = false;
                     }
                     state.status_message = if status.is_empty() {
@@ -3083,6 +2850,19 @@ fn main() {
                     } else {
                         status
                     };
+                    state.push_hud(&mut host);
+                }
+                UserEvent::MetaSnapshotUpdated { snapshot, status } => {
+                    state.snapshot_refreshing = false;
+                    if let Some(new_snap) = snapshot {
+                        state.meta_snapshot = *new_snap;
+                        state.snapshot_origin = SnapshotOrigin::Remote;
+                        state.apply_snapshot_bracket_priors();
+                        state.recompute_draft_from_snapshot();
+                        state.last_auto_build_key.clear();
+                        state.trigger_builds_if_ready(&worker_tx, None);
+                    }
+                    state.status_message = status;
                     state.push_hud(&mut host);
                 }
                 UserEvent::ItemsUpdated(new_items) => {
@@ -3105,19 +2885,16 @@ fn main() {
                             adv.loading_matches = false;
                             adv.real_matches = matches;
                             if let Some(e) = err {
-                                state.status_message = e;
+                                diagnostics::warn("拉取 OpenDota 对局流水失败", e);
                             }
                         }
                     }
                     state.push_hud(&mut host);
                 }
-                UserEvent::D2ptIpc(body) => {
-                    handle_d2pt_ipc(body, &mut state, &mut host, &worker_tx, &tray);
-                }
                 UserEvent::LaneRolesLoaded { hero_id, probs } => {
                     state.requested_lane_roles.remove(&hero_id);
                     state.hero_db.lane_probs.insert(hero_id, probs);
-                    state.sync_stratz_if_changed(&host, false);
+                    state.recompute_draft_from_snapshot();
                     state.push_hud(&mut host);
                 }
                 UserEvent::LaneRoleFailed { hero_id, error } => {
@@ -3167,13 +2944,10 @@ fn main() {
                             state.detected_bans.clear();
                             state.manual_ban_added.clear();
                             state.manual_ban_removed.clear();
-                            state.last_sync_sig.clear();
                             state.build_advice = None;
                             state.last_auto_build_key.clear();
                             state.my_hero_id = None;
                             state.my_hero_locked = false;
-                            state.d2pt_visible = false;
-                            host.drop_d2pt();
                             state.status_message = "检测到新一局选人，已自动重置阵容".to_string();
                         }
                         state.detected_bans = tick.banned_heroes;
@@ -3221,19 +2995,10 @@ fn main() {
                         let enemy_cnt = state.effective_enemy_heroes().len();
                         let ban_count = state.effective_banned_heroes().len();
                         let all_ten = ally_cnt == 5 && enemy_cnt == 5;
-                        let needs_hidden_stratz = state.config.auto_sync_stratz
-                            && (ally_cnt > 0 || enemy_cnt > 0 || ban_count > 0);
-                        if !all_ten
-                            && (tick.draft_phase == DraftPhase::Picking || tick.manual_scan)
-                            && (state.stratz_visible || needs_hidden_stratz)
-                            && host.stratz.is_none()
-                        {
-                            host.ensure_stratz(elwt, &state.config, &proxy, state.stratz_visible);
-                        }
 
                         state.request_missing_lane_roles(&worker_tx);
-                        state.sync_stratz_if_changed(&host, tick.force);
-                        state.trigger_builds_if_ready(elwt, &proxy, &mut host, &worker_tx, None);
+                        state.recompute_draft_from_snapshot();
+                        state.trigger_builds_if_ready(&worker_tx, None);
 
                         let picked_count = ally_cnt + enemy_cnt;
                         if all_ten && state.my_hero_id.is_none() {
@@ -3244,9 +3009,9 @@ fn main() {
                             let phase_tag = if tick.draft_phase == DraftPhase::Strategy {
                                 "决策锁定"
                             } else if tick.gsi_active {
-                                "GSI+同步超凡"
+                                "GSI+离线秒算"
                             } else {
-                                "同步超凡"
+                                "离线秒算"
                             };
                             state.status_message = if ban_count > 0 {
                                 format!(
@@ -3262,9 +3027,6 @@ fn main() {
                         }
                         state.push_hud(&mut host);
                     }
-                }
-                UserEvent::StratzIpc(body) => {
-                    handle_stratz_ipc(body, elwt, &proxy, &mut state, &mut host);
                 }
                 UserEvent::HudIpc(body) => {
                     let should_exit = handle_hud_ipc(

@@ -708,6 +708,13 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .rec-reason {
+    font-size: 9px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .rec-bar-bg {
     height: 3px;
     border-radius: 99px;
@@ -860,13 +867,13 @@
     <div class="brand">
       <div class="logo-dot wait" id="statusDot"></div>
       <span class="title">R.O.S.H.</span>
-      <span class="badge" id="bracketBadge">超凡</span>
+      <span class="badge" id="bracketBadge" style="cursor:pointer" title="点击切换离线分段矩阵（超凡 / 万古 / 全段位）">超凡</span>
       <span class="badge" id="gsiBadge" style="display:none;background:rgba(52,211,153,0.16);color:var(--emerald);border-color:rgba(52,211,153,0.35)" title="已接入官方 Dota 2 GSI 实时游戏状态">GSI</span>
-      <span class="badge badge-stratz" id="stratzBadge" title="点击打开 STRATZ 窗口登录或查看">连接中</span>
+      <span class="badge badge-stratz ok" id="snapshotBadge" title="离线静态快照引擎 · 点击检查每日更新">离线 7.42a</span>
     </div>
     <div class="win-actions" data-nodrag="true">
       <button class="icon-btn" id="btnToggleMonitor" title="暂停/恢复自动识别 (F8)">监控</button>
-      <button class="icon-btn" id="btnShowStratz" title="显示/隐藏 STRATZ 页面 (F9)">网页</button>
+      <button class="icon-btn" id="btnRefreshSnap" title="检查并更新每日离线数据快照 (F9)">快照</button>
       <button class="icon-btn" id="btnCalibrate" title="框选校准 (F10)">校准</button>
       <button class="icon-btn" id="btnMinimize" title="收起浮窗并释放闲时内存，按 F7 随时呼出">—</button>
       <button class="icon-btn danger" id="btnExit" title="退出程序">×</button>
@@ -874,13 +881,6 @@
   </div>
 
   <div class="content">
-    <div class="meta-row" id="stratzHelpBar" style="display:none;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.35);border-radius:7px;padding:4px 6px;gap:4px">
-      <span style="font-size:10px;color:var(--amber);flex:1;min-width:0;line-height:1.25">接口需验证(Failed to fetch)</span>
-      <button class="mini-btn" id="btnVerifyApi" title="在可见窗口打开 api.stratz.com，由你亲自完成验证">验证接口</button>
-      <button class="mini-btn" id="btnReloadRosh" title="返回并刷新超凡段位 Rosh 分析页">刷新 Rosh</button>
-      <button class="mini-btn" id="btnMaxStratz" title="最大化 STRATZ 窗口以使用桌面端布局">最大化</button>
-    </div>
-
     <div class="meta-row">
       <div class="seg" id="sideSeg">
         <button data-side="auto" class="active">自动</button>
@@ -940,7 +940,7 @@
           <button data-mode="all">全位置</button>
         </div>
         <input class="filter-input" id="filterInput" type="text" placeholder="筛选推荐..." />
-        <label class="chk-pill" title="仅显示符合 STRATZ 门槛的英雄">
+        <label class="chk-pill" title="仅显示该位置常规出场英雄">
           <input type="checkbox" id="chkQualified" checked />合格
         </label>
       </div>
@@ -1005,10 +1005,15 @@ document.getElementById("dragBar").addEventListener("mousedown", (e) => {
   if (e.button === 0) send({ type: "drag_hud" });
 });
 
-document.getElementById("stratzBadge").onclick = () => send({ type: "open_stratz_login" });
-document.getElementById("btnVerifyApi").onclick = () => send({ type: "open_stratz_api_verify" });
-document.getElementById("btnReloadRosh").onclick = () => send({ type: "reload_stratz_rosh" });
-document.getElementById("btnMaxStratz").onclick = () => send({ type: "maximize_stratz_window" });
+document.getElementById("bracketBadge").onclick = () => {
+  const avail = (state && state.snapshot_info && state.snapshot_info.available_brackets && state.snapshot_info.available_brackets.length > 0)
+    ? state.snapshot_info.available_brackets
+    : ["DIVINE", "ANCIENT", "ALL"];
+  const cur = (state && state.bracket) || "DIVINE";
+  const next = avail[(avail.indexOf(cur) + 1) % avail.length];
+  send({ type: "set_bracket", bracket: next });
+};
+document.getElementById("snapshotBadge").onclick = () => send({ type: "refresh_meta_snapshot" });
 document.getElementById("tabDraft").onclick = () => switchMainTab("draft");
 document.getElementById("tabBuild").onclick = () => {
   switchMainTab("build");
@@ -1026,7 +1031,7 @@ function switchMainTab(tab) {
 }
 
 document.getElementById("btnToggleMonitor").onclick = () => send({ type: "toggle_monitoring" });
-document.getElementById("btnShowStratz").onclick = () => send({ type: "toggle_stratz_window" });
+document.getElementById("btnRefreshSnap").onclick = () => send({ type: "refresh_meta_snapshot" });
 document.getElementById("btnCalibrate").onclick = () => send({ type: "open_calibration" });
 document.getElementById("btnMinimize").onclick = () => send({ type: "minimize_hud" });
 document.getElementById("btnExit").onclick = () => send({ type: "exit_app" });
@@ -1258,7 +1263,7 @@ function renderRecs() {
     if (rawList.length === 0) {
       const note = document.createElement("div");
       note.className = "picked-note";
-      note.textContent = state.stratz_ready ? "暂无推荐数据" : (state.stratz_active ? "等待 STRATZ 页面加载..." : "休眠待机中（进选人自动连接 STRATZ，或点右上角「网页」）");
+      note.textContent = "暂无推荐数据（检查本地静态快照）";
       box.appendChild(note);
       wrap.appendChild(box);
       continue;
@@ -1294,6 +1299,7 @@ function renderRecs() {
         <img class="rec-img" src="${safeUrl(it.imgUrl) || heroImgUrl(h)}" data-fallback="${safeUrl(h && h.steam_img_url)}" alt="${escapeHtml(name)}" loading="lazy" decoding="async" />
         <div class="rec-name-col">
           <div class="rec-name">${escapeHtml(name)}${!it.qualified ? ' <span style="font-size:9px;color:var(--dim)">[冷门]</span>' : ''}</div>
+          ${it.reason ? `<div class="rec-reason">${escapeHtml(it.reason)}</div>` : ""}
           <div class="rec-bar-bg"><div class="rec-bar" style="width:${barPct}%;background:${barColor}"></div></div>
         </div>
         <div class="rec-score ${scoreColorClass(sc)}">${escapeHtml(it.scoreText || "-")}</div>
@@ -1315,10 +1321,10 @@ function renderRecs() {
 function renderAll() {
   if (!state) return;
   const dot = document.getElementById("statusDot");
-  dot.className = "logo-dot" + (!state.monitoring ? " paused" : (!state.stratz_ready ? " wait" : ""));
+  dot.className = "logo-dot" + (!state.monitoring ? " paused" : "");
   document.getElementById("btnToggleMonitor").textContent = state.monitoring ? "监控" : "暂停";
   document.getElementById("btnToggleMonitor").classList.toggle("active", !!state.monitoring);
-  document.getElementById("btnShowStratz").classList.toggle("active", !!state.stratz_visible);
+  document.getElementById("btnRefreshSnap").classList.toggle("active", !!state.snapshot_refreshing);
 
   document.getElementById("bracketBadge").textContent = BRACKET_LABELS[state.bracket] || state.bracket;
   const gsiBadge = document.getElementById("gsiBadge");
@@ -1328,31 +1334,21 @@ function renderAll() {
     gsiBadge.textContent = state.gsi_error ? "GSI错误" : "GSI";
     gsiBadge.title = state.gsi_error || "Valve GSI 已连接";
   }
-  const helpBar = document.getElementById("stratzHelpBar");
-  if (helpBar) {
-    helpBar.style.display = (state.stratz_needs_verify || state.stratz_visible) ? "flex" : "none";
-  }
 
-  const sBadge = document.getElementById("stratzBadge");
-  if (state.stratz_needs_verify) {
-    sBadge.textContent = "需验证";
+  const sBadge = document.getElementById("snapshotBadge");
+  const info = state.snapshot_info || null;
+  if (state.snapshot_refreshing) {
+    sBadge.textContent = "同步中…";
     sBadge.className = "badge badge-stratz warn";
-    sBadge.title = "STRATZ 需要完成登录或验证，点击打开窗口";
-  } else if (!state.stratz_active && !state.stratz_ready) {
-    sBadge.textContent = "休眠待机";
-    sBadge.className = "badge badge-stratz";
-    sBadge.title = "不在选人阶段，STRATZ 引擎已释放（0 内存）；点击可手动启动";
-  } else if (state.stratz_logged_in === true) {
-    sBadge.textContent = state.stratz_ready ? "已登录" : "登录中";
+    sBadge.title = "正在检查 GitHub 每日静态快照更新";
+  } else if (info) {
+    sBadge.textContent = `离线 ${info.patch}`;
     sBadge.className = "badge badge-stratz ok";
-    sBadge.title = "STRATZ 登录态已保存，点击可打开窗口";
-  } else if (state.stratz_logged_in === false) {
-    sBadge.textContent = "未登录";
-    sBadge.className = "badge badge-stratz warn";
-    sBadge.title = "点击打开 STRATZ 窗口登录（登录态将持久保存）";
+    const ageTxt = info.age_hours < 24 ? `${info.age_hours}h前` : `${Math.floor(info.age_hours / 24)}天前`;
+    sBadge.title = `静态快照 ${info.patch} · 来源 ${info.source} (${info.origin}) · ${info.sample_matches.toLocaleString()} 场 · ${info.hero_count} 英雄 / ${info.build_count} 出装分位数 · 更新于 ${ageTxt}\n0 爬虫 WebView · 点击检查更新`;
   } else {
-    sBadge.textContent = state.stratz_ready ? "STRATZ ✓" : "加载中";
-    sBadge.className = "badge badge-stratz";
+    sBadge.textContent = "离线 7.42a";
+    sBadge.className = "badge badge-stratz ok";
   }
 
   document.querySelectorAll("#sideSeg button").forEach((b) => {
@@ -1365,14 +1361,16 @@ function renderAll() {
     state.side_pref === "auto" ? `(自动·${allyLabel})` : `(${allyLabel})`;
   document.getElementById("enemySideLabel").textContent = `(${enemyLabel})`;
 
+  const radProb = typeof state.radiant_win_prob === "number" ? Math.round(state.radiant_win_prob * 100) : 50;
+  const direProb = 100 - radProb;
   const rs = typeof state.radiant_score === "number" ? state.radiant_score.toFixed(1) : "0.0";
   const ds = typeof state.dire_score === "number" ? state.dire_score.toFixed(1) : "0.0";
   const aCount = (state.ally_slots || []).filter(Boolean).length;
   const eCount = (state.enemy_slots || []).filter(Boolean).length;
   const phaseTxt = eCount < 2 ? "第1轮·2v2" : eCount < 4 ? "第2轮·4v4" : eCount < 5 ? "第3轮·末手" : (aCount === 5 ? "10人已选齐" : "敌方已选齐");
   document.getElementById("phaseBadge").textContent = phaseTxt;
-  document.getElementById("radScore").textContent = `天辉 ${rs}`;
-  document.getElementById("direScore").textContent = `夜魇 ${ds}`;
+  document.getElementById("radScore").textContent = `天辉 ${radProb}% (${rs})`;
+  document.getElementById("direScore").textContent = `夜魇 ${direProb}% (${ds})`;
 
   const allTenPicked = aCount === 5 && eCount === 5;
   document.getElementById("buildReadyDot").style.display = allTenPicked ? "inline-block" : "none";
@@ -1452,7 +1450,7 @@ function renderBuilds() {
     empty.className = "build-card";
     const identityHint = aCount === 5 && eCount === 5 && !state.my_hero_id
       ? `<strong style="color:var(--amber)">10 人已选齐，但还没识别到你的英雄。</strong><br><span style="color:var(--dim)">请确认上方“我的ID”（例如 WIND），或点击我方英雄后选择“设为我”。</span>`
-      : `选完 10 人后会自动抓取 <strong>D2PT 出装顺序</strong> + <strong>OpenDota 对抗重合实盘</strong>并给出针对性调整。<br><span style="color:var(--dim)">也可先点上方有英雄的位置按钮提前预览。</span>`;
+      : `选完 10 人后将基于 <strong>7.42a 离线静态快照（P25/P50/P75 出装分位数）</strong> 秒算本局最优路线并叠加 OpenDota 实盘参考。<br><span style="color:var(--dim)">也可先点上方有英雄的位置按钮提前预览。</span>`;
     empty.innerHTML = `<div class="picked-note">${identityHint}</div>`;
     pane.appendChild(empty);
     return;
@@ -1465,9 +1463,7 @@ function renderBuilds() {
   if (plan) {
     const pCard = document.createElement("div");
     pCard.className = "plan-card";
-    const statusSub = adv.loading_vs
-      ? "正在融合胜局样本..."
-      : (plan.data_source_note || "本局最高胜率方案");
+    const statusSub = plan.data_source_note || "离线快照 7.42a · 分段分位数";
     pCard.innerHTML = `<div class="build-card-hdr"><span style="color:var(--gold)">★ 本局最高胜率出装（1→6）</span><span class="build-sub">${escapeHtml(statusSub)}</span></div>`;
 
     const metaRow = document.createElement("div");
@@ -1517,12 +1513,13 @@ function renderBuilds() {
             </div>
             <div style="font-size:9px;color:var(--muted);line-height:1.3;margin-top:1px">${escapeHtml(st.reason || "")}</div>
           </div>
-          <span style="font-size:10px;color:var(--cyan);font-weight:700;white-space:nowrap">${escapeHtml(st.target_min)}</span>
+          <div style="text-align:right;white-space:nowrap">
+            <div style="font-size:10px;color:var(--cyan);font-weight:700">${escapeHtml(st.target_min)}</div>
+            ${st.quantile_range ? `<div style="font-size:8px;color:var(--dim)">${escapeHtml(st.quantile_range)}</div>` : ""}
+          </div>
         `;
         pCard.appendChild(row);
       });
-    } else if (adv.loading_d2pt) {
-      pCard.innerHTML += `<div class="picked-note">正在拉取高分胜局数据并合成最优顺位...</div>`;
     }
 
     // Ally Synergy Notes
@@ -1587,7 +1584,7 @@ function renderBuilds() {
 
   const progCard = document.createElement("div");
   progCard.className = "build-card";
-  progCard.innerHTML = `<div class="build-card-hdr"><span>常规核心→后期路线</span><span class="build-sub">${escapeHtml(adv.loading_d2pt ? "D2PT 加载中..." : (d2pt ? `${d2pt.summary || "D2PT"}` : (adv.d2pt_error || "暂无 D2PT 数据")))}</span></div>`;
+  progCard.innerHTML = `<div class="build-card-hdr"><span>常规核心→后期路线</span><span class="build-sub">${escapeHtml(d2pt ? (d2pt.summary || "7.42a 快照") : "暂无快照数据")}</span></div>`;
   if (d2pt && d2pt.progression && d2pt.progression.length > 0) {
     const flow = document.createElement("div");
     flow.className = "prog-flow";
@@ -1611,7 +1608,7 @@ function renderBuilds() {
       const chip = document.createElement("div");
       chip.className = "prog-chip" + (it.is_core ? " core" : "");
       const qty = it.count > 1 ? `×${it.count}` : "";
-      chip.title = `${disp.name}${qty}${it.is_core ? " [CORE]" : " [后期/可选]"} · 均时 ${it.timing}`;
+      chip.title = `${disp.name}${qty}${it.is_core ? " [CORE]" : " [后期/可选]"} · 中位 ${it.timing}${it.time_range ? " (" + it.time_range + ")" : ""}`;
       chip.innerHTML = `<span class="t">${escapeHtml(it.timing || "-")}${escapeHtml(qty)}</span><img src="${disp.icon}" data-fallback="${safeUrl(it.icon_url)}" /><span class="n">${escapeHtml(disp.name)}</span>`;
       flow.appendChild(chip);
     });
@@ -1738,8 +1735,8 @@ function renderBuilds() {
   linkCard.className = "build-card";
   linkCard.innerHTML = `
     <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
-      <button class="mini-btn" id="btnOpenD2pt">打开 D2PT 原页</button>
-      <span class="build-sub">STRATZ 对抗指南:</span>
+      <button class="mini-btn" id="btnOpenD2pt" title="使用系统默认浏览器打开（不占用应用内存）">外部打开 D2PT</button>
+      <span class="build-sub">外部参考指南:</span>
     </div>
     <div class="enemy-chip-row" id="stratzEnemyBtns"></div>
   `;

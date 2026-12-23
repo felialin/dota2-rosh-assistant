@@ -1,0 +1,90 @@
+name: Update 7.42a Meta Snapshot
+
+on:
+  schedule:
+    # Run daily at 04:00 UTC (12:00 CST)
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Lookback window in days (clamped to >= 7.42 release)"
+        required: false
+        default: "7"
+      source:
+        description: "Data source (auto | stratz | opendota)"
+        required: false
+        default: "auto"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run snapshot builder unit tests
+        run: python -m unittest discover -s tools/meta_snapshot -p "test_*.py" -v
+
+      - name: Build 7.42a static meta snapshot (< 2MB)
+        env:
+          STRATZ_API_TOKEN: ${{ secrets.STRATZ_API_TOKEN }}
+          OPENDOTA_API_KEY: ${{ secrets.OPENDOTA_API_KEY }}
+        run: |
+          mkdir -p dist
+          python tools/meta_snapshot/build_snapshot.py \
+            --patch 7.42a \
+            --source "${{ github.event.inputs.source || 'auto' }}" \
+            --brackets "DIVINE,ANCIENT,ALL" \
+            --days "${{ github.event.inputs.days || '7' }}" \
+            --chunk-hours 3 \
+            --out dist/meta_snapshot_7.42a.json \
+            --baseline-pos-rates assets/default_pos_rates.json \
+            --write-gz
+
+      - name: Verify snapshot size (< 2MB) and integrity
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("dist/meta_snapshot_7.42a.json")
+          raw = p.read_bytes()
+          assert len(raw) <= 2 * 1024 * 1024, f"Snapshot too large: {len(raw)} bytes"
+          data = json.loads(raw.decode("utf-8"))
+          assert data["patch"] == "7.42a", f"Unexpected patch: {data['patch']}"
+          assert len(data["hero_ids"]) >= 120
+          assert "DIVINE" in data["brackets"]
+          print(
+              f"OK: patch={data['patch']} source={data['source']} "
+              f"samples={data['sample_matches']} size={len(raw):,} B"
+          )
+          PY
+
+      - name: Publish rolling meta-snapshot-7.42a release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="meta-snapshot-7.42a"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/meta_snapshot_7.42a.json \
+              dist/meta_snapshot_7.42a.json.gz \
+              dist/meta_snapshot_7.42a.json.sha256 \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/meta_snapshot_7.42a.json \
+              dist/meta_snapshot_7.42a.json.gz \
+              dist/meta_snapshot_7.42a.json.sha256 \
+              --title "Dota 2 7.42a Static Meta Snapshot (Daily)" \
+              --notes "Automated daily offline meta snapshot for R.O.S.H. Assistant (7.42a): Bayesian Log-Odds synergy/counter matrices and per-bracket item timing quantiles (< 2MB)."
+          fi

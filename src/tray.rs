@@ -27,7 +27,7 @@ const WM_TRAY_CMD: u32 = WM_APP + 2;
 const TRAY_UID: u32 = 1001;
 
 const MENU_TOGGLE_HUD: usize = 2001;
-const MENU_TOGGLE_STRATZ: usize = 2002;
+const MENU_REFRESH_SNAPSHOT: usize = 2002;
 const MENU_CALIBRATE: usize = 2003;
 const MENU_SCAN_NOW: usize = 2004;
 const MENU_TOGGLE_MON: usize = 2005;
@@ -38,7 +38,7 @@ const MENU_CYCLE_TACTICAL: usize = 2008;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleHud,
-    ToggleStratz,
+    RefreshSnapshot,
     OpenCalibration,
     ScanNow,
     ToggleMonitoring,
@@ -195,8 +195,8 @@ fn show_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(
             menu,
             MF_STRING,
-            MENU_TOGGLE_STRATZ,
-            w!("STRATZ 网页窗口 (F9)"),
+            MENU_REFRESH_SNAPSHOT,
+            w!("更新离线数据快照 (F9)"),
         );
         let _ = AppendMenuW(menu, MF_STRING, MENU_CALIBRATE, w!("框选校准 (F10)"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_SCAN_NOW, w!("立即扫描屏幕 (F11)"));
@@ -309,7 +309,7 @@ unsafe extern "system" fn tray_wnd_proc(
             let id = wparam.0 & 0xFFFF;
             match id {
                 MENU_TOGGLE_HUD => dispatch_action(TrayAction::ToggleHud),
-                MENU_TOGGLE_STRATZ => dispatch_action(TrayAction::ToggleStratz),
+                MENU_REFRESH_SNAPSHOT => dispatch_action(TrayAction::RefreshSnapshot),
                 MENU_CALIBRATE => dispatch_action(TrayAction::OpenCalibration),
                 MENU_SCAN_NOW => dispatch_action(TrayAction::ScanNow),
                 MENU_TOGGLE_MON => dispatch_action(TrayAction::ToggleMonitoring),

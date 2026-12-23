@@ -29,20 +29,17 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check Rust build
-        run: cargo check --locked
+      - name: Check Rust workspace build
+        run: cargo check --workspace --locked
 
       - name: Check Clippy warnings
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
-      - name: Run Rust tests
-        run: cargo test --locked
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
 
-      - name: Check WebView bridge syntax
-        shell: pwsh
-        run: |
-          node --check assets/stratz_bridge.js
-          node --check assets/d2pt_bridge.js
+      - name: Run Replay-in-the-Loop 7.42a CI Gate (rosh-core)
+        run: cargo run --release --locked -p rosh-replay-audit -- ci-gate benchmarks/golden_7.42a.json.gz benchmarks/baseline_7.42a.json
 
       - name: Check embedded HUD script syntax
         shell: pwsh

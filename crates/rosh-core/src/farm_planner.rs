@@ -1,5 +1,11 @@
-//! 1-minute rolling `7.42a` farming route planner with Beam Search (<1ms) and event-driven
-//! route locking.
+//! Short-horizon `7.42a` farming route planner (Exact 1–2 Immediate Steps + Optional Next-Minute Anchor, <0.2ms).
+//!
+//! Because Dota 2 map state shifts rapidly beyond ~15–20 seconds, this planner deliberately
+//! replaces 5-step Beam Search with:
+//! - **Step 1 (0–15s)** & **Step 2 (15–30s)**: globally optimal exact 2-step short-horizon sequence
+//!   respecting corridor path risk, wave consumption decay, ally-core competition, and `:52–:55` stacks.
+//! - **Next-Minute Anchor (optional 1 dashed step)**: macro direction anchor for the next `:00`
+//!   respawn / double-stack clear / timed 7.42a objective (Rune / Lotus / Wisdom).
 //!
 //! Directly consumes:
 //! - `MapGeometry742a` + `FarmNavGraph` (real 7.42a camps, Home Jungle & Flooded evolution,
@@ -7,21 +13,24 @@
 //! - `CampStateTracker` (live camp availability + self-clear observations).
 //! - `LaneWaveForecaster` (fused minimap clash fronts + deterministic 30s wave arrivals).
 //! - `HeroFarmProfile` (7.42a move speed, items, abilities, Ancient readiness, low-HP guard).
-//! - `TacticalEngine` 18-zone HMM `danger_score` and `smoke_risk` (safety-aware routing).
+//! - `TacticalEngine` calibrated spatiotemporal `danger_score` and `smoke_risk`.
 
-use crate::config::{Side, TARGET_DOTA_PATCH};
 use crate::farm_graph::{camp_short_label, dist2d, FarmNavGraph, TpEstimate};
 use crate::farm_state::{CampStateTracker, CampStatus};
-use crate::gsi::SelfLiveHeroState;
 use crate::hero_farm_profile::{FarmRoleStyle, HeroFarmProfile};
 use crate::lane_forecast::{lane_zh_name, LaneSplineSampler, LaneWaveWindow};
 use crate::map_data::{CampTier, MapGeometry742a, TacticalZoneId};
 use crate::tactical_engine::{RiskLevel, ZoneDecisionState};
+use crate::types::{SelfLiveHeroState, Side, TARGET_DOTA_PATCH};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const BEAM_WIDTH: usize = 48;
-const MAX_ROUTE_STEPS: usize = 5;
+/// Maximum immediate short-horizon steps (Step 1: 0–15s, Step 2: 15–30s).
+pub const MAX_IMMEDIATE_STEPS: usize = 2;
+/// Maximum macro next-minute anchor steps (rendered dashed on minimap).
+pub const MAX_ANCHOR_STEPS: usize = 1;
+pub const MAX_ROUTE_STEPS: usize = MAX_IMMEDIATE_STEPS + MAX_ANCHOR_STEPS;
+const IMMEDIATE_HORIZON_SECS: f32 = 34.0;
 const MIN_REPLAN_COOLDOWN_SECS: i32 = 2;
 /// Stable-yet-responsive heading/deviation hold duration (~1.7s, tuned to avoid flicker while
 /// smoothly adapting to player movement intent within 1.5–2.0s).
@@ -123,16 +132,15 @@ struct CandidateNode {
 }
 
 #[derive(Debug, Clone)]
-struct BeamState {
+struct ImmediatePlanState {
     pos: [f32; 2],
     prev_dir: Option<[f32; 2]>,
     prev_leg_dist: f32,
     elapsed: f32,
     score: f32,
-    visited_mask: u64,
     used_camps_this_min: u64,
     stacked_camps_mask: u64,
-    used_waves: [Option<(u8, i32)>; MAX_ROUTE_STEPS],
+    used_waves: [Option<(u8, i32)>; MAX_IMMEDIATE_STEPS],
     last_lane_visit_sec: [f32; 3],
     steps: Vec<FarmRouteStep>,
 }
@@ -610,10 +618,10 @@ impl FarmRoutePlanner {
             }
         };
 
-        // 3. Continuous rolling MPC solve from current hero position (<0.5ms).
+        // 3. Exact Short-Horizon solve (1-2 immediate steps + optional next-minute anchor, <0.2ms).
         //    When no hard trigger fired, compare candidate vs locked route with ~1.7-1.8s
         //    stability hysteresis so routes adapt smoothly to player movement without flickering.
-        let (mut candidate_plan, candidate_score) = self.solve_beam_route(
+        let (mut candidate_plan, candidate_score) = self.solve_short_horizon_route(
             geom,
             ally_side,
             clock_time,
@@ -712,6 +720,12 @@ impl FarmRoutePlanner {
                     }
 
                     if since_replan >= MIN_REPLAN_COOLDOWN_SECS {
+                        let locked_imm = locked.steps.iter().filter(|s| !s.is_next_minute).count();
+                        let cand_imm = candidate_plan
+                            .steps
+                            .iter()
+                            .filter(|s| !s.is_next_minute)
+                            .count();
                         if self.heading_diverge_secs >= HEADING_REPLAN_HOLD_SECS
                             && cand_first.node_key != locked_first.node_key
                         {
@@ -726,10 +740,9 @@ impl FarmRoutePlanner {
                             } else {
                                 "更优路线切换"
                             });
-                        } else if (locked.steps.len() <= 2
-                            && candidate_plan.steps.len() >= locked.steps.len() + 2
-                            && cand_first.node_key == locked_first.node_key)
-                            || (locked.steps.len() <= 1 && candidate_plan.steps.len() >= 2)
+                        } else if locked_imm <= 1
+                            && cand_imm >= 2
+                            && cand_first.node_key == locked_first.node_key
                         {
                             adopt_reason = Some("滚动延伸路线");
                         }
@@ -837,7 +850,7 @@ impl FarmRoutePlanner {
     }
 
     /// Evaluates the residual net utility of continuing `locked` from `self_pos` on the same
-    /// scoring scale as `solve_beam_route`, enabling apples-to-apples MPC hysteresis checks.
+    /// scoring scale as `solve_short_horizon_route`, enabling apples-to-apples MPC hysteresis checks.
     #[allow(clippy::too_many_arguments)]
     fn evaluate_locked_route_residual(
         &self,
@@ -935,7 +948,7 @@ impl FarmRoutePlanner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn solve_beam_route(
+    fn solve_short_horizon_route(
         &self,
         geom: &MapGeometry742a,
         ally_side: Side,
@@ -1655,8 +1668,9 @@ impl FarmRoutePlanner {
         }
 
         // --------------------------------------------------------------------
-        // E. Two-Tier Local-First Beam Search (1800u Core -> 2800u Near -> 3800u Cap)
-        //    Maximizes time-density (GPM) + local continuity instead of jumping far for 5 slots.
+        // E. Exact Short-Horizon Solver: Optimal 1-2 Immediate Steps (0..34s)
+        //    + Optional Single Next-Minute Macro Anchor (dashed `is_next_minute = true`)
+        //    Eliminates wasted steps 3-5 that invalidate whenever Dota 2 map state shifts >15s.
         // --------------------------------------------------------------------
         let has_near_step1 = !in_ally_base
             && !has_core_local_step1
@@ -1677,7 +1691,8 @@ impl FarmRoutePlanner {
                     return false;
                 }
                 let wait = (c.earliest_sec - tr.travel_secs).max(0.0);
-                wait <= 7.5 && (tr.travel_secs + wait + c.clear_secs) <= horizon_secs + 5.0
+                wait <= 7.5
+                    && (tr.travel_secs + wait + c.clear_secs) <= IMMEDIATE_HORIZON_SECS + 6.0
             });
 
         let self_zone = geom.locate_zone(self_pos[0], self_pos[1]);
@@ -1696,441 +1711,530 @@ impl FarmRoutePlanner {
         };
         let max_next_leg_dist = if early_laning { 2300.0 } else { 2650.0 };
         let max_next_leg_secs = if early_laning { 7.5 } else { 9.0 };
-        // Incremental walking friction per second (balanced with `gpm_rate`'s time denominator so
-        // fast late-game farmers still chain adjacent Medium/Small camps smoothly without dropping)
         let walk_cost_per_sec = (8.5 * profile.clear_speed_factor.sqrt()).clamp(7.5, 13.5);
 
-        let mut beam = vec![BeamState {
+        // Helper closure: evaluate transitioning from `st` to candidate `ci` at immediate `depth` (0 or 1).
+        let eval_immediate_step = |st: &ImmediatePlanState,
+                                   depth: usize,
+                                   ci: usize,
+                                   visited_step1: Option<usize>|
+         -> Option<ImmediatePlanState> {
+            let cand = &candidates[ci];
+            if visited_step1 == Some(ci) {
+                return None;
+            }
+            // Immediate steps never consume next-minute anchors unless nothing is available right now
+            // and `:00` respawn is imminent (<= 10s).
+            if cand.is_next_minute
+                && !(depth == 0 && secs_to_respawn <= 10.0 && !has_core_local_step1)
+            {
+                return None;
+            }
+            // TP candidates are only valid on Step 1 (one TP scroll per rotation)
+            if cand.tp_estimate.is_some() && depth > 0 {
+                return None;
+            }
+            if let Some(cidx) = cand.camp_idx {
+                if !cand.is_next_minute
+                    && cidx < 64
+                    && (st.used_camps_this_min & (1u64 << cidx)) != 0
+                {
+                    return None;
+                }
+            }
+            if let Some(wid) = cand.lane_wave_id {
+                if st.used_waves.contains(&Some(wid)) {
+                    return None;
+                }
+            }
+
+            let (
+                travel_secs,
+                via_twin_gate,
+                gate_uvs,
+                via_tp,
+                tp_tower_uv,
+                tp_opp_cost,
+                leg_dist,
+                path_risk,
+            ) = if let Some(tp) = cand.tp_estimate {
+                let post_tp_tr = self
+                    .nav
+                    .estimate_travel(tp.tower_world, cand.world_pos, profile);
+                let pr = estimate_path_risk(
+                    tp.tower_world,
+                    cand.world_pos,
+                    post_tp_tr,
+                    geom,
+                    &danger_of,
+                );
+                (
+                    tp.total_secs,
+                    false,
+                    None,
+                    true,
+                    Some(tp.tower_uv),
+                    tp.opportunity_cost_gold,
+                    dist2d(tp.tower_world, cand.world_pos),
+                    pr,
+                )
+            } else {
+                let travel = self.nav.estimate_travel(st.pos, cand.world_pos, profile);
+                let ld = dist2d(st.pos, cand.world_pos);
+                if travel.via_twin_gate {
+                    if (depth == 0 && has_core_local_step1)
+                        || cand.risk_score >= 0.35
+                        || travel.travel_secs > 14.0
+                    {
+                        return None;
+                    }
+                } else if depth == 0 {
+                    let (eff_max_d, eff_max_s) =
+                        if cand.is_stack_action || cand.kind == FarmStepKind::Objective {
+                            (max_step1_dist.max(2450.0), max_step1_secs.max(8.5))
+                        } else {
+                            (max_step1_dist, max_step1_secs)
+                        };
+                    if ld > eff_max_d || travel.travel_secs > eff_max_s {
+                        return None;
+                    }
+                } else if ld > max_next_leg_dist || travel.travel_secs > max_next_leg_secs {
+                    return None;
+                }
+                let pr = estimate_path_risk(st.pos, cand.world_pos, travel, geom, &danger_of);
+                (
+                    travel.travel_secs,
+                    travel.via_twin_gate,
+                    travel.gate_uvs,
+                    false,
+                    None,
+                    0.0,
+                    ld,
+                    pr,
+                )
+            };
+
+            let raw_arrive = st.elapsed + travel_secs;
+            if raw_arrive > cand.latest_sec {
+                return None;
+            }
+            let wait_secs = (cand.earliest_sec - raw_arrive).max(0.0);
+            let max_wait = if cand.is_next_minute {
+                10.0
+            } else if cand.is_stack_action {
+                6.5
+            } else {
+                7.5
+            };
+            if wait_secs > max_wait {
+                return None;
+            }
+            let start_sec = raw_arrive + wait_secs;
+            if depth == 0 && start_sec > 24.0 && !in_ally_base {
+                return None;
+            }
+            if depth > 0 && start_sec > IMMEDIATE_HORIZON_SECS {
+                return None;
+            }
+
+            if let Some((lane, _)) = cand.lane_wave_id {
+                if start_sec < st.last_lane_visit_sec[lane as usize] + 18.0 {
+                    return None;
+                }
+            }
+
+            let mut step_kind = cand.kind;
+            let mut step_label = cand.label_zh.clone();
+            let mut step_clear = cand.clear_secs;
+            let mut step_gold = cand.expected_gold;
+            let mut step_xp = cand.expected_xp;
+            let mut stack_bonus = 0.0f32;
+            let mut stack_second: Option<u8> = if cand.is_stack_action {
+                cand.pull_second
+            } else {
+                None
+            };
+            let mut did_stack_camp: Option<usize> = if cand.is_stack_action {
+                cand.camp_idx
+            } else {
+                None
+            };
+
+            // Real Dota 2 wave consumption physics
+            if let Some(contact_t) = cand.wave_contact_sec {
+                let decay_secs = (start_sec - contact_t).max(0.0);
+                let grace = if cand.wave_under_tower { 2.0 } else { 4.5 };
+                let eff_decay = (decay_secs - grace).max(0.0);
+                if eff_decay > 0.0 {
+                    let decay_rate = if cand.wave_under_tower { 0.062 } else { 0.034 };
+                    let min_frac = if cand.wave_under_tower { 0.18 } else { 0.25 };
+                    let survival = (1.0 - decay_rate * eff_decay).clamp(min_frac, 1.0);
+                    step_gold *= survival;
+                    step_xp *= survival;
+                }
+            }
+
+            // Zero-wait opportunistic stack conversion when arriving right on `:pull_s`
+            if !cand.is_stack_action && !cand.is_next_minute {
+                if let Some(pull_s) = cand.pull_second {
+                    let arr_sec_of_min =
+                        ((clock_time as f32 + start_sec).round() as i32).rem_euclid(60) as u8;
+                    let time_left_before_00 = secs_to_respawn - start_sec;
+                    if wait_secs <= 0.5
+                        && arr_sec_of_min >= pull_s.saturating_sub(1)
+                        && arr_sec_of_min <= (pull_s + 1).min(56)
+                        && time_left_before_00 < cand.clear_secs + 1.0
+                    {
+                        step_kind = FarmStepKind::StackCamp;
+                        step_label = format!("屯{}(:{pull_s})", cand.label_zh);
+                        step_clear = 3.0;
+                        stack_bonus = 0.45 * cand.expected_gold + 0.16 * cand.expected_xp;
+                        step_gold = cand.expected_gold * 0.45;
+                        step_xp = cand.expected_xp * 0.35;
+                        stack_second = Some(pull_s);
+                        did_stack_camp = cand.camp_idx;
+                    }
+                }
+            }
+
+            let finish_sec = start_sec + step_clear;
+            if finish_sec > IMMEDIATE_HORIZON_SECS + 16.0 && !in_ally_base {
+                return None;
+            }
+
+            let spill_pen = if !cand.is_next_minute
+                && step_kind != FarmStepKind::StackCamp
+                && cand.camp_idx.is_some()
+                && finish_sec > secs_to_respawn + 1.0
+            {
+                32.0
+            } else {
+                0.0
+            };
+
+            let long_walk_pen = if via_tp {
+                0.0
+            } else {
+                (travel_secs - 5.5).max(0.0).powi(2) * 3.0
+            };
+
+            let cur_dir = if !via_twin_gate && !via_tp && leg_dist > 250.0 {
+                Some([
+                    (cand.world_pos[0] - st.pos[0]) / leg_dist,
+                    (cand.world_pos[1] - st.pos[1]) / leg_dist,
+                ])
+            } else {
+                None
+            };
+            let flow_adj = match (st.prev_dir, cur_dir) {
+                (Some(pd), Some(cd)) => {
+                    let dot = pd[0] * cd[0] + pd[1] * cd[1];
+                    if dot > 0.25 {
+                        12.0 * dot
+                    } else if dot < -0.45 && leg_dist > 1400.0 && st.prev_leg_dist > 1200.0 {
+                        -28.0 * (-dot)
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+
+            let skip_camp_pen = if !via_twin_gate && !via_tp && leg_dist > 1300.0 {
+                let skipped = candidates.iter().enumerate().any(|(oi, other)| {
+                    oi != ci
+                        && visited_step1 != Some(oi)
+                        && other.camp_idx.is_some()
+                        && !other.is_next_minute
+                        && !other.is_stack_action
+                        && other.sustainability_penalty < 80.0
+                        && other.risk_score < 0.45
+                        && point_is_on_the_way(st.pos, cand.world_pos, other.world_pos)
+                });
+                if skipped {
+                    56.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let corridor_excess = (path_risk - cand.risk_score).max(0.0);
+            let path_risk_pen = corridor_excess.powf(1.25) * 170.0 + path_risk.powf(1.8) * 55.0;
+
+            let step1_prox_adj = if depth == 0 && !via_tp && !via_twin_gate {
+                if leg_dist <= CORE_LOCAL_STEP1_RADIUS {
+                    ((CORE_LOCAL_STEP1_RADIUS - leg_dist) / CORE_LOCAL_STEP1_RADIUS) * 58.0
+                } else {
+                    -((leg_dist - CORE_LOCAL_STEP1_RADIUS) / 1000.0) * 32.0
+                }
+            } else {
+                0.0
+            };
+            let continuity_bonus = if depth == 0
+                && preferred_step1_key == Some(cand.node_key.as_str())
+                && leg_dist <= 2200.0
+            {
+                16.0
+            } else {
+                0.0
+            };
+
+            let wait_cost = if cand.is_stack_action {
+                wait_secs * 5.0
+            } else {
+                wait_secs * 10.5
+            };
+            let net_val =
+                step_gold + 0.35 * step_xp + cand.strategic_bonus + stack_bonus + flow_adj
+                    - cand.sustainability_penalty
+                    - cand.risk_penalty
+                    - path_risk_pen
+                    - tp_opp_cost
+                    - spill_pen
+                    - skip_camp_pen
+                    - travel_secs * walk_cost_per_sec
+                    - long_walk_pen
+                    - wait_cost;
+            let step_time = (travel_secs + wait_secs + step_clear).max(2.0);
+            let gpm_rate = (net_val / (step_time + 2.5)).clamp(-25.0, 48.0);
+            let discount = 0.87f32.powi(depth as i32);
+            let step_utility =
+                discount * (net_val * 0.72 + gpm_rate * 5.2 + step1_prox_adj + continuity_bonus);
+
+            if step_utility <= 4.0 && depth > 0 {
+                return None;
+            }
+
+            let mut new_steps = st.steps.clone();
+            new_steps.push(FarmRouteStep {
+                step_index: (depth + 1) as u8,
+                kind: step_kind,
+                node_key: cand.node_key.clone(),
+                label_zh: step_label,
+                world_pos: cand.world_pos,
+                uv: cand.uv,
+                zone_id: cand.zone_id,
+                eta_secs: start_sec,
+                clear_secs: step_clear,
+                is_next_minute: cand.is_next_minute,
+                via_twin_gate,
+                twin_gate_uvs: gate_uvs,
+                via_tp,
+                tp_tower_uv,
+                expected_gold: step_gold,
+                expected_xp: step_xp,
+                risk_score: cand.risk_score.max(path_risk),
+                stack_second,
+            });
+
+            let mut used_waves = st.used_waves;
+            let mut lane_visit = st.last_lane_visit_sec;
+            if let Some((lane, spawn_clk)) = cand.lane_wave_id {
+                if let Some(slot) = used_waves.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some((lane, spawn_clk));
+                }
+                lane_visit[lane as usize] = start_sec;
+            }
+            let mut used_camps = st.used_camps_this_min;
+            if let Some(cidx) = cand.camp_idx {
+                if !cand.is_next_minute && cidx < 64 {
+                    used_camps |= 1u64 << cidx;
+                }
+            }
+            let mut stacked_mask = st.stacked_camps_mask;
+            if let Some(scidx) = did_stack_camp {
+                if scidx < 64 {
+                    stacked_mask |= 1u64 << scidx;
+                }
+            }
+
+            Some(ImmediatePlanState {
+                pos: cand.world_pos,
+                prev_dir: cur_dir.or(st.prev_dir),
+                prev_leg_dist: leg_dist,
+                elapsed: finish_sec,
+                score: st.score + step_utility,
+                used_camps_this_min: used_camps,
+                stacked_camps_mask: stacked_mask,
+                used_waves,
+                last_lane_visit_sec: lane_visit,
+                steps: new_steps,
+            })
+        };
+
+        let root_state = ImmediatePlanState {
             pos: self_pos,
             prev_dir: None,
             prev_leg_dist: 0.0,
             elapsed: 0.0,
             score: 0.0,
-            visited_mask: 0,
             used_camps_this_min: 0,
             stacked_camps_mask: 0,
-            used_waves: [None; MAX_ROUTE_STEPS],
+            used_waves: [None; MAX_IMMEDIATE_STEPS],
             last_lane_visit_sec: [-100.0; 3],
             steps: Vec::new(),
-        }];
-        let mut best_overall: Option<(f32, BeamState)> = None;
+        };
 
-        for depth in 0..MAX_ROUTE_STEPS {
-            let mut next_beam: Vec<BeamState> = Vec::with_capacity(BEAM_WIDTH * 4);
-            let discount = 0.87f32.powi(depth as i32);
-
-            for st in &beam {
-                // For Step 2+, stay tightly bead-strung (`<= 2650u`) while adjacent unvisited
-                // nodes remain; once a compact hub (e.g. Triangle) is cleared out, allow a
-                // clean cluster-exit leg up to `3300u` instead of truncating the route at 2 steps.
-                let step_next_leg_cap = if depth == 0 {
-                    (max_next_leg_dist, max_next_leg_secs)
-                } else {
-                    let has_close_next = candidates.iter().enumerate().any(|(oi, other)| {
-                        (st.visited_mask & (1u64 << oi)) == 0
-                            && other.tp_estimate.is_none()
-                            && !other.is_next_minute
-                            && dist2d(st.pos, other.world_pos) <= max_next_leg_dist
-                    });
-                    if has_close_next || early_laning {
-                        (max_next_leg_dist, max_next_leg_secs)
-                    } else {
-                        (3300.0, 11.5)
-                    }
-                };
-                for (ci, cand) in candidates.iter().enumerate() {
-                    let bit = 1u64 << ci;
-                    if (st.visited_mask & bit) != 0 {
-                        continue;
-                    }
-                    // TP candidates are only valid on Step 1 (one TP scroll per rotation)
-                    if cand.tp_estimate.is_some() && depth > 0 {
-                        continue;
-                    }
-                    // Prevent clearing AND stacking (or TP+walk clearing) the same camp in one minute
-                    if let Some(cidx) = cand.camp_idx {
-                        if !cand.is_next_minute
-                            && cidx < 64
-                            && (st.used_camps_this_min & (1u64 << cidx)) != 0
-                        {
+        // Helper: pick the single best Next-Minute Macro Anchor (`is_next_minute = true`) from `st`.
+        // Evaluating this jointly with Step 1-2 closes the `:53 stack -> :00 2-stack clear` loop
+        // while keeping total steps strictly bounded to `<= 2` immediate + `<= 1` dashed anchor.
+        let select_next_minute_anchor = |st: &ImmediatePlanState| -> Option<(f32, FarmRouteStep)> {
+            let has_stack_closure = st.stacked_camps_mask != 0;
+            if st.steps.iter().any(|s| s.is_next_minute) {
+                return None;
+            }
+            if !has_stack_closure && (early_laning || secs_to_respawn > 42.0) {
+                return None;
+            }
+            let mut best_anchor: Option<(f32, FarmRouteStep)> = None;
+            for cand in &candidates {
+                if cand.tp_estimate.is_some() || cand.is_stack_action {
+                    continue;
+                }
+                let is_stacked_target = cand
+                    .camp_idx
+                    .map(|cidx| cidx < 64 && (st.stacked_camps_mask & (1u64 << cidx)) != 0)
+                    .unwrap_or(false);
+                let eligible_anchor = cand.is_next_minute
+                    || (cand.kind == FarmStepKind::Objective
+                        && cand.earliest_sec >= st.elapsed + 3.0)
+                    || (cand.kind == FarmStepKind::LaneWave
+                        && cand.earliest_sec >= (secs_to_respawn - 5.0).max(st.elapsed + 4.0)
+                        && cand
+                            .lane_wave_id
+                            .map(|wid| !st.used_waves.contains(&Some(wid)))
+                            .unwrap_or(true));
+                if !eligible_anchor {
+                    continue;
+                }
+                if st.steps.iter().any(|s| s.node_key == cand.node_key) {
+                    continue;
+                }
+                let travel = self.nav.estimate_travel(st.pos, cand.world_pos, profile);
+                let ld = dist2d(st.pos, cand.world_pos);
+                if !is_stacked_target {
+                    if travel.via_twin_gate {
+                        if cand.risk_score >= 0.35 || travel.travel_secs > 12.0 {
                             continue;
                         }
-                    }
-                    // Never double-count the same spawned wave (e.g. intercept vs clash vs TP)
-                    if let Some(wid) = cand.lane_wave_id {
-                        if st.used_waves.contains(&Some(wid)) {
-                            continue;
-                        }
-                    }
-
-                    let (
-                        travel_secs,
-                        via_twin_gate,
-                        gate_uvs,
-                        via_tp,
-                        tp_tower_uv,
-                        tp_opp_cost,
-                        leg_dist,
-                        path_risk,
-                    ) = if let Some(tp) = cand.tp_estimate {
-                        let post_tp_tr =
-                            self.nav
-                                .estimate_travel(tp.tower_world, cand.world_pos, profile);
-                        let pr = estimate_path_risk(
-                            tp.tower_world,
-                            cand.world_pos,
-                            post_tp_tr,
-                            geom,
-                            &danger_of,
-                        );
-                        (
-                            tp.total_secs,
-                            false,
-                            None,
-                            true,
-                            Some(tp.tower_uv),
-                            tp.opportunity_cost_gold,
-                            dist2d(tp.tower_world, cand.world_pos),
-                            pr,
-                        )
-                    } else {
-                        let travel = self.nav.estimate_travel(st.pos, cand.world_pos, profile);
-                        let ld = dist2d(st.pos, cand.world_pos);
-                        if travel.via_twin_gate {
-                            // Never interrupt live foot-side farm to walk into Twin Gate
-                            if (depth == 0 && has_core_local_step1)
-                                || cand.risk_score >= 0.35
-                                || travel.travel_secs > 14.0
-                            {
-                                continue;
-                            }
-                        } else if depth == 0 {
-                            let (eff_max_d, eff_max_s) =
-                                if cand.is_stack_action || cand.kind == FarmStepKind::Objective {
-                                    (max_step1_dist.max(2450.0), max_step1_secs.max(8.5))
-                                } else {
-                                    (max_step1_dist, max_step1_secs)
-                                };
-                            if ld > eff_max_d || travel.travel_secs > eff_max_s {
-                                continue;
-                            }
-                        } else if ld > step_next_leg_cap.0
-                            || travel.travel_secs > step_next_leg_cap.1
-                        {
-                            continue;
-                        }
-                        let pr =
-                            estimate_path_risk(st.pos, cand.world_pos, travel, geom, &danger_of);
-                        (
-                            travel.travel_secs,
-                            travel.via_twin_gate,
-                            travel.gate_uvs,
-                            false,
-                            None,
-                            0.0,
-                            ld,
-                            pr,
-                        )
-                    };
-
-                    let raw_arrive = st.elapsed + travel_secs;
-                    if raw_arrive > cand.latest_sec {
+                    } else if ld > 3400.0 || travel.travel_secs > 12.0 {
                         continue;
                     }
-                    let wait_secs = (cand.earliest_sec - raw_arrive).max(0.0);
-                    let max_wait = if cand.is_next_minute {
-                        10.0
-                    } else if cand.is_stack_action {
-                        6.5
-                    } else {
-                        7.5
-                    };
-                    if wait_secs > max_wait {
-                        continue;
-                    }
-                    let start_sec = raw_arrive + wait_secs;
+                }
+                let path_risk =
+                    estimate_path_risk(st.pos, cand.world_pos, travel, geom, &danger_of);
+                if path_risk >= max_allowed_danger {
+                    continue;
+                }
+                let raw_arrive = st.elapsed + travel.travel_secs;
+                let wait_secs = (cand.earliest_sec - raw_arrive).max(0.0);
+                if wait_secs > 22.0 && !is_stacked_target {
+                    continue;
+                }
+                let start_sec = raw_arrive + wait_secs;
+                if start_sec > horizon_secs + 5.0 {
+                    continue;
+                }
 
-                    // Real lane waves on the same lane are 30s apart: never double-count the same
-                    // lane wave back-to-back within 18 seconds.
-                    if let Some((lane, _)) = cand.lane_wave_id {
-                        if start_sec < st.last_lane_visit_sec[lane as usize] + 18.0 {
-                            continue;
-                        }
-                    }
+                let mut step_gold = cand.expected_gold;
+                let mut step_xp = cand.expected_xp;
+                let mut step_clear = cand.clear_secs;
+                let mut step_label = cand.label_zh.clone();
+                let mut stack_bonus = 0.0f32;
+                if is_stacked_target && cand.is_next_minute {
+                    step_gold *= 1.90;
+                    step_xp *= 1.90;
+                    step_clear *= 1.40;
+                    step_label = format!("2层{}", cand.label_zh);
+                    stack_bonus = 96.0;
+                }
 
-                    let mut step_kind = cand.kind;
-                    let mut step_label = cand.label_zh.clone();
-                    let mut step_clear = cand.clear_secs;
-                    let mut step_gold = cand.expected_gold;
-                    let mut step_xp = cand.expected_xp;
-                    let mut stack_bonus = 0.0f32;
-                    let mut stack_second: Option<u8> = if cand.is_stack_action {
-                        cand.pull_second
-                    } else {
-                        None
-                    };
-                    let mut did_stack_camp: Option<usize> = if cand.is_stack_action {
-                        cand.camp_idx
-                    } else {
-                        None
-                    };
+                let corridor_excess = (path_risk - cand.risk_score).max(0.0);
+                let path_risk_pen = corridor_excess.powf(1.25) * 170.0 + path_risk.powf(1.8) * 55.0;
+                let anchor_val = step_gold + 0.35 * step_xp + cand.strategic_bonus + stack_bonus
+                    - cand.sustainability_penalty
+                    - cand.risk_penalty
+                    - path_risk_pen
+                    - travel.travel_secs * walk_cost_per_sec
+                    - wait_secs * 3.5;
 
-                    // Real Dota 2 wave consumption physics:
-                    // - Against allied creeps in lane: ~4.5s before first 550 HP melee creep dies,
-                    //   then ~3.4%/s loss (~28s full wave burn).
-                    // - Against a surviving allied tower: ~2.0s grace, then ~6.2%/s fast tower burn.
-                    // Neutral camps do not decay until `:00`, so pure expected-return maximization
-                    // naturally secures decaying waves first and intercepts marching waves early!
-                    if let Some(contact_t) = cand.wave_contact_sec {
-                        let decay_secs = (start_sec - contact_t).max(0.0);
-                        let grace = if cand.wave_under_tower { 2.0 } else { 4.5 };
-                        let eff_decay = (decay_secs - grace).max(0.0);
-                        if eff_decay > 0.0 {
-                            let decay_rate = if cand.wave_under_tower { 0.062 } else { 0.034 };
-                            let min_frac = if cand.wave_under_tower { 0.18 } else { 0.25 };
-                            let survival = (1.0 - decay_rate * eff_decay).clamp(min_frac, 1.0);
-                            step_gold *= survival;
-                            step_xp *= survival;
-                        }
-                    }
-
-                    // Close the "stack at :53 -> clear 2-stack at :00" payoff loop inside the beam!
-                    if cand.is_next_minute {
-                        if let Some(cidx) = cand.camp_idx {
-                            if cidx < 64 && (st.stacked_camps_mask & (1u64 << cidx)) != 0 {
-                                step_gold *= 1.90;
-                                step_xp *= 1.90;
-                                step_clear *= 1.40;
-                                step_label = format!("2层{}", cand.label_zh);
-                                stack_bonus += 28.0;
-                            }
-                        }
-                    }
-
-                    // Zero-wait opportunistic stack conversion ONLY when naturally arriving right
-                    // on `:pull_s` (`-1..+1s`) with too little time left to finish clearing.
-                    if !cand.is_stack_action && !cand.is_next_minute {
-                        if let Some(pull_s) = cand.pull_second {
-                            let arr_sec_of_min = ((clock_time as f32 + start_sec).round() as i32)
-                                .rem_euclid(60)
-                                as u8;
-                            let time_left_before_00 = secs_to_respawn - start_sec;
-                            if wait_secs <= 0.5
-                                && arr_sec_of_min >= pull_s.saturating_sub(1)
-                                && arr_sec_of_min <= (pull_s + 1).min(56)
-                                && time_left_before_00 < cand.clear_secs + 1.0
-                            {
-                                step_kind = FarmStepKind::StackCamp;
-                                step_label = format!("屯{}(:{pull_s})", cand.label_zh);
-                                step_clear = 3.0;
-                                stack_bonus = 0.45 * cand.expected_gold + 0.16 * cand.expected_xp;
-                                step_gold = cand.expected_gold * 0.45;
-                                step_xp = cand.expected_xp * 0.35;
-                                stack_second = Some(pull_s);
-                                did_stack_camp = cand.camp_idx;
-                            }
-                        }
-                    }
-
-                    let finish_sec = start_sec + step_clear;
-                    if finish_sec > horizon_secs + 5.0 {
-                        continue;
-                    }
-
-                    // For current-minute non-stack camp clears, prefer finishing before `:00`
-                    let spill_pen = if !cand.is_next_minute
-                        && step_kind != FarmStepKind::StackCamp
-                        && cand.camp_idx.is_some()
-                        && finish_sec > secs_to_respawn + 1.0
-                    {
-                        32.0
-                    } else {
-                        0.0
-                    };
-
-                    // Non-linear penalty for long walks (> 5.5s) so adjacent camps are swept smoothly
-                    let long_walk_pen = if via_tp {
-                        0.0
-                    } else {
-                        (travel_secs - 5.5).max(0.0).powi(2) * 3.0
-                    };
-
-                    // Path continuity / anti-zigzag flow bonus or backtrack penalty
-                    let cur_dir = if !via_twin_gate && !via_tp && leg_dist > 250.0 {
-                        Some([
-                            (cand.world_pos[0] - st.pos[0]) / leg_dist,
-                            (cand.world_pos[1] - st.pos[1]) / leg_dist,
-                        ])
-                    } else {
-                        None
-                    };
-                    let flow_adj = match (st.prev_dir, cur_dir) {
-                        (Some(pd), Some(cd)) => {
-                            let dot = pd[0] * cd[0] + pd[1] * cd[1];
-                            if dot > 0.25 {
-                                12.0 * dot
-                            } else if dot < -0.45 && leg_dist > 1400.0 && st.prev_leg_dist > 1200.0
-                            {
-                                -28.0 * (-dot)
-                            } else {
-                                0.0
-                            }
-                        }
-                        _ => 0.0,
-                    };
-
-                    // Penalize walking straight past an unvisited alive, safe, affordable camp
-                    let skip_camp_pen =
-                        if depth <= 2 && !via_twin_gate && !via_tp && leg_dist > 1300.0 {
-                            let skipped = candidates.iter().enumerate().any(|(oi, other)| {
-                                oi != ci
-                                    && (st.visited_mask & (1u64 << oi)) == 0
-                                    && other.camp_idx.is_some()
-                                    && !other.is_next_minute
-                                    && !other.is_stack_action
-                                    && other.sustainability_penalty < 80.0
-                                    && other.risk_score < 0.45
-                                    && point_is_on_the_way(st.pos, cand.world_pos, other.world_pos)
-                            });
-                            if skipped {
-                                56.0
-                            } else {
-                                0.0
-                            }
-                        } else {
-                            0.0
-                        };
-
-                    let corridor_excess = (path_risk - cand.risk_score).max(0.0);
-                    let path_risk_pen =
-                        corridor_excess.powf(1.25) * 170.0 + path_risk.powf(1.8) * 55.0;
-
-                    let step1_prox_adj = if depth == 0 && !via_tp && !via_twin_gate {
-                        if leg_dist <= CORE_LOCAL_STEP1_RADIUS {
-                            ((CORE_LOCAL_STEP1_RADIUS - leg_dist) / CORE_LOCAL_STEP1_RADIUS) * 58.0
-                        } else {
-                            -((leg_dist - CORE_LOCAL_STEP1_RADIUS) / 1000.0) * 32.0
-                        }
-                    } else {
-                        0.0
-                    };
-                    let continuity_bonus = if depth == 0
-                        && preferred_step1_key == Some(cand.node_key.as_str())
-                        && leg_dist <= 2200.0
-                    {
-                        16.0
-                    } else {
-                        0.0
-                    };
-
-                    let wait_cost = if cand.is_stack_action {
-                        wait_secs * 5.0
-                    } else {
-                        wait_secs * 10.5
-                    };
-                    let net_val =
-                        step_gold + 0.35 * step_xp + cand.strategic_bonus + stack_bonus + flow_adj
-                            - cand.sustainability_penalty
-                            - cand.risk_penalty
-                            - path_risk_pen
-                            - tp_opp_cost
-                            - spill_pen
-                            - skip_camp_pen
-                            - travel_secs * walk_cost_per_sec
-                            - long_walk_pen
-                            - wait_cost;
-                    let step_time = (travel_secs + wait_secs + step_clear).max(2.0);
-                    let gpm_rate = (net_val / (step_time + 2.5)).clamp(-25.0, 48.0);
-                    let step_utility = discount
-                        * (net_val * 0.72 + gpm_rate * 5.2 + step1_prox_adj + continuity_bonus);
-
-                    if step_utility <= 4.0 && depth > 0 {
-                        continue;
-                    }
-
-                    let mut new_steps = st.steps.clone();
-                    new_steps.push(FarmRouteStep {
-                        step_index: (depth + 1) as u8,
-                        kind: step_kind,
-                        node_key: cand.node_key.clone(),
-                        label_zh: step_label,
-                        world_pos: cand.world_pos,
-                        uv: cand.uv,
-                        zone_id: cand.zone_id,
-                        eta_secs: start_sec,
-                        clear_secs: step_clear,
-                        is_next_minute: cand.is_next_minute,
-                        via_twin_gate,
-                        twin_gate_uvs: gate_uvs,
-                        via_tp,
-                        tp_tower_uv,
-                        expected_gold: step_gold,
-                        expected_xp: step_xp,
-                        risk_score: cand.risk_score.max(path_risk),
-                        stack_second,
-                    });
-
-                    let mut used_waves = st.used_waves;
-                    let mut lane_visit = st.last_lane_visit_sec;
-                    if let Some((lane, spawn_clk)) = cand.lane_wave_id {
-                        if let Some(slot) = used_waves.iter_mut().find(|s| s.is_none()) {
-                            *slot = Some((lane, spawn_clk));
-                        }
-                        lane_visit[lane as usize] = start_sec;
-                    }
-                    let mut used_camps = st.used_camps_this_min;
-                    if let Some(cidx) = cand.camp_idx {
-                        if !cand.is_next_minute && cidx < 64 {
-                            used_camps |= 1u64 << cidx;
-                        }
-                    }
-                    let mut stacked_mask = st.stacked_camps_mask;
-                    if let Some(scidx) = did_stack_camp {
-                        if scidx < 64 {
-                            stacked_mask |= 1u64 << scidx;
-                        }
-                    }
-
-                    let child = BeamState {
-                        pos: cand.world_pos,
-                        prev_dir: cur_dir.or(st.prev_dir),
-                        prev_leg_dist: leg_dist,
-                        elapsed: finish_sec,
-                        score: st.score + step_utility,
-                        visited_mask: st.visited_mask | bit,
-                        used_camps_this_min: used_camps,
-                        stacked_camps_mask: stacked_mask,
-                        used_waves,
-                        last_lane_visit_sec: lane_visit,
-                        steps: new_steps,
-                    };
-
-                    // Modest tie-breaker favoring ending near a safe camp-dense hub on ally half
-                    let end_pot = end_position_potential(
-                        child.pos,
-                        geom,
-                        ally_side,
-                        &danger_of,
-                        max_allowed_danger,
-                    );
-                    let total_sc = child.score + end_pot;
-                    if best_overall
-                        .as_ref()
-                        .map(|(best_sc, _)| total_sc > *best_sc)
-                        .unwrap_or(true)
-                    {
-                        best_overall = Some((total_sc, child.clone()));
-                    }
-                    next_beam.push(child);
+                if anchor_val <= 20.0 && !is_stacked_target {
+                    continue;
+                }
+                if best_anchor
+                    .as_ref()
+                    .map(|(sc, _)| anchor_val > *sc)
+                    .unwrap_or(true)
+                {
+                    best_anchor = Some((
+                        anchor_val,
+                        FarmRouteStep {
+                            step_index: (st.steps.len() + 1) as u8,
+                            kind: cand.kind,
+                            node_key: cand.node_key.clone(),
+                            label_zh: step_label,
+                            world_pos: cand.world_pos,
+                            uv: cand.uv,
+                            zone_id: cand.zone_id,
+                            eta_secs: start_sec,
+                            clear_secs: step_clear,
+                            is_next_minute: true,
+                            via_twin_gate: travel.via_twin_gate,
+                            twin_gate_uvs: travel.gate_uvs,
+                            via_tp: false,
+                            tp_tower_uv: None,
+                            expected_gold: step_gold,
+                            expected_xp: step_xp,
+                            risk_score: cand.risk_score.max(path_risk),
+                            stack_second: None,
+                        },
+                    ));
                 }
             }
+            best_anchor
+        };
 
-            if next_beam.is_empty() {
-                break;
+        // Exact global optimization over all 1-step and 2-step immediate plans + optional anchor
+        let mut best_overall: Option<(f32, ImmediatePlanState)> = None;
+        let mut consider_plan = |mut st: ImmediatePlanState| {
+            let end_pot =
+                end_position_potential(st.pos, geom, ally_side, &danger_of, max_allowed_danger);
+            let mut total_sc = st.score + end_pot;
+            if let Some((anchor_val, anchor_step)) = select_next_minute_anchor(&st) {
+                let anchor_weight = if st.stacked_camps_mask != 0 {
+                    0.62
+                } else {
+                    0.34
+                };
+                total_sc += anchor_weight * anchor_val;
+                st.steps.push(anchor_step);
             }
-            next_beam.sort_by(|a, b| b.score.total_cmp(&a.score));
-            next_beam.truncate(BEAM_WIDTH);
-            beam = next_beam;
+            if best_overall
+                .as_ref()
+                .map(|(best_sc, _)| total_sc > *best_sc)
+                .unwrap_or(true)
+            {
+                best_overall = Some((total_sc, st));
+            }
+        };
+
+        for ci in 0..candidates.len() {
+            let Some(st1) = eval_immediate_step(&root_state, 0, ci, None) else {
+                continue;
+            };
+            consider_plan(st1.clone());
+            // Only chain Step 2 when Step 1 is not already a next-minute anchor
+            if st1.steps[0].is_next_minute {
+                continue;
+            }
+            for cj in 0..candidates.len() {
+                let Some(st2) = eval_immediate_step(&st1, 1, cj, Some(ci)) else {
+                    continue;
+                };
+                consider_plan(st2);
+            }
         }
 
         // Bounded Step-1 fallback: emit the nearest reachable safe candidate (capped at 3800u
@@ -2671,12 +2775,22 @@ fn format_route_summary(secs_left: u8, total_gold: u32, steps: &[FarmRouteStep])
     if steps.is_empty() {
         return format!("剩{secs_left}s · 暂避风头/等下波刷新");
     }
-    let chain: String = steps
+    let imm: Vec<&str> = steps
         .iter()
-        .take(3)
+        .filter(|s| !s.is_next_minute)
+        .take(MAX_IMMEDIATE_STEPS)
         .map(|s| s.label_zh.as_str())
-        .collect::<Vec<_>>()
-        .join("→");
+        .collect();
+    let anchor = steps
+        .iter()
+        .find(|s| s.is_next_minute)
+        .map(|s| s.label_zh.as_str());
+    let chain = match (imm.is_empty(), anchor) {
+        (false, Some(anc)) => format!("{} ⇢ {anc}", imm.join("→")),
+        (false, None) => imm.join("→"),
+        (true, Some(anc)) => format!("⇢ {anc}"),
+        (true, None) => String::new(),
+    };
     format!("剩{secs_left}s +{total_gold}g · {chain}")
 }
 
@@ -2688,6 +2802,17 @@ mod tests {
         MAP_GEOMETRY_SCHEMA_VERSION,
     };
     use std::collections::{HashMap, VecDeque};
+
+    fn load_local_cached_742a_geom() -> MapGeometry742a {
+        let local_app = std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA env");
+        let path = std::path::PathBuf::from(local_app)
+            .join("dota2rosh")
+            .join("dota2-rosh-assistant")
+            .join("data")
+            .join("cache")
+            .join("map_geometry_7.42a.json");
+        MapGeometry742a::load_from_file(&path).expect("load cached real 7.42a map")
+    }
 
     fn build_planner_test_geom() -> MapGeometry742a {
         let overview = MapOverviewBounds {
@@ -4087,22 +4212,105 @@ mod tests {
     }
 
     #[test]
+    fn short_horizon_caps_at_two_immediate_steps_plus_one_next_minute_anchor() {
+        let geom = build_planner_test_geom();
+        let mut planner = FarmRoutePlanner::new(&geom);
+        let tracker = CampStateTracker::new(geom.camps.len(), 925);
+        let zstates = zone_states_with_danger(&[]);
+        let self_hero = SelfLiveHeroState {
+            level: 16,
+            alive: true,
+            has_pos: true,
+            xpos: -1200.0,
+            ypos: -4100.0,
+            health_percent: 98,
+            mana_percent: 95,
+            inventory_slugs: vec![
+                "power_treads".to_string(),
+                "bfury".to_string(),
+                "manta".to_string(),
+            ],
+            ..Default::default()
+        };
+        let profile = HeroFarmProfile::build(Some(1), &geom, &self_hero, &VecDeque::new());
+        let bot_wave = LaneWaveWindow {
+            lane: 2,
+            wave_spawn_clock: 900,
+            world_pos: [400.0, -5800.0],
+            uv: geom.overview.world_to_uv(400.0, -5800.0),
+            zone_id: TacticalZoneId::RadiantMainJungle,
+            earliest_arrive_sec: 0.0,
+            latest_arrive_sec: 20.0,
+            is_upcoming: false,
+            is_flagbearer: true,
+            threatens_ally_tower: false,
+            marching_cur_progress: None,
+            marching_stop_progress: None,
+            expected_gold: 225.0,
+            expected_xp: 297.0,
+        };
+
+        let plan = planner
+            .update(
+                &geom,
+                Side::Radiant,
+                925, // :25 -> 35s left in minute -> next-minute anchor eligible
+                false,
+                &self_hero,
+                &profile,
+                &tracker,
+                &[],
+                &[bot_wave],
+                &zstates,
+                RiskLevel::Safe,
+            )
+            .expect("short-horizon plan");
+
+        let imm_count = plan.steps.iter().filter(|s| !s.is_next_minute).count();
+        let anchor_count = plan.steps.iter().filter(|s| s.is_next_minute).count();
+        assert!(
+            plan.steps.len() <= MAX_ROUTE_STEPS,
+            "short-horizon plan must never exceed 3 total steps (got {})",
+            plan.steps.len()
+        );
+        assert!(
+            (1..=MAX_IMMEDIATE_STEPS).contains(&imm_count),
+            "expected 1..=2 immediate steps, got {imm_count}"
+        );
+        assert!(
+            anchor_count <= MAX_ANCHOR_STEPS,
+            "expected at most 1 next-minute anchor, got {anchor_count}"
+        );
+        if anchor_count == 1 {
+            assert!(
+                plan.steps.last().is_some_and(|s| s.is_next_minute),
+                "next-minute anchor must always be the final dashed step"
+            );
+            assert!(
+                plan.summary_short.contains('⇢'),
+                "summary must visually distinguish the dashed next-minute anchor: {}",
+                plan.summary_short
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "runs 1-minute rolling planner against real locally extracted 7.42a map geometry"]
     fn plans_sub_millisecond_route_on_real_local_742a_map() {
-        let geom = MapGeometry742a::load_or_extract(false).expect("load real 7.42a map");
+        let geom = load_local_cached_742a_geom();
         let towers = HashMap::new();
         let fronts = [
-            crate::minimap_tracker::CreepFrontState {
+            crate::vision::CreepFrontState {
                 lane: 0,
                 progress_rad_to_dire: Some(0.46),
                 ..Default::default()
             },
-            crate::minimap_tracker::CreepFrontState {
+            crate::vision::CreepFrontState {
                 lane: 1,
                 progress_rad_to_dire: Some(0.50),
                 ..Default::default()
             },
-            crate::minimap_tracker::CreepFrontState {
+            crate::vision::CreepFrontState {
                 lane: 2,
                 progress_rad_to_dire: Some(0.40),
                 velocity_progress_per_sec: -0.001,
@@ -4240,7 +4448,7 @@ mod tests {
     #[test]
     #[ignore = "benchmarks FarmRoutePlanner against verified 7.42a pro replays in data/replay_audit"]
     fn benchmark_planner_against_verified_742a_pro_replays() {
-        let geom = MapGeometry742a::load_or_extract(false).expect("load real 7.42a map");
+        let geom = load_local_cached_742a_geom();
         let replay_dir = std::path::Path::new("data/replay_audit");
         // Curated verified 7.42a (build >= 7045) pro Pos 1 & Pos 2 cores
         let cases: &[(&str, &str, u32, FarmRoleStyle, [f32; 5])] = &[

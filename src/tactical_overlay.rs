@@ -1,18 +1,18 @@
-//! Pure native Win32 per-pixel alpha (`UpdateLayeredWindow` + GDI+) tactical minimap overlay.
+//! Hardware-composited Direct2D 1.1 + DirectComposition + DirectWrite tactical minimap overlay.
 //!
-//! Why native `UpdateLayeredWindow` instead of a transparent WebView2 window?
-//! 1. **100% guaranteed per-pixel transparency** on every Windows 10/11 build & GPU driver
-//!    (`A = 0` pixels over the minimap are mathematically invisible; zero white-box / white-flash /
-//!    `DwmEnableBlurBehindWindow` + `WS_EX_LAYERED` conflicts; zero 9px shadow frame offset).
-//! 2. **Zero Chromium/WebView2 memory overhead during gameplay** (~1.5 MB DIB vs ~300 MB WebView2).
-//! 3. **Exact 1:1 physical pixel alignment** with Dota 2's minimap + docked micro intel strip
-//!    immediately above the minimap's top outer edge.
-//! 4. **Native click-through**: `WS_EX_LAYERED | WS_EX_TRANSPARENT` when locked (default); when
-//!    unlocked (`Ctrl+F6`), `WM_NCHITTEST` still returns `HTTRANSPARENT` over the entire minimap
-//!    area so pings/TPs never get intercepted while the top strip cards & quick-item bar are clickable,
-//!    and `WS_EX_NOACTIVATE` + `MA_NOACTIVATE` ensures Dota 2 never loses keyboard focus.
-//! 5. **Zero CV feedback loop**: `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` hides the
-//!    overlay completely from GDI `BitBlt` captures.
+//! Architecture & UX highlights (visual-only, zero audio):
+//! 1. **Zero CPU rasterization & zero `UpdateLayeredWindow` DWM stall**: renders directly on the GPU
+//!    into a premultiplied-alpha DXGI Flip-Sequential swapchain (`DXGI_ALPHA_MODE_PREMULTIPLIED`)
+//!    bound to a `WS_EX_NOREDIRECTIONBITMAP` popup window via `IDCompositionDevice`.
+//! 2. **Crisp 2K/4K HiDPI DirectWrite typography & GPU anti-aliasing**: razor-sharp step badges,
+//!    dashed trajectories, and radial-gradient beacons with zero ClearType alpha-fringing.
+//! 3. **Quiet safe-state visual de-noising**: near-transparent when safe; highlights ONLY
+//!    Short-Horizon **Step 1** (silent radial breathing beacon + bold cased arrow + micro-action),
+//!    **Step 2** (clean follow-up), **Next-Minute Anchor** (hollow dashed diamond `⇢`), and
+//!    calibrated high-confidence danger zones.
+//! 4. **Zero CV feedback loop & native click-through**: `WDA_EXCLUDEFROMCAPTURE` excludes the
+//!    overlay from screen capture, while `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` + `WM_NCHITTEST`
+//!    keep the minimap 100% pass-through without ever stealing Dota 2 focus.
 
 use crate::capture;
 use crate::config::{AppConfig, TacticalHudMode};
@@ -21,49 +21,65 @@ use crate::map_data::MapOverviewBounds;
 use crate::tactical_engine::{RiskLevel, TacticalSnapshotPayload, ZoneDecisionState};
 use crate::vpk;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, ScreenToClient,
-    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS, HGDIOBJ,
+use std::time::Instant;
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
-use windows::Win32::Graphics::GdiPlus::{
-    FillModeAlternate, FontStyleBold, FontStyleRegular, GdipAddPathArc, GdipAddPathLine,
-    GdipAddPathString, GdipClosePathFigure, GdipCreateBitmapFromScan0, GdipCreateFont,
-    GdipCreateFontFamilyFromName, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill,
-    GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily,
-    GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDeleteStringFormat, GdipDisposeImage,
-    GdipDrawEllipse, GdipDrawImageRect, GdipDrawLine, GdipDrawPath, GdipDrawString,
-    GdipFillEllipse, GdipFillPath, GdipGetImageGraphicsContext, GdipGraphicsClear,
-    GdipSetInterpolationMode, GdipSetPenDashArray, GdipSetPenLineJoin, GdipSetPixelOffsetMode,
-    GdipSetSmoothingMode, GdipSetStringFormatAlign, GdipSetStringFormatFlags,
-    GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming, GdipSetTextRenderingHint,
-    GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics,
-    GpImage, GpPath, GpPen, GpSolidFill, GpStringFormat, InterpolationModeHighQualityBicubic,
-    LineJoinRound, PixelFormatAlpha, PixelFormatGDI, PixelFormatPAlpha, PixelOffsetModeHighQuality,
-    RectF, SmoothingModeAntiAlias, Status, StringAlignmentCenter, StringAlignmentFar,
-    StringAlignmentNear, StringFormatFlagsNoWrap, StringTrimmingEllipsisCharacter,
-    TextRenderingHintAntiAliasGridFit, UnitPixel,
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+    D2D1_CAP_STYLE_ROUND, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT, D2D1_COLOR_SPACE_SRGB,
+    D2D1_DASH_STYLE_CUSTOM, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowLongW,
     RegisterClassExW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-    ShowWindow, UpdateLayeredWindow, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HICON, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    ShowWindow, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
+use windows_numerics::Vector2;
 
-/// `PixelFormat32bppPARGB` from `gdipluspixelformats.h` (premultiplied 32-bit BGRA for `ULW_ALPHA`).
-const PIXEL_FORMAT_32BPP_PARGB: i32 =
-    (11 | (32 << 8) | PixelFormatAlpha | PixelFormatPAlpha | PixelFormatGDI) as i32;
-
-const OVERLAY_CLASS_NAME: PCWSTR = w!("ROSH_TacticalOverlay_742a");
+const OVERLAY_CLASS_NAME: PCWSTR = w!("ROSH_TacticalOverlay_D2D_742a");
 
 const QUICK_ITEMS: &[(&str, &str)] = &[
     ("blink", "跳刀"),
@@ -161,27 +177,6 @@ impl OverlayLayout {
     }
 }
 
-fn ensure_gdiplus_started() -> bool {
-    static TOKEN: OnceLock<Option<usize>> = OnceLock::new();
-    TOKEN
-        .get_or_init(|| unsafe {
-            let mut token = 0usize;
-            let input = GdiplusStartupInput {
-                GdiplusVersion: 1,
-                DebugEventCallback: 0,
-                SuppressBackgroundThread: false.into(),
-                SuppressExternalCodecs: false.into(),
-            };
-            let status = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
-            if status == Status(0) {
-                Some(token)
-            } else {
-                None
-            }
-        })
-        .is_some()
-}
-
 fn ensure_window_class_registered() {
     static REGISTERED: OnceLock<()> = OnceLock::new();
     REGISTERED.get_or_init(|| unsafe {
@@ -199,18 +194,21 @@ fn ensure_window_class_registered() {
     });
 }
 
+// ============================================================================
+// CPU Pre-Converted Premultiplied BGRA Hero Icons -> GPU VRAM Bitmaps
+// ============================================================================
+
 /// Pre-converted premultiplied BGRA hero minimap icon (32x32 + 36x36 softly blurred ghost).
 struct CachedHeroIcon {
-    w: i32,
-    h: i32,
+    w: u32,
+    h: u32,
     alive_pargb: Vec<u8>,
     dead_pargb: Vec<u8>,
-    ghost_w: i32,
-    ghost_h: i32,
+    ghost_w: u32,
+    ghost_h: u32,
     ghost_pargb: Vec<u8>,
 }
 
-/// Applies one separable 3-tap `[1, 2, 1] / 4` Gaussian blur pass over premultiplied `[r, g, b, a]`.
 fn blur_premul_rgba_pass(src: &[[f32; 4]], w: usize, h: usize) -> Vec<[f32; 4]> {
     let mut tmp = vec![[0.0f32; 4]; w * h];
     for y in 0..h {
@@ -251,9 +249,9 @@ fn blur_premul_rgba_pass(src: &[[f32; 4]], w: usize, h: usize) -> Vec<[f32; 4]> 
 
 impl CachedHeroIcon {
     fn from_rgba_image(img: &image::RgbaImage) -> Option<Self> {
-        let w = img.width() as i32;
-        let h = img.height() as i32;
-        if w <= 0 || h <= 0 {
+        let w = img.width();
+        let h = img.height();
+        if w == 0 || h == 0 {
             return None;
         }
         let raw = img.as_raw();
@@ -262,13 +260,11 @@ impl CachedHeroIcon {
         for (i, &[r, g, b, a]) in raw.as_chunks::<4>().0.iter().enumerate() {
             let (r, g, b, a) = (r as u32, g as u32, b as u32, a as u32);
             let off = i * 4;
-            // Premultiplied BGRA for PixelFormat32bppPARGB
             alive_pargb[off] = ((b * a + 127) / 255) as u8;
             alive_pargb[off + 1] = ((g * a + 127) / 255) as u8;
             alive_pargb[off + 2] = ((r * a + 127) / 255) as u8;
             alive_pargb[off + 3] = a as u8;
 
-            // Dead variant: desaturated grayscale + 52% alpha
             let luma = ((299 * r + 587 * g + 114 * b) / 1000).min(255);
             let da = (a * 133 + 127) / 255;
             let dl = ((luma * da + 127) / 255) as u8;
@@ -278,10 +274,6 @@ impl CachedHeroIcon {
             dead_pargb[off + 3] = da as u8;
         }
 
-        // Ghost variant ("虚化" last-seen minimap avatar):
-        // 2px transparent pad -> 2-pass soft Gaussian blur -> partial desaturation + subtle fog
-        // tint + semi-transparent alpha so it clearly reads as a vanished phantom rather than a
-        // live Dota 2 minimap hero icon.
         const PAD: usize = 2;
         let gw = w as usize + PAD * 2;
         let gh = h as usize + PAD * 2;
@@ -317,13 +309,11 @@ impl CachedHeroIcon {
                 let ug = (pg * inv_a).clamp(0.0, 255.0);
                 let ub = (pb * inv_a).clamp(0.0, 255.0);
 
-                // Partial desaturation (50% color + 50% luma) + subtle ethereal mist veil
                 let luma = 0.299 * ur + 0.587 * ug + 0.114 * ub;
                 let gr = (ur * 0.50 + luma * 0.50) * 0.90 + 24.0;
                 let gg = (ug * 0.50 + luma * 0.50) * 0.85 + 16.0;
                 let gb = (ub * 0.50 + luma * 0.50) * 0.90 + 22.0;
 
-                // Soft feathered radial fade near outer rim
                 let dist_norm = (((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt()
                     / max_r.max(1.0))
                 .clamp(0.0, 1.0);
@@ -348,8 +338,8 @@ impl CachedHeroIcon {
             h,
             alive_pargb,
             dead_pargb,
-            ghost_w: gw as i32,
-            ghost_h: gh as i32,
+            ghost_w: gw as u32,
+            ghost_h: gh as u32,
             ghost_pargb,
         })
     }
@@ -360,16 +350,373 @@ impl CachedHeroIcon {
     }
 }
 
-/// Native Win32 per-pixel alpha layered tactical overlay window.
-/// Owns its `HWND` and destroys it cleanly on `Drop`.
+/// GPU VRAM cached hero bitmaps (uploaded once per hero to avoid per-frame CPU->GPU copies).
+struct GpuHeroBitmaps {
+    alive: ID2D1Bitmap,
+    dead: ID2D1Bitmap,
+    ghost: ID2D1Bitmap,
+}
+
+impl GpuHeroBitmaps {
+    unsafe fn upload(ctx: &ID2D1DeviceContext, src: &CachedHeroIcon) -> Option<Self> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let alive: ID2D1Bitmap = ctx
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: src.w,
+                    height: src.h,
+                },
+                Some(src.alive_pargb.as_ptr() as *const _),
+                src.w * 4,
+                &props,
+            )
+            .ok()?
+            .into();
+        let dead: ID2D1Bitmap = ctx
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: src.w,
+                    height: src.h,
+                },
+                Some(src.dead_pargb.as_ptr() as *const _),
+                src.w * 4,
+                &props,
+            )
+            .ok()?
+            .into();
+        let ghost: ID2D1Bitmap = ctx
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: src.ghost_w,
+                    height: src.ghost_h,
+                },
+                Some(src.ghost_pargb.as_ptr() as *const _),
+                src.ghost_w * 4,
+                &props,
+            )
+            .ok()?
+            .into();
+        Some(Self { alive, dead, ghost })
+    }
+}
+
+// ============================================================================
+// Direct2D 1.1 + DirectComposition Hardware Compositor
+// ============================================================================
+
+struct D2dStrokeCache {
+    solid_round: ID2D1StrokeStyle,
+    dash_danger: ID2D1StrokeStyle,
+    dash_next_min: ID2D1StrokeStyle,
+    dash_gate: ID2D1StrokeStyle,
+    dash_ghost: ID2D1StrokeStyle,
+    dash_hunt: ID2D1StrokeStyle,
+}
+
+impl D2dStrokeCache {
+    unsafe fn new(factory: &ID2D1Factory1) -> Result<Self, String> {
+        let mk = |dashes: Option<&[f32]>| -> Result<ID2D1StrokeStyle, String> {
+            let props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 4.0,
+                dashStyle: if dashes.is_some() {
+                    D2D1_DASH_STYLE_CUSTOM
+                } else {
+                    Default::default()
+                },
+                dashOffset: 0.0,
+                transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+            };
+            factory
+                .CreateStrokeStyle(&props, dashes)
+                .map(Into::into)
+                .map_err(|e| format!("CreateStrokeStyle 失败: {e}"))
+        };
+        Ok(Self {
+            solid_round: mk(None)?,
+            dash_danger: mk(Some(&[3.6, 2.4]))?,
+            dash_next_min: mk(Some(&[3.8, 2.6]))?,
+            dash_gate: mk(Some(&[2.2, 2.2]))?,
+            dash_ghost: mk(Some(&[2.4, 2.0]))?,
+            dash_hunt: mk(Some(&[3.5, 2.0]))?,
+        })
+    }
+}
+
+struct D2dResources {
+    d3d_device: ID3D11Device,
+    #[cfg_attr(not(test), allow(dead_code))]
+    d3d_ctx: ID3D11DeviceContext,
+    d2d_factory: ID2D1Factory1,
+    _d2d_device: ID2D1Device,
+    d2d_ctx: ID2D1DeviceContext,
+    dwrite_factory: IDWriteFactory,
+    strokes: D2dStrokeCache,
+    text_formats: HashMap<(u16, bool, u8), IDWriteTextFormat>,
+    gpu_icons: HashMap<u32, GpuHeroBitmaps>,
+}
+
+impl D2dResources {
+    unsafe fn new(prefer_hardware: bool) -> Result<Self, String> {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let feature_levels = [
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
+        let mut d3d_device: Option<ID3D11Device> = None;
+        let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
+
+        let drivers = if prefer_hardware {
+            [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]
+        } else {
+            [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE]
+        };
+
+        let mut created = false;
+        for drv in drivers {
+            if D3D11CreateDevice(
+                None,
+                drv,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_device),
+                None,
+                Some(&mut d3d_ctx),
+            )
+            .is_ok()
+            {
+                created = true;
+                break;
+            }
+        }
+        if !created {
+            return Err("D3D11CreateDevice 初始化失败".to_string());
+        }
+        let d3d_device = d3d_device.ok_or("D3D11Device 为空")?;
+        let d3d_ctx = d3d_ctx.ok_or("D3D11DeviceContext 为空")?;
+        let dxgi_device: IDXGIDevice = d3d_device
+            .cast()
+            .map_err(|e| format!("cast IDXGIDevice 失败: {e}"))?;
+
+        let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+            .map_err(|e| format!("D2D1CreateFactory 失败: {e}"))?;
+        let d2d_device = d2d_factory
+            .CreateDevice(&dxgi_device)
+            .map_err(|e| format!("D2D1 CreateDevice 失败: {e}"))?;
+        let d2d_ctx = d2d_device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .map_err(|e| format!("D2D1 CreateDeviceContext 失败: {e}"))?;
+        d2d_ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        d2d_ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        d2d_ctx.SetDpi(96.0, 96.0);
+
+        let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+            .map_err(|e| format!("DWriteCreateFactory 失败: {e}"))?;
+        let strokes = D2dStrokeCache::new(&d2d_factory)?;
+
+        Ok(Self {
+            d3d_device,
+            d3d_ctx,
+            d2d_factory,
+            _d2d_device: d2d_device,
+            d2d_ctx,
+            dwrite_factory,
+            strokes,
+            text_formats: HashMap::new(),
+            gpu_icons: HashMap::new(),
+        })
+    }
+
+    unsafe fn text_format(
+        &mut self,
+        size_px: f32,
+        bold: bool,
+        align: u8,
+    ) -> Option<IDWriteTextFormat> {
+        let key = ((size_px.clamp(6.0, 48.0) * 4.0).round() as u16, bold, align);
+        if let Some(tf) = self.text_formats.get(&key) {
+            return Some(tf.clone());
+        }
+        let weight = if bold {
+            DWRITE_FONT_WEIGHT_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_REGULAR
+        };
+        let tf = self
+            .dwrite_factory
+            .CreateTextFormat(
+                w!("Microsoft YaHei UI"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size_px.clamp(6.0, 48.0),
+                w!("zh-CN"),
+            )
+            .or_else(|_| {
+                self.dwrite_factory.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size_px.clamp(6.0, 48.0),
+                    w!("en-US"),
+                )
+            })
+            .ok()?;
+
+        let _ = tf.SetTextAlignment(match align {
+            1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+            2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+        });
+        let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        if let Ok(ellipsis) = self.dwrite_factory.CreateEllipsisTrimmingSign(&tf) {
+            let _ = tf.SetTrimming(&trimming, &ellipsis);
+        }
+        self.text_formats.insert(key, tf.clone());
+        Some(tf)
+    }
+
+    unsafe fn sync_gpu_icons(&mut self, cpu_icons: &HashMap<u32, Option<CachedHeroIcon>>) {
+        for (&hid, opt) in cpu_icons {
+            if self.gpu_icons.contains_key(&hid) {
+                continue;
+            }
+            if let Some(cpu_ic) = opt.as_ref() {
+                if let Some(gpu_ic) = GpuHeroBitmaps::upload(&self.d2d_ctx, cpu_ic) {
+                    self.gpu_icons.insert(hid, gpu_ic);
+                }
+            }
+        }
+    }
+}
+
+struct D2dCompositor {
+    res: D2dResources,
+    swap_chain: IDXGISwapChain1,
+    target_bitmap: ID2D1Bitmap1,
+    dcomp_device: IDCompositionDevice,
+    _dcomp_target: IDCompositionTarget,
+    _dcomp_visual: IDCompositionVisual,
+}
+
+impl D2dCompositor {
+    unsafe fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
+        let res = D2dResources::new(true)?;
+        let dxgi_device: IDXGIDevice = res
+            .d3d_device
+            .cast()
+            .map_err(|e| format!("cast IDXGIDevice 失败: {e}"))?;
+        let adapter = dxgi_device
+            .GetAdapter()
+            .map_err(|e| format!("GetAdapter 失败: {e}"))?;
+        let dxgi_factory: IDXGIFactory2 = adapter
+            .GetParent()
+            .map_err(|e| format!("GetParent IDXGIFactory2 失败: {e}"))?;
+
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width.max(1),
+            Height: height.max(1),
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let swap_chain = dxgi_factory
+            .CreateSwapChainForComposition(&dxgi_device, &desc, None)
+            .map_err(|e| format!("CreateSwapChainForComposition 失败: {e}"))?;
+
+        let backbuffer: IDXGISurface = swap_chain
+            .GetBuffer(0)
+            .map_err(|e| format!("GetBuffer(0) 失败: {e}"))?;
+        let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let target_bitmap = res
+            .d2d_ctx
+            .CreateBitmapFromDxgiSurface(&backbuffer, Some(&bmp_props))
+            .map_err(|e| format!("CreateBitmapFromDxgiSurface 失败: {e}"))?;
+        res.d2d_ctx.SetTarget(&target_bitmap);
+
+        let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
+            .map_err(|e| format!("DCompositionCreateDevice 失败: {e}"))?;
+        let dcomp_target = dcomp_device
+            .CreateTargetForHwnd(hwnd, true)
+            .map_err(|e| format!("DComp CreateTargetForHwnd 失败: {e}"))?;
+        let dcomp_visual = dcomp_device
+            .CreateVisual()
+            .map_err(|e| format!("DComp CreateVisual 失败: {e}"))?;
+        dcomp_visual
+            .SetContent(&swap_chain)
+            .map_err(|e| format!("DComp SetContent 失败: {e}"))?;
+        dcomp_target
+            .SetRoot(&dcomp_visual)
+            .map_err(|e| format!("DComp SetRoot 失败: {e}"))?;
+        dcomp_device
+            .Commit()
+            .map_err(|e| format!("DComp Commit 失败: {e}"))?;
+
+        Ok(Self {
+            res,
+            swap_chain,
+            target_bitmap,
+            dcomp_device,
+            _dcomp_target: dcomp_target,
+            _dcomp_visual: dcomp_visual,
+        })
+    }
+}
+
+/// Native Win32 hardware-composited (Direct2D 1.1 + DirectComposition) tactical overlay window.
 pub struct TacticalOverlayWindow {
     hwnd: HWND,
     layout: OverlayLayout,
     hit_state: Arc<Mutex<SharedHitState>>,
     ctx_ptr: *mut WndCallbackContext,
+    compositor: Option<D2dCompositor>,
     visible: bool,
     last_render_sig: String,
     icon_cache: HashMap<u32, Option<CachedHeroIcon>>,
+    created_at: Instant,
+    last_present_at: Instant,
 }
 
 impl TacticalOverlayWindow {
@@ -377,9 +724,6 @@ impl TacticalOverlayWindow {
     where
         F: Fn(TacticalOverlayAction) + Send + 'static,
     {
-        if !ensure_gdiplus_started() {
-            return Err("GDI+ 初始化失败".to_string());
-        }
         ensure_window_class_registered();
 
         let layout = OverlayLayout::from_config(cfg);
@@ -389,7 +733,8 @@ impl TacticalOverlayWindow {
             regions: Vec::new(),
         }));
 
-        let mut ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let mut ex_style =
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         if click_through {
             ex_style |= WS_EX_TRANSPARENT;
         }
@@ -411,7 +756,7 @@ impl TacticalOverlayWindow {
                 None,
             )
         }
-        .map_err(|e| format!("创建原生透明叠加窗口失败: {e}"))?;
+        .map_err(|e| format!("创建 DirectComposition 透明叠加窗口失败: {e}"))?;
 
         let ctx = Box::new(WndCallbackContext {
             hit_state: Arc::clone(&hit_state),
@@ -423,14 +768,20 @@ impl TacticalOverlayWindow {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
 
+        let compositor = unsafe { D2dCompositor::new(hwnd, layout.win_w, layout.win_h)? };
+        let now = Instant::now();
+
         Ok(Self {
             hwnd,
             layout,
             hit_state,
             ctx_ptr,
+            compositor: Some(compositor),
             visible: false,
             last_render_sig: String::new(),
             icon_cache: HashMap::new(),
+            created_at: now,
+            last_present_at: now,
         })
     }
 
@@ -447,7 +798,6 @@ impl TacticalOverlayWindow {
         let paths_map = vpk::load_minimap_icon_paths_for_heroes(&missing);
         for hid in missing {
             let loaded = paths_map.get(&hid).and_then(|paths| {
-                // Prefer `{id}_base.png` over Arcana/Persona alt variants for consistent clarity
                 let chosen = paths
                     .iter()
                     .find(|p| {
@@ -472,8 +822,11 @@ impl TacticalOverlayWindow {
         }
         unsafe {
             let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            let mut next =
-                cur | WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+            let mut next = cur
+                | WS_EX_NOREDIRECTIONBITMAP.0
+                | WS_EX_TOPMOST.0
+                | WS_EX_TOOLWINDOW.0
+                | WS_EX_NOACTIVATE.0;
             if click_through {
                 next |= WS_EX_TRANSPARENT.0;
             } else {
@@ -506,8 +859,8 @@ impl TacticalOverlayWindow {
         self.last_render_sig.clear();
     }
 
-    /// Renders `snap` into a 32-bit premultiplied BGRA DIBSection via GDI+ and atomically
-    /// updates the layered window via `UpdateLayeredWindow`.
+    /// Renders `snap` on the GPU via Direct2D 1.1 + DirectWrite and presents atomically through
+    /// DirectComposition with zero CPU bitmap copies.
     pub fn render_snapshot(
         &mut self,
         snap: &TacticalSnapshotPayload,
@@ -522,103 +875,67 @@ impl TacticalOverlayWindow {
             }
         });
 
+        let has_active_beacon = snap.mode != TacticalHudMode::Hidden
+            && (snap
+                .farm_route
+                .as_ref()
+                .is_some_and(|r| !r.steps.is_empty())
+                || matches!(snap.smoke_risk, RiskLevel::Danger | RiskLevel::Critical)
+                || snap
+                    .enemies
+                    .iter()
+                    .any(|e| e.alive && !e.visible_now && e.ever_seen && e.missing_secs <= 6));
+
         let sig = build_render_signature(snap, map_overlay_opacity, selected_enemy_id);
-        if !force && sig == self.last_render_sig && self.visible {
+        let now = Instant::now();
+        let pulse_tick_due =
+            has_active_beacon && now.duration_since(self.last_present_at).as_millis() >= 66;
+        if !force && sig == self.last_render_sig && self.visible && !pulse_tick_due {
             return;
         }
         self.last_render_sig = sig;
+        self.last_present_at = now;
         self.ensure_icons_cached(snap);
 
-        let w = self.layout.win_w as i32;
-        let h = self.layout.win_h as i32;
-        if w <= 0 || h <= 0 {
-            return;
+        if self.compositor.is_none() {
+            self.compositor =
+                unsafe { D2dCompositor::new(self.hwnd, self.layout.win_w, self.layout.win_h).ok() };
         }
+        let Some(comp) = self.compositor.as_mut() else {
+            return;
+        };
 
+        let elapsed = now.duration_since(self.created_at).as_secs_f32();
+        let pulse = 0.5 + 0.5 * (elapsed * 3.2).sin();
+
+        let mut device_lost = false;
         unsafe {
-            let screen_dc = GetDC(None);
-            if screen_dc.is_invalid() {
-                return;
-            }
-            let mem_dc = CreateCompatibleDC(Some(screen_dc));
-            if mem_dc.is_invalid() {
-                let _ = ReleaseDC(None, screen_dc);
-                return;
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-            let Ok(hbmp) = CreateDIBSection(
-                Some(screen_dc),
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                None,
-                0,
-            ) else {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-                return;
-            };
-            if hbmp.is_invalid() || bits_ptr.is_null() {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-                return;
-            }
-
-            let old_obj: HGDIOBJ = SelectObject(mem_dc, hbmp.into());
-
-            let regions = render_into_pargb_buffer(
-                bits_ptr as *mut u8,
+            comp.res.sync_gpu_icons(&self.icon_cache);
+            comp.res.d2d_ctx.SetTarget(&comp.target_bitmap);
+            comp.res.d2d_ctx.BeginDraw();
+            let regions = draw_overlay_d2d(
+                &mut comp.res,
                 self.layout,
                 snap,
                 map_overlay_opacity,
                 selected_enemy_id,
-                &self.icon_cache,
+                pulse,
             );
+            let end_res = comp.res.d2d_ctx.EndDraw(None, None);
+            if end_res.is_err() {
+                device_lost = true;
+            } else {
+                let present_hr = comp.swap_chain.Present(0, DXGI_PRESENT(0));
+                if present_hr.is_err() || comp.dcomp_device.Commit().is_err() {
+                    device_lost = true;
+                }
+            }
+
             if let Ok(mut hs) = self.hit_state.lock() {
                 hs.click_through = snap.click_through;
                 hs.regions = regions;
             }
 
-            let pt_dst = POINT {
-                x: self.layout.win_x,
-                y: self.layout.win_y,
-            };
-            let sz_wnd = SIZE { cx: w, cy: h };
-            let pt_src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                Some(screen_dc),
-                Some(&pt_dst),
-                Some(&sz_wnd),
-                Some(mem_dc),
-                Some(&pt_src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-
-            // Re-affirm capture exclusion & topmost Z-order without activating
             let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
             if !self.visible {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -633,17 +950,19 @@ impl TacticalOverlayWindow {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+        }
 
-            SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(hbmp.into());
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
+        if device_lost {
+            // Auto-recover cleanly on GPU driver reset or monitor mode change
+            self.compositor = None;
+            self.last_render_sig.clear();
         }
     }
 }
 
 impl Drop for TacticalOverlayWindow {
     fn drop(&mut self) {
+        self.compositor = None;
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
@@ -746,301 +1065,345 @@ fn build_render_signature(
 }
 
 // ============================================================================
-// GDI+ Premultiplied ARGB Vector & HUD Renderer
+// Direct2D 1.1 Drawing Primitives (GPU Anti-Aliased + Radial Glow + DirectWrite)
 // ============================================================================
 
 #[inline]
-const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: a.clamp(0.0, 1.0),
+    }
 }
 
 #[inline]
-fn scaled_alpha(base_alpha: u8, mul: f32) -> u8 {
-    ((base_alpha as f32) * mul.clamp(0.15, 1.0))
-        .round()
-        .clamp(0.0, 255.0) as u8
+fn d2d_rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
 }
 
-fn make_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> *mut GpPath {
-    unsafe {
-        let mut path: *mut GpPath = std::ptr::null_mut();
-        if GdipCreatePath(FillModeAlternate, &mut path) != Status(0) || path.is_null() {
-            return std::ptr::null_mut();
-        }
-        let r = radius.min(w * 0.5).min(h * 0.5).max(0.5);
-        let d = r * 2.0;
-        let _ = GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-        let _ = GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
-        let _ = GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-        let _ = GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
-        let _ = GdipClosePathFigure(path);
-        path
-    }
+#[inline]
+fn pt(x: f32, y: f32) -> Vector2 {
+    Vector2 { X: x, Y: y }
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn fill_and_stroke_round_rect(
-    g: *mut GpGraphics,
+    ctx: &ID2D1DeviceContext,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     radius: f32,
-    fill_color: u32,
-    stroke_color: Option<(u32, f32)>,
+    fill: D2D1_COLOR_F,
+    stroke: Option<(D2D1_COLOR_F, f32)>,
 ) {
-    let path = make_rounded_rect_path(x, y, w, h, radius);
-    if path.is_null() {
-        return;
-    }
-    if (fill_color >> 24) > 0 {
-        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-        if GdipCreateSolidFill(fill_color, &mut brush) == Status(0) && !brush.is_null() {
-            let _ = GdipFillPath(g, brush as *mut GpBrush, path);
-            let _ = GdipDeleteBrush(brush as *mut GpBrush);
-        }
-    }
-    if let Some((col, width)) = stroke_color {
-        if (col >> 24) > 0 && width > 0.0 {
-            let mut pen: *mut GpPen = std::ptr::null_mut();
-            if GdipCreatePen1(col, width, UnitPixel, &mut pen) == Status(0) && !pen.is_null() {
-                let _ = GdipDrawPath(g, pen, path);
-                let _ = GdipDeletePen(pen);
-            }
-        }
-    }
-    let _ = GdipDeletePath(path);
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_text_rect(
-    g: *mut GpGraphics,
-    family: *const GpFontFamily,
-    text: &str,
-    size_px: f32,
-    bold: bool,
-    color: u32,
-    rect: RectF,
-    align: i32, // 0=near, 1=center, 2=far
-) {
-    if text.is_empty() || family.is_null() {
-        return;
-    }
-    let mut font: *mut GpFont = std::ptr::null_mut();
-    let style = if bold {
-        FontStyleBold.0
-    } else {
-        FontStyleRegular.0
+    let rr = D2D1_ROUNDED_RECT {
+        rect: d2d_rect(x, y, w, h),
+        radiusX: radius,
+        radiusY: radius,
     };
-    if GdipCreateFont(family, size_px.max(6.0), style, UnitPixel, &mut font) != Status(0)
-        || font.is_null()
-    {
-        return;
-    }
-    let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
-    if GdipCreateStringFormat(StringFormatFlagsNoWrap.0, 0, &mut fmt) == Status(0) && !fmt.is_null()
-    {
-        let h_align = match align {
-            1 => StringAlignmentCenter,
-            2 => StringAlignmentFar,
-            _ => StringAlignmentNear,
-        };
-        let _ = GdipSetStringFormatAlign(fmt, h_align);
-        let _ = GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
-        let _ = GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
-        let _ = GdipSetStringFormatFlags(fmt, StringFormatFlagsNoWrap.0);
-
-        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-        if GdipCreateSolidFill(color, &mut brush) == Status(0) && !brush.is_null() {
-            let hstr = HSTRING::from(text);
-            let _ = GdipDrawString(
-                g,
-                PCWSTR(hstr.as_ptr()),
-                -1,
-                font,
-                &rect,
-                fmt,
-                brush as *mut GpBrush,
-            );
-            let _ = GdipDeleteBrush(brush as *mut GpBrush);
+    if fill.a > 0.002 {
+        if let Ok(br) = ctx.CreateSolidColorBrush(&fill, None) {
+            ctx.FillRoundedRectangle(&rr, &br);
         }
-        let _ = GdipDeleteStringFormat(fmt);
     }
-    let _ = GdipDeleteFont(font);
-}
-
-/// Renders crisp black-outlined text directly over the transparent minimap (for "安全" / "危" / timers).
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_outlined_map_label(
-    g: *mut GpGraphics,
-    family: *const GpFontFamily,
-    text: &str,
-    size_px: f32,
-    fill_color: u32,
-    outline_color: u32,
-    outline_width: f32,
-    rect: RectF,
-    align: i32,
-) {
-    if text.is_empty() || family.is_null() {
-        return;
-    }
-    let mut path: *mut GpPath = std::ptr::null_mut();
-    if GdipCreatePath(FillModeAlternate, &mut path) != Status(0) || path.is_null() {
-        return;
-    }
-    let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
-    if GdipCreateStringFormat(StringFormatFlagsNoWrap.0, 0, &mut fmt) == Status(0) && !fmt.is_null()
-    {
-        let h_align = match align {
-            1 => StringAlignmentCenter,
-            2 => StringAlignmentFar,
-            _ => StringAlignmentNear,
-        };
-        let _ = GdipSetStringFormatAlign(fmt, h_align);
-        let _ = GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
-
-        let hstr = HSTRING::from(text);
-        if GdipAddPathString(
-            path,
-            PCWSTR(hstr.as_ptr()),
-            -1,
-            family,
-            FontStyleBold.0,
-            size_px.max(8.0),
-            &rect,
-            fmt,
-        ) == Status(0)
-        {
-            let mut pen: *mut GpPen = std::ptr::null_mut();
-            if GdipCreatePen1(outline_color, outline_width.max(1.5), UnitPixel, &mut pen)
-                == Status(0)
-                && !pen.is_null()
-            {
-                let _ = GdipSetPenLineJoin(pen, LineJoinRound);
-                let _ = GdipDrawPath(g, pen, path);
-                let _ = GdipDeletePen(pen);
-            }
-            let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-            if GdipCreateSolidFill(fill_color, &mut brush) == Status(0) && !brush.is_null() {
-                let _ = GdipFillPath(g, brush as *mut GpBrush, path);
-                let _ = GdipDeleteBrush(brush as *mut GpBrush);
+    if let Some((sc, sw)) = stroke {
+        if sc.a > 0.002 && sw > 0.0 {
+            if let Ok(br) = ctx.CreateSolidColorBrush(&sc, None) {
+                ctx.DrawRoundedRectangle(&rr, &br, sw, None);
             }
         }
-        let _ = GdipDeleteStringFormat(fmt);
     }
-    let _ = GdipDeletePath(path);
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_ring(
-    g: *mut GpGraphics,
+    ctx: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    fill: D2D1_COLOR_F,
+    stroke: D2D1_COLOR_F,
+    stroke_w: f32,
+    stroke_style: Option<&ID2D1StrokeStyle>,
+) {
+    let ell = D2D1_ELLIPSE {
+        point: pt(cx, cy),
+        radiusX: r,
+        radiusY: r,
+    };
+    if fill.a > 0.002 {
+        if let Ok(br) = ctx.CreateSolidColorBrush(&fill, None) {
+            ctx.FillEllipse(&ell, &br);
+        }
+    }
+    if stroke.a > 0.002 && stroke_w > 0.0 {
+        if let Ok(br) = ctx.CreateSolidColorBrush(&stroke, None) {
+            ctx.DrawEllipse(&ell, &br, stroke_w, stroke_style);
+        }
+    }
+}
+
+/// GPU radial-gradient soft glow wash (used for Step 1 silent beacon & calibrated danger zones).
+unsafe fn draw_radial_glow(
+    ctx: &ID2D1DeviceContext,
     cx: f32,
     cy: f32,
     radius: f32,
-    fill_color: u32,
-    stroke_color: u32,
-    stroke_width: f32,
-    dash_pattern: Option<&[f32]>,
+    inner_col: D2D1_COLOR_F,
+    mid_col: D2D1_COLOR_F,
 ) {
-    let x = cx - radius;
-    let y = cy - radius;
-    let d = radius * 2.0;
+    if inner_col.a <= 0.002 || radius <= 1.0 {
+        return;
+    }
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: inner_col,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.55,
+            color: mid_col,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: D2D1_COLOR_F {
+                r: mid_col.r,
+                g: mid_col.g,
+                b: mid_col.b,
+                a: 0.0,
+            },
+        },
+    ];
+    let Ok(collection) = ctx.CreateGradientStopCollection(
+        &stops,
+        D2D1_COLOR_SPACE_SRGB,
+        D2D1_COLOR_SPACE_SRGB,
+        D2D1_BUFFER_PRECISION_8BPC_UNORM,
+        D2D1_EXTEND_MODE_CLAMP,
+        D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+    ) else {
+        return;
+    };
+    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+        center: pt(cx, cy),
+        gradientOriginOffset: pt(0.0, 0.0),
+        radiusX: radius,
+        radiusY: radius,
+    };
+    if let Ok(br) = ctx.CreateRadialGradientBrush(&props, None, &collection) {
+        let ell = D2D1_ELLIPSE {
+            point: pt(cx, cy),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        ctx.FillEllipse(&ell, &br);
+    }
+}
 
-    if (fill_color >> 24) > 0 {
-        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-        if GdipCreateSolidFill(fill_color, &mut brush) == Status(0) && !brush.is_null() {
-            let _ = GdipFillEllipse(g, brush as *mut GpBrush, x, y, d, d);
-            let _ = GdipDeleteBrush(brush as *mut GpBrush);
+/// Draws a hollow dashed diamond marker for the Next-Minute Macro Anchor (`is_next_minute = true`),
+/// visually unmistakable from immediate solid circular steps `1` and `2`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_diamond_anchor(
+    res: &D2dResources,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    fill: D2D1_COLOR_F,
+    stroke: D2D1_COLOR_F,
+    stroke_w: f32,
+) {
+    let Ok(geo) = res.d2d_factory.CreatePathGeometry() else {
+        return;
+    };
+    let Ok(sink) = geo.Open() else {
+        return;
+    };
+    sink.BeginFigure(pt(cx, cy - r), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddLine(pt(cx + r, cy));
+    sink.AddLine(pt(cx, cy + r));
+    sink.AddLine(pt(cx - r, cy));
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    if sink.Close().is_err() {
+        return;
+    }
+    if fill.a > 0.002 {
+        if let Ok(br) = res.d2d_ctx.CreateSolidColorBrush(&fill, None) {
+            res.d2d_ctx.FillGeometry(&geo, &br, None);
         }
     }
-    if (stroke_color >> 24) > 0 && stroke_width > 0.0 {
-        let mut pen: *mut GpPen = std::ptr::null_mut();
-        if GdipCreatePen1(stroke_color, stroke_width, UnitPixel, &mut pen) == Status(0)
-            && !pen.is_null()
-        {
-            if let Some(dashes) = dash_pattern {
-                let _ = GdipSetPenDashArray(pen, dashes.as_ptr(), dashes.len() as i32);
-            }
-            let _ = GdipDrawEllipse(g, pen, x, y, d, d);
-            let _ = GdipDeletePen(pen);
+    if stroke.a > 0.002 {
+        if let Ok(br) = res.d2d_ctx.CreateSolidColorBrush(&stroke, None) {
+            res.d2d_ctx
+                .DrawGeometry(&geo, &br, stroke_w, Some(&res.strokes.dash_next_min));
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+unsafe fn draw_text_rect(
+    res: &mut D2dResources,
+    text: &str,
+    size_px: f32,
+    bold: bool,
+    color: D2D1_COLOR_F,
+    rect: D2D_RECT_F,
+    align: u8,
+) {
+    if text.is_empty() || color.a <= 0.002 {
+        return;
+    }
+    let Some(tf) = res.text_format(size_px, bold, align) else {
+        return;
+    };
+    let Ok(br) = res.d2d_ctx.CreateSolidColorBrush(&color, None) else {
+        return;
+    };
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    res.d2d_ctx.DrawText(
+        &wide,
+        &tf,
+        &rect,
+        &br,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
+}
+
+/// Crisp GPU DirectWrite outlined map label (8-direction dark halo + sharp foreground glyphs).
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_outlined_map_label(
+    res: &mut D2dResources,
+    text: &str,
+    size_px: f32,
+    fill: D2D1_COLOR_F,
+    outline: D2D1_COLOR_F,
+    outline_px: f32,
+    rect: D2D_RECT_F,
+    align: u8,
+) {
+    if text.is_empty() || fill.a <= 0.002 {
+        return;
+    }
+    let Some(tf) = res.text_format(size_px, true, align) else {
+        return;
+    };
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let d = outline_px.clamp(0.8, 2.0);
+    if let Ok(obr) = res.d2d_ctx.CreateSolidColorBrush(&outline, None) {
+        let diag = d * 0.72;
+        for (ox, oy) in [
+            (-d, 0.0),
+            (d, 0.0),
+            (0.0, -d),
+            (0.0, d),
+            (-diag, -diag),
+            (diag, -diag),
+            (-diag, diag),
+            (diag, diag),
+        ] {
+            let r = D2D_RECT_F {
+                left: rect.left + ox,
+                top: rect.top + oy,
+                right: rect.right + ox,
+                bottom: rect.bottom + oy,
+            };
+            res.d2d_ctx.DrawText(
+                &wide,
+                &tf,
+                &r,
+                &obr,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+    if let Ok(fbr) = res.d2d_ctx.CreateSolidColorBrush(&fill, None) {
+        res.d2d_ctx.DrawText(
+            &wide,
+            &tf,
+            &rect,
+            &fbr,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+}
+
+/// Draws a cased directional route leg with an optional mid-segment chevron arrow.
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_route_segment(
-    g: *mut GpGraphics,
+    res: &D2dResources,
     x1: f32,
     y1: f32,
     x2: f32,
     y2: f32,
-    color: u32,
-    shadow_color: u32,
+    col: D2D1_COLOR_F,
+    shadow_col: D2D1_COLOR_F,
     width: f32,
-    dash_pattern: Option<&[f32]>,
+    stroke_style: Option<&ID2D1StrokeStyle>,
     draw_arrow: bool,
-    arrow_scale: f32,
+    s: f32,
 ) {
     let dx = x2 - x1;
     let dy = y2 - y1;
     let len = (dx * dx + dy * dy).sqrt();
-    if len < 4.0 {
+    if len < 3.0 {
         return;
     }
-
-    // Dark backing stroke for crisp legibility over bright/dark minimap terrain
-    let mut shadow_pen: *mut GpPen = std::ptr::null_mut();
-    if GdipCreatePen1(shadow_color, width + 1.8, UnitPixel, &mut shadow_pen) == Status(0)
-        && !shadow_pen.is_null()
-    {
-        if let Some(dashes) = dash_pattern {
-            let _ = GdipSetPenDashArray(shadow_pen, dashes.as_ptr(), dashes.len() as i32);
-        }
-        let _ = GdipDrawLine(g, shadow_pen, x1, y1, x2, y2);
-        let _ = GdipDeletePen(shadow_pen);
+    let eff_style = stroke_style.unwrap_or(&res.strokes.solid_round);
+    if let Ok(sbr) = res.d2d_ctx.CreateSolidColorBrush(&shadow_col, None) {
+        res.d2d_ctx.DrawLine(
+            pt(x1, y1),
+            pt(x2, y2),
+            &sbr,
+            width + (2.0 * s).max(1.5),
+            Some(eff_style),
+        );
     }
-
-    let mut pen: *mut GpPen = std::ptr::null_mut();
-    if GdipCreatePen1(color, width, UnitPixel, &mut pen) == Status(0) && !pen.is_null() {
-        if let Some(dashes) = dash_pattern {
-            let _ = GdipSetPenDashArray(pen, dashes.as_ptr(), dashes.len() as i32);
-        }
-        let _ = GdipDrawLine(g, pen, x1, y1, x2, y2);
-        let _ = GdipDeletePen(pen);
-    }
-
-    // Compact directional arrowhead placed ~58% along the leg (clear of node badge)
-    if draw_arrow && len >= 14.0 * arrow_scale.max(0.6) {
-        let ux = dx / len;
-        let uy = dy / len;
-        let tip_x = x1 + dx * 0.58;
-        let tip_y = y1 + dy * 0.58;
-        let head_len = (5.8 * arrow_scale).clamp(4.2, 11.0);
-        let half_w = (3.4 * arrow_scale).clamp(2.5, 6.5);
-        let base_x = tip_x - ux * head_len;
-        let base_y = tip_y - uy * head_len;
-        let px = -uy * half_w;
-        let py = ux * half_w;
-
-        let mut path: *mut GpPath = std::ptr::null_mut();
-        if GdipCreatePath(FillModeAlternate, &mut path) == Status(0) && !path.is_null() {
-            let _ = GdipAddPathLine(path, tip_x, tip_y, base_x + px, base_y + py);
-            let _ = GdipAddPathLine(path, base_x + px, base_y + py, base_x - px, base_y - py);
-            let _ = GdipClosePathFigure(path);
-            let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-            if GdipCreateSolidFill(color, &mut brush) == Status(0) && !brush.is_null() {
-                let _ = GdipFillPath(g, brush as *mut GpBrush, path);
-                let _ = GdipDeleteBrush(brush as *mut GpBrush);
-            }
-            let _ = GdipDeletePath(path);
+    if let Ok(br) = res.d2d_ctx.CreateSolidColorBrush(&col, None) {
+        res.d2d_ctx
+            .DrawLine(pt(x1, y1), pt(x2, y2), &br, width, Some(eff_style));
+        if draw_arrow && len >= 18.0 * s {
+            let ux = dx / len;
+            let uy = dy / len;
+            let mx = x1 + dx * 0.56;
+            let my = y1 + dy * 0.56;
+            let ah = (5.2 * s).clamp(4.0, 9.0);
+            let aw = (3.4 * s).clamp(2.8, 6.2);
+            let bx = mx - ux * ah;
+            let by = my - uy * ah;
+            let px = -uy * aw;
+            let py = ux * aw;
+            res.d2d_ctx.DrawLine(
+                pt(bx + px, by + py),
+                pt(mx, my),
+                &br,
+                width,
+                Some(&res.strokes.solid_round),
+            );
+            res.d2d_ctx.DrawLine(
+                pt(bx - px, by - py),
+                pt(mx, my),
+                &br,
+                width,
+                Some(&res.strokes.solid_round),
+            );
         }
     }
 }
 
+/// Whisper-quiet simulated enemy creep wave dots (de-noised so they never fight Step 1).
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_simulated_enemy_waves_on_minimap(
-    g: *mut GpGraphics,
+unsafe fn draw_simulated_enemy_waves(
+    res: &D2dResources,
     waves: &[crate::lane_forecast::SimulatedEnemyWave],
     map_x0: f32,
     map_y0: f32,
@@ -1055,124 +1418,45 @@ unsafe fn draw_simulated_enemy_waves_on_minimap(
     let uv_to_px = |uv: [f32; 2]| -> (f32, f32) {
         let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(uv[0], uv[1]);
         (
-            map_x0 + bu.clamp(0.02, 0.98) * map_w,
-            map_y0 + bv.clamp(0.02, 0.98) * map_h,
+            map_x0 + bu.clamp(0.03, 0.97) * map_w,
+            map_y0 + bv.clamp(0.03, 0.97) * map_h,
         )
     };
-    let march_dash = [2.6f32, 2.4f32];
-    let shadow_col = argb(scaled_alpha(135, alpha_mul), 8, 10, 18);
-
+    let quiet_alpha = alpha_mul * 0.52;
     for w in waves {
-        if !w.is_clashing && w.march_path_uvs.len() >= 2 {
-            // Subtle curved coral-amber march trajectory along the exact 7.42a lane spline
-            let path_col = if w.is_flagbearer {
-                argb(scaled_alpha(150, alpha_mul), 251, 191, 36)
-            } else {
-                argb(scaled_alpha(132, alpha_mul), 251, 146, 60)
-            };
-            let line_w = (1.3 * s).max(1.1);
-            let mut pen: *mut GpPen = std::ptr::null_mut();
-            if GdipCreatePen1(path_col, line_w, UnitPixel, &mut pen) == Status(0) && !pen.is_null()
-            {
-                let _ = GdipSetPenDashArray(pen, march_dash.as_ptr(), march_dash.len() as i32);
-                let mut prev = uv_to_px(w.march_path_uvs[0]);
-                for &pt_uv in &w.march_path_uvs[1..] {
-                    let cur = uv_to_px(pt_uv);
-                    let _ = GdipDrawLine(g, pen, prev.0, prev.1, cur.0, cur.1);
-                    prev = cur;
-                }
-                let _ = GdipDeletePen(pen);
-            }
-
-            // Small directional chevron near the wave head showing march direction
-            let p0 = uv_to_px(w.march_path_uvs[0]);
-            let p1 = uv_to_px(w.march_path_uvs[1]);
-            let dx = p1.0 - p0.0;
-            let dy = p1.1 - p0.1;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len >= 4.0 {
-                let ux = dx / len;
-                let uy = dy / len;
-                let head_d = (5.5 * s).clamp(4.0, 9.0);
-                let tip_x = p0.0 + ux * head_d;
-                let tip_y = p0.1 + uy * head_d;
-                let back_x = p0.0 + ux * (head_d * 0.25);
-                let back_y = p0.1 + uy * (head_d * 0.25);
-                let px = -uy * (2.6 * s).clamp(2.0, 4.8);
-                let py = ux * (2.6 * s).clamp(2.0, 4.8);
-                let mut path: *mut GpPath = std::ptr::null_mut();
-                if GdipCreatePath(FillModeAlternate, &mut path) == Status(0) && !path.is_null() {
-                    let _ = GdipAddPathLine(path, tip_x, tip_y, back_x + px, back_y + py);
-                    let _ =
-                        GdipAddPathLine(path, back_x + px, back_y + py, back_x - px, back_y - py);
-                    let _ = GdipClosePathFigure(path);
-                    let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-                    if GdipCreateSolidFill(path_col, &mut brush) == Status(0) && !brush.is_null() {
-                        let _ = GdipFillPath(g, brush as *mut GpBrush, path);
-                        let _ = GdipDeleteBrush(brush as *mut GpBrush);
-                    }
-                    let _ = GdipDeletePath(path);
-                }
-            }
-
-            // Faint small destination pip at `meet_uv` where this marching wave will clash/stop
-            let (mx, my) = uv_to_px(w.meet_uv);
-            draw_ring(
-                g,
-                mx,
-                my,
-                (2.2 * s).clamp(1.8, 4.2),
-                argb(scaled_alpha(75, alpha_mul), 251, 146, 60),
-                argb(scaled_alpha(140, alpha_mul), 253, 186, 116),
-                (1.0 * s).max(0.9),
-                None,
-            );
-
-            // Crisp glowing pip at the wave's live simulated position along the spline
-            let (wx, wy) = uv_to_px(w.uv);
-            let pip_r = (3.3 * s).clamp(2.6, 6.2);
-            let fill_col = if w.is_flagbearer {
-                argb(scaled_alpha(230, alpha_mul), 250, 204, 21)
-            } else {
-                argb(scaled_alpha(225, alpha_mul), 249, 115, 22)
-            };
-            let rim_col = if w.is_flagbearer {
-                argb(scaled_alpha(245, alpha_mul), 254, 249, 195)
-            } else {
-                shadow_col
-            };
-            draw_ring(
-                g,
-                wx,
-                wy,
-                pip_r,
-                fill_col,
-                rim_col,
-                (1.3 * s).max(1.1),
-                None,
-            );
+        let (cx, cy) = uv_to_px(w.uv);
+        let r = if w.is_flagbearer {
+            (3.2 * s).clamp(2.6, 5.8)
         } else {
-            // Active clashing wave: compact translucent amber ring
-            let (wx, wy) = uv_to_px(w.uv);
-            let r = (3.6 * s).clamp(2.8, 6.8);
-            draw_ring(
-                g,
-                wx,
-                wy,
-                r,
-                argb(scaled_alpha(65, alpha_mul), 251, 191, 36),
-                argb(scaled_alpha(190, alpha_mul), 251, 191, 36),
-                (1.2 * s).max(1.0),
-                None,
-            );
-        }
+            (2.5 * s).clamp(2.1, 4.6)
+        };
+        let fill = if w.is_flagbearer {
+            rgba(251, 191, 36, 0.80 * quiet_alpha)
+        } else {
+            rgba(248, 113, 113, 0.72 * quiet_alpha)
+        };
+        draw_ring(
+            &res.d2d_ctx,
+            cx,
+            cy,
+            r,
+            fill,
+            rgba(10, 14, 22, 0.85 * quiet_alpha),
+            (1.1 * s).max(1.0),
+            None,
+        );
     }
 }
 
+/// Visual-only Short-Horizon Farming Route renderer (Max 2 Immediate Solid Steps + 1 Dashed Anchor).
+///
+/// Designed for instant peripheral-vision readability while last-hitting (zero audio):
+/// - **Step 1**: Silent breathing GPU radial glow + bold cased arrow + crisp `1` badge + action tag.
+/// - **Step 2**: Clean thin solid continuation + subdued `2` badge (no text clutter).
+/// - **Next-Minute Anchor**: Cyan dashed leg + hollow dashed diamond `⇢` (macro direction only).
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_farm_route_on_minimap(
-    g: *mut GpGraphics,
-    family: *const GpFontFamily,
+unsafe fn draw_short_horizon_farm_route(
+    res: &mut D2dResources,
     route: &FarmRoutePlan,
     self_uv: Option<[f32; 2]>,
     map_x0: f32,
@@ -1181,8 +1465,8 @@ unsafe fn draw_farm_route_on_minimap(
     map_h: f32,
     s: f32,
     alpha_mul: f32,
-    outline_col: u32,
-    outline_w: f32,
+    outline_col: D2D1_COLOR_F,
+    pulse: f32,
 ) {
     let uv_to_px = |uv: [f32; 2]| -> (f32, f32) {
         let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(uv[0], uv[1]);
@@ -1192,85 +1476,81 @@ unsafe fn draw_farm_route_on_minimap(
         )
     };
 
-    let next_min_dash = [4.0f32, 2.5f32];
-    let gate_dash = [2.2f32, 2.2f32];
-    let seg_shadow = argb(scaled_alpha(195, alpha_mul), 6, 10, 18);
+    let seg_shadow = rgba(6, 10, 18, 0.78 * alpha_mul);
+    let steps = &route.steps[..route.steps.len().min(3)];
 
-    // 1. Draw connecting legs first so numbered step badges stay crisp on top
+    // 1. Connecting trajectory legs (self -> Step 1 -> Step 2 ⇢ Anchor)
     let mut prev_pt = self_uv.map(uv_to_px);
-    for (idx, step) in route.steps.iter().take(5).enumerate() {
+    for (idx, step) in steps.iter().enumerate() {
         let dst = uv_to_px(step.uv);
         let is_first = idx == 0;
+        let is_anchor = step.is_next_minute;
         let seg_w = if is_first {
-            (2.4 * s).max(2.0)
+            (2.5 * s).max(2.1)
+        } else if is_anchor {
+            (1.35 * s).max(1.1)
         } else {
-            (1.7 * s).max(1.4)
+            (1.65 * s).max(1.35)
         };
         let seg_alpha = if is_first {
-            235
-        } else if idx == 1 {
-            195
+            0.94 * alpha_mul
+        } else if is_anchor {
+            0.64 * alpha_mul
         } else {
-            155
+            0.76 * alpha_mul
         };
         let seg_col = if step.via_tp {
-            argb(scaled_alpha(seg_alpha, alpha_mul), 192, 132, 252)
+            rgba(192, 132, 252, seg_alpha)
         } else if step.via_twin_gate {
-            argb(scaled_alpha(seg_alpha, alpha_mul), 56, 189, 248)
-        } else if step.is_next_minute {
-            argb(
-                scaled_alpha(seg_alpha.saturating_sub(25), alpha_mul),
-                148,
-                226,
-                213,
-            )
+            rgba(56, 189, 248, seg_alpha)
+        } else if is_anchor {
+            rgba(125, 211, 252, seg_alpha)
         } else if step.kind == FarmStepKind::LaneWave {
-            argb(scaled_alpha(seg_alpha, alpha_mul), 251, 191, 36)
+            rgba(251, 191, 36, seg_alpha)
         } else if matches!(
             step.kind,
             FarmStepKind::AncientCamp | FarmStepKind::StackCamp
         ) {
-            argb(scaled_alpha(seg_alpha, alpha_mul), 251, 146, 60)
+            rgba(251, 146, 60, seg_alpha)
         } else {
-            argb(scaled_alpha(seg_alpha, alpha_mul), 52, 211, 153)
+            rgba(52, 211, 153, seg_alpha)
         };
 
         if let Some((px, py)) = prev_pt {
             if step.via_tp {
-                let tp_col = argb(scaled_alpha(235, alpha_mul), 192, 132, 252);
+                let tp_col = rgba(192, 132, 252, 0.92 * alpha_mul);
                 if let Some(t_uv) = step.tp_tower_uv {
                     let tp_pt = uv_to_px(t_uv);
                     draw_route_segment(
-                        g,
+                        res,
                         px,
                         py,
                         tp_pt.0,
                         tp_pt.1,
-                        argb(scaled_alpha(175, alpha_mul), 192, 132, 252),
+                        rgba(192, 132, 252, 0.68 * alpha_mul),
                         seg_shadow,
-                        (1.5 * s).max(1.2),
-                        Some(&gate_dash),
+                        (1.4 * s).max(1.2),
+                        Some(&res.strokes.dash_gate),
                         true,
                         s,
                     );
-                    let tr = (4.6 * s).max(3.8);
                     draw_ring(
-                        g,
+                        &res.d2d_ctx,
                         tp_pt.0,
                         tp_pt.1,
-                        tr,
-                        argb(scaled_alpha(105, alpha_mul), 88, 28, 135),
+                        (4.4 * s).max(3.6),
+                        rgba(88, 28, 135, 0.42 * alpha_mul),
                         tp_col,
-                        1.5 * s,
+                        1.4 * s,
                         None,
                     );
                     draw_route_segment(
-                        g, tp_pt.0, tp_pt.1, dst.0, dst.1, seg_col, seg_shadow, seg_w, None, true,
-                        s,
+                        res, tp_pt.0, tp_pt.1, dst.0, dst.1, seg_col, seg_shadow, seg_w, None,
+                        true, s,
                     );
                 } else {
                     draw_route_segment(
-                        g,
+                        res,
                         px,
                         py,
                         dst.0,
@@ -1278,7 +1558,7 @@ unsafe fn draw_farm_route_on_minimap(
                         tp_col,
                         seg_shadow,
                         seg_w,
-                        Some(&gate_dash),
+                        Some(&res.strokes.dash_gate),
                         true,
                         s,
                     );
@@ -1287,51 +1567,43 @@ unsafe fn draw_farm_route_on_minimap(
                 if let Some((g_in_uv, g_out_uv)) = step.twin_gate_uvs {
                     let g_in = uv_to_px(g_in_uv);
                     let g_out = uv_to_px(g_out_uv);
-                    let gate_col = argb(scaled_alpha(230, alpha_mul), 56, 189, 248);
+                    let gate_col = rgba(56, 189, 248, 0.90 * alpha_mul);
                     draw_route_segment(
-                        g, px, py, g_in.0, g_in.1, gate_col, seg_shadow, seg_w, None, true, s,
+                        res, px, py, g_in.0, g_in.1, gate_col, seg_shadow, seg_w, None, true, s,
                     );
                     draw_route_segment(
-                        g,
+                        res,
                         g_in.0,
                         g_in.1,
                         g_out.0,
                         g_out.1,
-                        argb(scaled_alpha(150, alpha_mul), 56, 189, 248),
+                        rgba(56, 189, 248, 0.55 * alpha_mul),
                         seg_shadow,
-                        (1.2 * s).max(1.0),
-                        Some(&gate_dash),
+                        (1.15 * s).max(1.0),
+                        Some(&res.strokes.dash_gate),
                         false,
                         s,
                     );
                     draw_route_segment(
-                        g, g_out.0, g_out.1, dst.0, dst.1, seg_col, seg_shadow, seg_w, None, true,
-                        s,
+                        res, g_out.0, g_out.1, dst.0, dst.1, seg_col, seg_shadow, seg_w, None,
+                        true, s,
                     );
-                    let gr = (4.2 * s).max(3.5);
-                    draw_ring(
-                        g,
-                        g_in.0,
-                        g_in.1,
-                        gr,
-                        argb(scaled_alpha(95, alpha_mul), 14, 116, 144),
-                        gate_col,
-                        1.4 * s,
-                        None,
-                    );
-                    draw_ring(
-                        g,
-                        g_out.0,
-                        g_out.1,
-                        gr,
-                        argb(scaled_alpha(95, alpha_mul), 14, 116, 144),
-                        gate_col,
-                        1.4 * s,
-                        None,
-                    );
+                    let gr = (4.0 * s).max(3.4);
+                    for g_pt in [g_in, g_out] {
+                        draw_ring(
+                            &res.d2d_ctx,
+                            g_pt.0,
+                            g_pt.1,
+                            gr,
+                            rgba(14, 116, 144, 0.38 * alpha_mul),
+                            gate_col,
+                            1.3 * s,
+                            None,
+                        );
+                    }
                 } else {
                     draw_route_segment(
-                        g,
+                        res,
                         px,
                         py,
                         dst.0,
@@ -1339,34 +1611,31 @@ unsafe fn draw_farm_route_on_minimap(
                         seg_col,
                         seg_shadow,
                         seg_w,
-                        Some(&gate_dash),
+                        Some(&res.strokes.dash_gate),
                         true,
                         s,
                     );
                 }
             } else {
-                let dash = if step.is_next_minute {
-                    Some(&next_min_dash[..])
+                let style = if is_anchor {
+                    Some(&res.strokes.dash_next_min)
                 } else {
                     None
                 };
                 draw_route_segment(
-                    g, px, py, dst.0, dst.1, seg_col, seg_shadow, seg_w, dash, true, s,
+                    res, px, py, dst.0, dst.1, seg_col, seg_shadow, seg_w, style, !is_anchor, s,
                 );
             }
         }
         prev_pt = Some(dst);
     }
 
-    // 2. Draw numbered step badges `1 -> 2 -> 3 -> 4 -> 5`
-    for (idx, step) in route.steps.iter().take(5).enumerate() {
+    // 2. Step Badges (Primary Step 1 Beacon -> Clean Step 2 -> Hollow Dashed Anchor Diamond)
+    for (idx, step) in steps.iter().enumerate() {
         let (cx, cy) = uv_to_px(step.uv);
         let is_first = idx == 0;
-        let r = if is_first {
-            (6.8 * s).clamp(5.5, 14.0)
-        } else {
-            (5.5 * s).clamp(4.5, 11.5)
-        };
+        let is_anchor = step.is_next_minute;
+
         let (stroke_rgb, num_rgb) = match step.kind {
             FarmStepKind::LaneWave => ((251, 191, 36), (254, 243, 199)),
             FarmStepKind::NeutralCamp => ((52, 211, 153), (209, 250, 229)),
@@ -1374,62 +1643,132 @@ unsafe fn draw_farm_route_on_minimap(
             FarmStepKind::StackCamp => ((245, 158, 11), (254, 240, 138)),
             FarmStepKind::Objective => ((56, 189, 248), (224, 242, 254)),
         };
-        let fill_a = if step.is_next_minute { 175 } else { 225 };
-        let stroke_a = if is_first {
-            250
-        } else if step.is_next_minute {
-            190
+
+        if is_anchor && !is_first {
+            // Next-Minute Macro Anchor: hollow dashed diamond (cleanly distinct from solid 1 / 2)
+            let dr = (6.0 * s).clamp(5.0, 12.0);
+            draw_diamond_anchor(
+                res,
+                cx,
+                cy,
+                dr,
+                rgba(10, 18, 30, 0.56 * alpha_mul),
+                rgba(125, 211, 252, 0.85 * alpha_mul),
+                (1.45 * s).max(1.2),
+            );
+            draw_text_rect(
+                res,
+                "⇢",
+                (7.6 * s).max(7.2),
+                true,
+                rgba(224, 242, 254, 0.90 * alpha_mul),
+                d2d_rect(cx - dr, cy - dr, dr * 2.0, dr * 2.0),
+                1,
+            );
+            // Only label double-stack `:00` clear anchors (`2层...`) to keep anchor whisper-quiet
+            if step.label_zh.starts_with("2层") {
+                let lbl_sz = (8.2 * s).max(8.0);
+                let lbl_w = ((step.label_zh.chars().count() as f32) * 8.0 * s + 8.0 * s)
+                    .clamp(32.0 * s, 76.0 * s);
+                let lbl_h = lbl_sz * 1.3;
+                let lbl_x = (cx - lbl_w * 0.5)
+                    .clamp(map_x0 + 1.0, (map_x0 + map_w - lbl_w - 1.0).max(map_x0));
+                let lbl_y = if cy - dr - lbl_h >= map_y0 + 1.0 {
+                    cy - dr - lbl_h
+                } else {
+                    (cy + dr + 1.0).min(map_y0 + map_h - lbl_h)
+                };
+                draw_outlined_map_label(
+                    res,
+                    &step.label_zh,
+                    lbl_sz,
+                    rgba(186, 230, 253, 0.90 * alpha_mul),
+                    outline_col,
+                    1.2 * s,
+                    d2d_rect(lbl_x, lbl_y, lbl_w, lbl_h),
+                    1,
+                );
+            }
+            continue;
+        }
+
+        let r = if is_first {
+            (7.0 * s).clamp(5.6, 14.5)
         } else {
-            228
+            (5.1 * s).clamp(4.2, 10.5)
         };
-        let badge_dash = if step.is_next_minute {
-            Some(&[2.4f32, 1.8f32][..])
+
+        // Silent peripheral-vision GPU glow beacon ONLY on Step 1
+        if is_first {
+            let glow_r = r * (2.15 + 0.35 * pulse);
+            let glow_a = (0.30 + 0.14 * pulse) * alpha_mul;
+            draw_radial_glow(
+                &res.d2d_ctx,
+                cx,
+                cy,
+                glow_r,
+                rgba(stroke_rgb.0, stroke_rgb.1, stroke_rgb.2, glow_a),
+                rgba(stroke_rgb.0, stroke_rgb.1, stroke_rgb.2, glow_a * 0.35),
+            );
+            // Subtle crisp outer pulse halo ring
+            draw_ring(
+                &res.d2d_ctx,
+                cx,
+                cy,
+                r + (1.8 + 1.4 * pulse) * s,
+                rgba(0, 0, 0, 0.0),
+                rgba(
+                    stroke_rgb.0,
+                    stroke_rgb.1,
+                    stroke_rgb.2,
+                    (0.45 + 0.25 * (1.0 - pulse)) * alpha_mul,
+                ),
+                (1.15 * s).max(1.0),
+                None,
+            );
+        }
+
+        let fill_a = if is_first {
+            0.90 * alpha_mul
         } else {
-            None
+            0.78 * alpha_mul
+        };
+        let stroke_a = if is_first {
+            0.98 * alpha_mul
+        } else {
+            0.84 * alpha_mul
         };
         draw_ring(
-            g,
+            &res.d2d_ctx,
             cx,
             cy,
             r,
-            argb(scaled_alpha(fill_a, alpha_mul), 10, 15, 26),
-            argb(
-                scaled_alpha(stroke_a, alpha_mul),
-                stroke_rgb.0,
-                stroke_rgb.1,
-                stroke_rgb.2,
-            ),
+            rgba(10, 15, 26, fill_a),
+            rgba(stroke_rgb.0, stroke_rgb.1, stroke_rgb.2, stroke_a),
             if is_first {
                 (2.0 * s).max(1.6)
             } else {
-                (1.5 * s).max(1.2)
+                (1.35 * s).max(1.1)
             },
-            badge_dash,
+            if is_anchor {
+                Some(&res.strokes.dash_next_min)
+            } else {
+                None
+            },
         );
 
         let num_str = step.step_index.to_string();
         draw_text_rect(
-            g,
-            family,
+            res,
             &num_str,
-            if is_first { 8.6 * s } else { 7.4 * s },
+            if is_first { 8.8 * s } else { 7.0 * s },
             true,
-            argb(
-                scaled_alpha(252, alpha_mul),
-                num_rgb.0,
-                num_rgb.1,
-                num_rgb.2,
-            ),
-            RectF {
-                X: cx - r,
-                Y: cy - r,
-                Width: r * 2.0,
-                Height: r * 2.0,
-            },
+            rgba(num_rgb.0, num_rgb.1, num_rgb.2, 0.98 * alpha_mul),
+            d2d_rect(cx - r, cy - r, r * 2.0, r * 2.0),
             1,
         );
 
-        // Crisp micro-tag on Step 1 (or any Stack step) so the player reads intent at a glance
+        // Concise micro-tag ONLY on Step 1 (or any `:53` Stack step) — zero visual clutter on Step 2
         let micro_tag: Option<String> = if is_first {
             if let Some(pull_s) = step.stack_second {
                 Some(format!("屯:{pull_s}"))
@@ -1451,806 +1790,622 @@ unsafe fn draw_farm_route_on_minimap(
         if let Some(tag) = micro_tag {
             let lbl_sz = (8.8 * s).max(8.5);
             let lbl_w =
-                ((tag.chars().count() as f32) * 8.4 * s + 10.0 * s).clamp(32.0 * s, 86.0 * s);
+                ((tag.chars().count() as f32) * 8.6 * s + 10.0 * s).clamp(32.0 * s, 90.0 * s);
             let lbl_h = lbl_sz * 1.32;
             let lbl_x =
                 (cx - lbl_w * 0.5).clamp(map_x0 + 1.0, (map_x0 + map_w - lbl_w - 1.0).max(map_x0));
-            let lbl_y = if cy - r - lbl_h >= map_y0 + 1.0 {
-                cy - r - lbl_h
+            let lbl_y = if cy - r - lbl_h - 1.5 * s >= map_y0 + 1.0 {
+                cy - r - lbl_h - 1.5 * s
             } else {
-                (cy + r + 1.0).min(map_y0 + map_h - lbl_h)
+                (cy + r + 2.0 * s).min(map_y0 + map_h - lbl_h)
             };
             draw_outlined_map_label(
-                g,
-                family,
+                res,
                 &tag,
                 lbl_sz,
-                argb(
-                    scaled_alpha(248, alpha_mul),
-                    num_rgb.0,
-                    num_rgb.1,
-                    num_rgb.2,
-                ),
+                rgba(num_rgb.0, num_rgb.1, num_rgb.2, 0.98 * alpha_mul),
                 outline_col,
-                outline_w * 0.85,
-                RectF {
-                    X: lbl_x,
-                    Y: lbl_y,
-                    Width: lbl_w,
-                    Height: lbl_h,
-                },
+                1.35 * s,
+                d2d_rect(lbl_x, lbl_y, lbl_w, lbl_h),
                 1,
             );
         }
     }
 }
 
-unsafe fn create_ui_font_family() -> *mut GpFontFamily {
-    for name in [
-        w!("Microsoft YaHei UI"),
-        w!("Microsoft YaHei"),
-        w!("Segoe UI"),
-    ] {
-        let mut fam: *mut GpFontFamily = std::ptr::null_mut();
-        if GdipCreateFontFamilyFromName(name, std::ptr::null_mut(), &mut fam) == Status(0)
-            && !fam.is_null()
-        {
-            return fam;
-        }
-    }
-    std::ptr::null_mut()
-}
+// ============================================================================
+// Core Unified Direct2D Scene Renderer (Live DirectComposition + Offscreen Tests)
+// ============================================================================
 
-unsafe fn draw_cached_icon(
-    g: *mut GpGraphics,
-    icon: &CachedHeroIcon,
-    alive: bool,
-    x: f32,
-    y: f32,
-    size: f32,
-) {
-    let bytes = if alive {
-        &icon.alive_pargb
-    } else {
-        &icon.dead_pargb
-    };
-    let mut ibmp: *mut GpBitmap = std::ptr::null_mut();
-    if GdipCreateBitmapFromScan0(
-        icon.w,
-        icon.h,
-        icon.w * 4,
-        PIXEL_FORMAT_32BPP_PARGB,
-        Some(bytes.as_ptr()),
-        &mut ibmp,
-    ) == Status(0)
-        && !ibmp.is_null()
-    {
-        let _ = GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
-        let _ = GdipDrawImageRect(g, ibmp as *mut GpImage, x, y, size, size);
-        let _ = GdipDisposeImage(ibmp as *mut GpImage);
-    }
-}
-
-/// Draws the pre-blurred semi-transparent ghosted hero avatar centered at `(cx, cy)` with extra
-/// dynamic opacity scaling `alpha_scale` (`0.2..=1.0`) for staleness fade & overlay opacity.
-unsafe fn draw_ghosted_hero_icon(
-    g: *mut GpGraphics,
-    icon: &CachedHeroIcon,
-    cx: f32,
-    cy: f32,
-    face_size: f32,
-    alpha_scale: f32,
-) {
-    let mul = alpha_scale.clamp(0.15, 1.0);
-    let mut scaled = Vec::with_capacity(icon.ghost_pargb.len());
-    for &b in &icon.ghost_pargb {
-        scaled.push(((b as f32) * mul).round().clamp(0.0, 255.0) as u8);
-    }
-    let draw_w = face_size * (icon.ghost_w as f32 / icon.w.max(1) as f32);
-    let draw_h = face_size * (icon.ghost_h as f32 / icon.h.max(1) as f32);
-    let mut ibmp: *mut GpBitmap = std::ptr::null_mut();
-    if GdipCreateBitmapFromScan0(
-        icon.ghost_w,
-        icon.ghost_h,
-        icon.ghost_w * 4,
-        PIXEL_FORMAT_32BPP_PARGB,
-        Some(scaled.as_ptr()),
-        &mut ibmp,
-    ) == Status(0)
-        && !ibmp.is_null()
-    {
-        let _ = GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
-        let _ = GdipDrawImageRect(
-            g,
-            ibmp as *mut GpImage,
-            cx - draw_w * 0.5,
-            cy - draw_h * 0.5,
-            draw_w,
-            draw_h,
-        );
-        let _ = GdipDisposeImage(ibmp as *mut GpImage);
-    }
-}
-
-/// Core pure-buffer renderer (also unit-tested directly without creating an OS window!).
-fn render_into_pargb_buffer(
-    buf_ptr: *mut u8,
+unsafe fn draw_overlay_d2d(
+    res: &mut D2dResources,
     layout: OverlayLayout,
     snap: &TacticalSnapshotPayload,
     map_overlay_opacity: f32,
     selected_enemy_id: Option<u32>,
-    icon_cache: &HashMap<u32, Option<CachedHeroIcon>>,
+    pulse: f32,
 ) -> Vec<HitRegion> {
     let mut regions = Vec::new();
-    let w = layout.win_w as i32;
-    let h = layout.win_h as i32;
-    let stride = w * 4;
     let s = layout.ui_scale;
     let alpha_mul = map_overlay_opacity.clamp(0.2, 1.0);
 
-    unsafe {
-        let mut bmp: *mut GpBitmap = std::ptr::null_mut();
-        if GdipCreateBitmapFromScan0(
-            w,
-            h,
-            stride,
-            PIXEL_FORMAT_32BPP_PARGB,
-            Some(buf_ptr as *const u8),
-            &mut bmp,
-        ) != Status(0)
-            || bmp.is_null()
-        {
-            return regions;
-        }
+    // 1. Clear ENTIRE canvas to 100% transparent premultiplied alpha (0,0,0,0)
+    res.d2d_ctx.Clear(Some(&D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    }));
 
-        let mut g: *mut GpGraphics = std::ptr::null_mut();
-        if GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g) != Status(0) || g.is_null() {
-            let _ = GdipDisposeImage(bmp as *mut GpImage);
-            return regions;
-        }
+    // ========================================================================
+    // 2. Top Edge De-Noised Compact Intel Strip (Quiet glass when safe!)
+    // ========================================================================
+    if layout.strip_h >= 40 {
+        let pad = (3.0 * s).round();
+        let box_w = (layout.win_w as f32 - pad * 2.0).max(120.0);
+        let box_h = (layout.strip_box_h as f32).min((layout.strip_h as f32) - pad);
+        let box_x = pad;
+        let box_y = (layout.strip_h as f32 - box_h - layout.gap as f32).max(0.0);
 
-        // 1. Clear ENTIRE canvas to 100% transparent (A=0, R=0, G=0, B=0)
-        let _ = GdipGraphicsClear(g, 0x0000_0000);
-        let _ = GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        let _ = GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
-        let _ = GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+        let unlocked = !snap.click_through;
+        let (bg_col, border_col, border_w) = if snap.smoke_risk == RiskLevel::Critical {
+            (
+                rgba(42, 10, 16, 0.90),
+                rgba(239, 68, 68, 0.72 + 0.28 * pulse),
+                (1.6 * s).max(1.3),
+            )
+        } else if unlocked {
+            (
+                rgba(9, 14, 24, 0.88),
+                rgba(56, 189, 248, 0.92),
+                (1.2 * s).max(1.0),
+            )
+        } else if snap.smoke_risk == RiskLevel::Danger {
+            (
+                rgba(26, 16, 10, 0.84),
+                rgba(245, 158, 11, 0.78 + 0.18 * pulse),
+                (1.3 * s).max(1.1),
+            )
+        } else {
+            // Safe & locked: ultra-quiet low-distraction translucent obsidian glass
+            (
+                rgba(8, 12, 20, 0.66),
+                rgba(148, 163, 184, 0.26),
+                (0.95 * s).max(0.9),
+            )
+        };
 
-        let family = create_ui_font_family();
+        fill_and_stroke_round_rect(
+            &res.d2d_ctx,
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            5.5 * s,
+            bg_col,
+            Some((border_col, border_w)),
+        );
 
-        // ====================================================================
-        // 2. Top Edge Compact Intel Strip (docked immediately ABOVE minimap)
-        // ====================================================================
-        if layout.strip_h >= 40 {
-            let pad = (3.0 * s).round();
-            let box_w = (layout.win_w as f32 - pad * 2.0).max(120.0);
-            let box_h = (layout.strip_box_h as f32).min((layout.strip_h as f32) - pad);
-            let box_x = pad;
-            let box_y = (layout.strip_h as f32 - box_h - layout.gap as f32).max(0.0);
+        // --- Optional Quick-Toggle Item Bar (ONLY when unlocked + enemy clicked) ---
+        if unlocked {
+            if let Some(sel_id) = selected_enemy_id {
+                if let Some(enemy) = snap.enemies.iter().find(|e| e.hero_id == sel_id) {
+                    let qb_h = layout.quick_bar_h as f32;
+                    let qb_y = (box_y - qb_h - layout.gap as f32).max(1.0);
+                    if qb_y + qb_h <= box_y {
+                        fill_and_stroke_round_rect(
+                            &res.d2d_ctx,
+                            box_x,
+                            qb_y,
+                            box_w,
+                            qb_h,
+                            4.5 * s,
+                            rgba(15, 23, 42, 0.94),
+                            Some((rgba(56, 189, 248, 0.84), (1.0 * s).max(1.0))),
+                        );
 
-            let unlocked = !snap.click_through;
-            let (bg_col, border_col) = if snap.smoke_risk == RiskLevel::Critical {
-                (argb(232, 42, 10, 16), argb(240, 239, 68, 68))
-            } else if unlocked {
-                (argb(226, 9, 14, 24), argb(235, 56, 189, 248))
-            } else if snap.smoke_risk == RiskLevel::Danger {
-                (argb(220, 26, 16, 10), argb(220, 245, 158, 11))
-            } else {
-                (argb(208, 9, 13, 21), argb(95, 148, 163, 184))
-            };
+                        let confirmed: Vec<&str> = enemy
+                            .item_badges
+                            .iter()
+                            .filter(|b| b.state == "confirmed")
+                            .map(|b| b.slug.as_str())
+                            .collect();
 
-            fill_and_stroke_round_rect(
-                g,
-                box_x,
-                box_y,
-                box_w,
-                box_h,
-                5.5 * s,
-                bg_col,
-                Some((border_col, (1.1 * s).max(1.0))),
-            );
-
-            // --- Optional Quick-Toggle Item Bar (ONLY when unlocked + enemy clicked) ---
-            if unlocked {
-                if let Some(sel_id) = selected_enemy_id {
-                    if let Some(enemy) = snap.enemies.iter().find(|e| e.hero_id == sel_id) {
-                        let qb_h = layout.quick_bar_h as f32;
-                        let qb_y = (box_y - qb_h - layout.gap as f32).max(1.0);
-                        if qb_y + qb_h <= box_y {
-                            fill_and_stroke_round_rect(
-                                g,
-                                box_x,
-                                qb_y,
-                                box_w,
-                                qb_h,
-                                4.5 * s,
-                                argb(242, 15, 23, 42),
-                                Some((argb(210, 56, 189, 248), (1.0 * s).max(1.0))),
+                        let inner_pad = 4.0 * s;
+                        let close_w = 18.0 * s;
+                        let btn_gap = 2.5 * s;
+                        let btn_h = (qb_h - 6.0 * s).max(14.0);
+                        let btn_y = qb_y + (qb_h - btn_h) * 0.5;
+                        let mut start_x = box_x + inner_pad;
+                        if let Some(gpu_ic) = res.gpu_icons.get(&sel_id) {
+                            let ic_sz = (qb_h - 6.0 * s).clamp(14.0 * s, 22.0 * s);
+                            let ic_y = qb_y + (qb_h - ic_sz) * 0.5;
+                            let bmp = if enemy.alive {
+                                &gpu_ic.alive
+                            } else {
+                                &gpu_ic.dead
+                            };
+                            let dst = d2d_rect(start_x, ic_y, ic_sz, ic_sz);
+                            res.d2d_ctx.DrawBitmap(
+                                bmp,
+                                Some(&dst),
+                                1.0,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                None,
+                                None,
                             );
+                            start_x += ic_sz + 3.5 * s;
+                        }
+                        let avail_w =
+                            (box_x + box_w - inner_pad - close_w - btn_gap - start_x).max(80.0);
+                        let btn_w = (avail_w - btn_gap * (QUICK_ITEMS.len() as f32 - 1.0))
+                            / (QUICK_ITEMS.len() as f32);
 
-                            let confirmed: Vec<&str> = enemy
-                                .item_badges
-                                .iter()
-                                .filter(|b| b.state == "confirmed")
-                                .map(|b| b.slug.as_str())
-                                .collect();
-
-                            let inner_pad = 4.0 * s;
-                            let close_w = 18.0 * s;
-                            let btn_gap = 2.5 * s;
-                            let btn_h = (qb_h - 6.0 * s).max(14.0);
-                            let btn_y = qb_y + (qb_h - btn_h) * 0.5;
-                            let mut start_x = box_x + inner_pad;
-                            if let Some(Some(ic)) = icon_cache.get(&sel_id) {
-                                let ic_sz = (qb_h - 6.0 * s).clamp(14.0 * s, 22.0 * s);
-                                let ic_y = qb_y + (qb_h - ic_sz) * 0.5;
-                                draw_cached_icon(g, ic, enemy.alive, start_x, ic_y, ic_sz);
-                                start_x += ic_sz + 3.5 * s;
-                            }
-                            let avail_w =
-                                (box_x + box_w - inner_pad - close_w - btn_gap - start_x).max(80.0);
-                            let btn_w = (avail_w - btn_gap * (QUICK_ITEMS.len() as f32 - 1.0))
-                                / (QUICK_ITEMS.len() as f32);
-
-                            for (idx, &(slug, label)) in QUICK_ITEMS.iter().enumerate() {
-                                let bx = start_x + idx as f32 * (btn_w + btn_gap);
-                                let is_act = confirmed.contains(&slug);
-                                let (bfill, bstroke, btxt) = if is_act {
-                                    (
-                                        argb(220, 185, 28, 28),
-                                        argb(245, 248, 113, 113),
-                                        argb(255, 255, 255, 255),
-                                    )
-                                } else {
-                                    (
-                                        argb(225, 30, 41, 59),
-                                        argb(120, 148, 163, 184),
-                                        argb(240, 226, 232, 240),
-                                    )
-                                };
-                                fill_and_stroke_round_rect(
-                                    g,
-                                    bx,
-                                    btn_y,
-                                    btn_w,
-                                    btn_h,
-                                    3.0 * s,
-                                    bfill,
-                                    Some((bstroke, 1.0)),
-                                );
-                                draw_text_rect(
-                                    g,
-                                    family,
-                                    label,
-                                    9.0 * s,
-                                    is_act,
-                                    btxt,
-                                    RectF {
-                                        X: bx,
-                                        Y: btn_y,
-                                        Width: btn_w,
-                                        Height: btn_h,
-                                    },
-                                    1,
-                                );
-                                regions.push(HitRegion {
-                                    x: bx,
-                                    y: btn_y,
-                                    w: btn_w,
-                                    h: btn_h,
-                                    action: HitAction::ToggleItem {
-                                        hero_id: sel_id,
-                                        slug,
-                                    },
-                                });
-                            }
-
-                            // Close "×" button
-                            let cx_btn = box_x + box_w - inner_pad - close_w;
+                        for (idx, &(slug, label)) in QUICK_ITEMS.iter().enumerate() {
+                            let bx = start_x + idx as f32 * (btn_w + btn_gap);
+                            let is_act = confirmed.contains(&slug);
+                            let (bfill, bstroke, btxt) = if is_act {
+                                (
+                                    rgba(185, 28, 28, 0.88),
+                                    rgba(248, 113, 113, 0.96),
+                                    rgba(255, 255, 255, 1.0),
+                                )
+                            } else {
+                                (
+                                    rgba(30, 41, 59, 0.88),
+                                    rgba(148, 163, 184, 0.46),
+                                    rgba(226, 232, 240, 0.94),
+                                )
+                            };
                             fill_and_stroke_round_rect(
-                                g,
-                                cx_btn,
+                                &res.d2d_ctx,
+                                bx,
                                 btn_y,
-                                close_w,
+                                btn_w,
                                 btn_h,
                                 3.0 * s,
-                                argb(220, 30, 41, 59),
-                                Some((argb(120, 148, 163, 184), 1.0)),
+                                bfill,
+                                Some((bstroke, 1.0)),
                             );
                             draw_text_rect(
-                                g,
-                                family,
-                                "×",
-                                10.5 * s,
-                                true,
-                                argb(240, 226, 232, 240),
-                                RectF {
-                                    X: cx_btn,
-                                    Y: btn_y,
-                                    Width: close_w,
-                                    Height: btn_h,
-                                },
+                                res,
+                                label,
+                                9.0 * s,
+                                is_act,
+                                btxt,
+                                d2d_rect(bx, btn_y, btn_w, btn_h),
                                 1,
                             );
                             regions.push(HitRegion {
-                                x: cx_btn,
+                                x: bx,
                                 y: btn_y,
-                                w: close_w,
+                                w: btn_w,
                                 h: btn_h,
-                                action: HitAction::CloseQuickBar,
+                                action: HitAction::ToggleItem {
+                                    hero_id: sel_id,
+                                    slug,
+                                },
                             });
                         }
-                    }
-                }
-            }
 
-            // --- Strip Row 1: Mode Pill + Optional Smoke Alert + Summary + Lock Hint ---
-            let pad_x = 5.0 * s;
-            let pad_y = 3.5 * s;
-            let row1_h = (box_h * 0.36).max(16.0 * s);
-            let row1_y = box_y + pad_y;
-            let mut cur_x = box_x + pad_x;
-
-            let (mode_txt, mode_bg, mode_bd, mode_fg) = match snap.mode {
-                TacticalHudMode::Hunt => (
-                    "进攻",
-                    argb(85, 245, 158, 11),
-                    argb(210, 251, 191, 36),
-                    argb(255, 253, 230, 138),
-                ),
-                _ => (
-                    "发育",
-                    argb(85, 16, 185, 129),
-                    argb(210, 52, 211, 153),
-                    argb(255, 110, 231, 183),
-                ),
-            };
-            let pill_w = 30.0 * s;
-            let pill_h = (row1_h - 2.0 * s).max(13.0 * s);
-            let pill_y = row1_y + (row1_h - pill_h) * 0.5;
-            fill_and_stroke_round_rect(
-                g,
-                cur_x,
-                pill_y,
-                pill_w,
-                pill_h,
-                3.5 * s,
-                mode_bg,
-                Some((mode_bd, 1.0)),
-            );
-            draw_text_rect(
-                g,
-                family,
-                mode_txt,
-                9.2 * s,
-                true,
-                mode_fg,
-                RectF {
-                    X: cur_x,
-                    Y: pill_y,
-                    Width: pill_w,
-                    Height: pill_h,
-                },
-                1,
-            );
-            regions.push(HitRegion {
-                x: cur_x,
-                y: pill_y,
-                w: pill_w,
-                h: pill_h,
-                action: HitAction::CycleMode,
-            });
-            cur_x += pill_w + 4.0 * s;
-
-            let has_smoke_alert = !snap.global_alerts.is_empty()
-                && matches!(snap.smoke_risk, RiskLevel::Critical | RiskLevel::Danger);
-            if has_smoke_alert {
-                let alert_txt = if snap.smoke_risk == RiskLevel::Critical {
-                    "⚠高危雾"
-                } else {
-                    "⚠疑开雾"
-                };
-                let aw = 46.0 * s;
-                fill_and_stroke_round_rect(
-                    g,
-                    cur_x,
-                    pill_y,
-                    aw,
-                    pill_h,
-                    3.5 * s,
-                    argb(232, 220, 38, 38),
-                    None,
-                );
-                draw_text_rect(
-                    g,
-                    family,
-                    alert_txt,
-                    8.8 * s,
-                    true,
-                    argb(255, 255, 255, 255),
-                    RectF {
-                        X: cur_x,
-                        Y: pill_y,
-                        Width: aw,
-                        Height: pill_h,
-                    },
-                    1,
-                );
-                cur_x += aw + 4.0 * s;
-            }
-
-            let right_w = if unlocked { 36.0 * s } else { 22.0 * s };
-            let right_x = box_x + box_w - pad_x - right_w;
-            if unlocked {
-                draw_text_rect(
-                    g,
-                    family,
-                    "已解锁",
-                    8.5 * s,
-                    true,
-                    argb(245, 56, 189, 248),
-                    RectF {
-                        X: right_x,
-                        Y: row1_y,
-                        Width: right_w,
-                        Height: row1_h,
-                    },
-                    2,
-                );
-            } else {
-                draw_text_rect(
-                    g,
-                    family,
-                    "F6",
-                    8.0 * s,
-                    false,
-                    argb(135, 148, 163, 184),
-                    RectF {
-                        X: right_x,
-                        Y: row1_y,
-                        Width: right_w,
-                        Height: row1_h,
-                    },
-                    2,
-                );
-            }
-
-            let summary_w = (right_x - cur_x - 3.0 * s).max(20.0);
-            let summary_str = if has_smoke_alert {
-                snap.global_alerts[0].detail.as_str()
-            } else if !snap.summary_line.is_empty() {
-                snap.summary_line.as_str()
-            } else {
-                "7.42a 局内态势监控中"
-            };
-            draw_text_rect(
-                g,
-                family,
-                summary_str,
-                9.5 * s,
-                false,
-                argb(242, 226, 232, 240),
-                RectF {
-                    X: cur_x,
-                    Y: row1_y,
-                    Width: summary_w,
-                    Height: row1_h,
-                },
-                0,
-            );
-
-            // --- Strip Row 2: 5 Ultra-Compact Enemy Cards ---
-            let row2_y = row1_y + row1_h + 2.5 * s;
-            let row2_h = (box_y + box_h - pad_y - row2_y).max(20.0 * s);
-            let card_gap = 3.0 * s;
-            let cols = 5usize;
-            let card_w = (box_w - pad_x * 2.0 - card_gap * (cols as f32 - 1.0)) / (cols as f32);
-
-            for (i, enemy) in snap.enemies.iter().take(5).enumerate() {
-                let cx = box_x + pad_x + i as f32 * (card_w + card_gap);
-                let is_selected = unlocked && selected_enemy_id == Some(enemy.hero_id);
-                let card_bg = if !enemy.alive {
-                    argb(120, 15, 20, 32)
-                } else if is_selected {
-                    argb(225, 22, 46, 74)
-                } else {
-                    argb(198, 22, 30, 46)
-                };
-                let card_bd = if is_selected {
-                    argb(245, 56, 189, 248)
-                } else if enemy.needs_inspect {
-                    argb(220, 251, 191, 36)
-                } else if enemy.alive && !enemy.visible_now && enemy.missing_secs >= 8 {
-                    argb(185, 239, 68, 68)
-                } else {
-                    argb(85, 100, 116, 139)
-                };
-
-                fill_and_stroke_round_rect(
-                    g,
-                    cx,
-                    row2_y,
-                    card_w,
-                    row2_h,
-                    3.5 * s,
-                    card_bg,
-                    Some((card_bd, 1.0)),
-                );
-
-                // Top sub-row: Hero minimap icon (crisp, zero truncation!) + status timer
-                let sub1_h = row2_h * 0.56;
-                let (timer_txt, timer_col) = if !enemy.alive {
-                    ("亡".to_string(), argb(175, 148, 163, 184))
-                } else if enemy.visible_now {
-                    ("见".to_string(), argb(250, 74, 222, 128))
-                } else if !enemy.ever_seen {
-                    ("未见".to_string(), argb(190, 148, 163, 184))
-                } else {
-                    (format!("{}s", enemy.missing_secs), argb(250, 248, 113, 113))
-                };
-
-                if let Some(Some(icon)) = icon_cache.get(&enemy.hero_id) {
-                    let icon_sz = (sub1_h - 1.5 * s).clamp(13.0 * s, 20.0 * s);
-                    let ix = cx + 2.5 * s;
-                    let iy = row2_y + (sub1_h - icon_sz) * 0.5 + 0.5 * s;
-                    draw_cached_icon(g, icon, enemy.alive, ix, iy, icon_sz);
-
-                    let tx = ix + icon_sz + 1.5 * s;
-                    let tw = (cx + card_w - 2.0 * s - tx).max(14.0 * s);
-                    draw_text_rect(
-                        g,
-                        family,
-                        &timer_txt,
-                        8.4 * s,
-                        true,
-                        timer_col,
-                        RectF {
-                            X: tx,
-                            Y: row2_y + 1.0 * s,
-                            Width: tw,
-                            Height: sub1_h,
-                        },
-                        2,
-                    );
-                } else {
-                    // Fallback to short text only if minimap icon is unavailable on disk
-                    let timer_w = 19.0 * s;
-                    let name_col = if enemy.alive {
-                        argb(245, 248, 250, 252)
-                    } else {
-                        argb(135, 148, 163, 184)
-                    };
-                    draw_text_rect(
-                        g,
-                        family,
-                        &enemy.hero_name,
-                        8.5 * s,
-                        true,
-                        name_col,
-                        RectF {
-                            X: cx + 2.5 * s,
-                            Y: row2_y + 1.0 * s,
-                            Width: (card_w - timer_w - 3.5 * s).max(12.0),
-                            Height: sub1_h,
-                        },
-                        0,
-                    );
-                    draw_text_rect(
-                        g,
-                        family,
-                        &timer_txt,
-                        8.0 * s,
-                        true,
-                        timer_col,
-                        RectF {
-                            X: cx + card_w - timer_w - 2.0 * s,
-                            Y: row2_y + 1.0 * s,
-                            Width: timer_w,
-                            Height: sub1_h,
-                        },
-                        2,
-                    );
-                }
-
-                // Bottom sub-row: optional `查` + up to 2 compact item badges
-                let sub2_y = row2_y + sub1_h;
-                let sub2_h = (row2_h - sub1_h - 2.0 * s).max(9.0 * s);
-                let mut bx = cx + 2.5 * s;
-                let max_bx = cx + card_w - 2.0 * s;
-
-                if enemy.needs_inspect {
-                    let iw = 13.0 * s;
-                    if bx + iw <= max_bx {
+                        let cx_btn = box_x + box_w - inner_pad - close_w;
                         fill_and_stroke_round_rect(
-                            g,
-                            bx,
-                            sub2_y + 1.0 * s,
-                            iw,
-                            (sub2_h - 1.5 * s).max(8.0 * s),
-                            2.0 * s,
-                            argb(235, 245, 158, 11),
-                            None,
+                            &res.d2d_ctx,
+                            cx_btn,
+                            btn_y,
+                            close_w,
+                            btn_h,
+                            3.0 * s,
+                            rgba(30, 41, 59, 0.88),
+                            Some((rgba(148, 163, 184, 0.46), 1.0)),
                         );
                         draw_text_rect(
-                            g,
-                            family,
-                            "查",
-                            7.4 * s,
+                            res,
+                            "×",
+                            10.5 * s,
                             true,
-                            argb(255, 17, 24, 39),
-                            RectF {
-                                X: bx,
-                                Y: sub2_y + 0.5 * s,
-                                Width: iw,
-                                Height: sub2_h,
-                            },
+                            rgba(226, 232, 240, 0.95),
+                            d2d_rect(cx_btn, btn_y, close_w, btn_h),
                             1,
                         );
-                        bx += iw + 2.0 * s;
+                        regions.push(HitRegion {
+                            x: cx_btn,
+                            y: btn_y,
+                            w: close_w,
+                            h: btn_h,
+                            action: HitAction::CloseQuickBar,
+                        });
                     }
                 }
-
-                for badge in enemy.item_badges.iter().take(2) {
-                    let suf = match badge.state.as_str() {
-                        "confirmed" => "✓",
-                        "omen" => "⏳",
-                        _ => "?",
-                    };
-                    let lbl = format!("{}{}", badge.zh_short, suf);
-                    let bw = ((lbl.chars().count() as f32) * 6.8 * s + 4.0 * s).min(max_bx - bx);
-                    if bw < 11.0 * s {
-                        break;
-                    }
-                    let (bfill, bstroke, bfg) = match badge.state.as_str() {
-                        "confirmed" => (
-                            argb(120, 239, 68, 68),
-                            argb(200, 248, 113, 113),
-                            argb(255, 254, 202, 202),
-                        ),
-                        "omen" => (
-                            argb(90, 245, 158, 11),
-                            argb(195, 251, 191, 36),
-                            argb(255, 253, 230, 138),
-                        ),
-                        _ => (
-                            argb(55, 148, 163, 184),
-                            argb(120, 148, 163, 184),
-                            argb(225, 203, 213, 225),
-                        ),
-                    };
-                    fill_and_stroke_round_rect(
-                        g,
-                        bx,
-                        sub2_y + 1.0 * s,
-                        bw,
-                        (sub2_h - 1.5 * s).max(8.0 * s),
-                        2.0 * s,
-                        bfill,
-                        Some((bstroke, 0.85)),
-                    );
-                    draw_text_rect(
-                        g,
-                        family,
-                        &lbl,
-                        7.2 * s,
-                        badge.state == "confirmed",
-                        bfg,
-                        RectF {
-                            X: bx,
-                            Y: sub2_y + 0.5 * s,
-                            Width: bw,
-                            Height: sub2_h,
-                        },
-                        1,
-                    );
-                    bx += bw + 2.0 * s;
-                }
-
-                regions.push(HitRegion {
-                    x: cx,
-                    y: row2_y,
-                    w: card_w,
-                    h: row2_h,
-                    action: HitAction::SelectEnemy(enemy.hero_id),
-                });
             }
         }
 
-        // ====================================================================
-        // 3. Bottom 1:1 Minimap-Coincident Transparent Vector Overlay
-        //    (Background remains 100% untouched ARGB(0,0,0,0)!)
-        // ====================================================================
-        let map_x0 = 0.0f32;
-        let map_y0 = layout.strip_h as f32;
-        let map_w = layout.map_w as f32;
-        let map_h = layout.map_h as f32;
+        // --- Strip Row 1: Mode Pill + Smoke Alert + Short-Horizon Summary + Lock Hint ---
+        let pad_x = 5.0 * s;
+        let pad_y = 3.5 * s;
+        let row1_h = (box_h * 0.36).max(16.0 * s);
+        let row1_y = box_y + pad_y;
+        let mut cur_x = box_x + pad_x;
 
-        let zones_by_id: HashMap<_, &ZoneDecisionState> =
-            snap.zones.iter().map(|z| (z.zone_id, z)).collect();
+        let (mode_txt, mode_bg, mode_bd, mode_fg) = match snap.mode {
+            TacticalHudMode::Hunt => (
+                "进攻",
+                rgba(245, 158, 11, 0.30),
+                rgba(251, 191, 36, 0.80),
+                rgba(253, 230, 138, 1.0),
+            ),
+            _ => (
+                "发育",
+                rgba(16, 185, 129, 0.28),
+                rgba(52, 211, 153, 0.78),
+                rgba(110, 231, 183, 1.0),
+            ),
+        };
+        let pill_w = 30.0 * s;
+        let pill_h = (row1_h - 2.0 * s).max(13.0 * s);
+        let pill_y = row1_y + (row1_h - pill_h) * 0.5;
+        fill_and_stroke_round_rect(
+            &res.d2d_ctx,
+            cur_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            3.5 * s,
+            mode_bg,
+            Some((mode_bd, 1.0)),
+        );
+        draw_text_rect(
+            res,
+            mode_txt,
+            9.2 * s,
+            true,
+            mode_fg,
+            d2d_rect(cur_x, pill_y, pill_w, pill_h),
+            1,
+        );
+        regions.push(HitRegion {
+            x: cur_x,
+            y: pill_y,
+            w: pill_w,
+            h: pill_h,
+            action: HitAction::CycleMode,
+        });
+        cur_x += pill_w + 4.0 * s;
 
-        let ring_stroke = (2.1 * s).max(1.8);
-        let label_size = (10.5 * s).max(10.0);
-        let outline_w = (2.2 * s).max(1.8);
-        let outline_col = argb(235, 6, 10, 18);
+        let has_smoke_alert = !snap.global_alerts.is_empty()
+            && matches!(snap.smoke_risk, RiskLevel::Critical | RiskLevel::Danger);
+        if has_smoke_alert {
+            let alert_txt = if snap.smoke_risk == RiskLevel::Critical {
+                "⚠高危雾"
+            } else {
+                "⚠疑开雾"
+            };
+            let aw = 46.0 * s;
+            fill_and_stroke_round_rect(
+                &res.d2d_ctx,
+                cur_x,
+                pill_y,
+                aw,
+                pill_h,
+                3.5 * s,
+                rgba(220, 38, 38, 0.84 + 0.14 * pulse),
+                None,
+            );
+            draw_text_rect(
+                res,
+                alert_txt,
+                8.8 * s,
+                true,
+                rgba(255, 255, 255, 1.0),
+                d2d_rect(cur_x, pill_y, aw, pill_h),
+                1,
+            );
+            cur_x += aw + 4.0 * s;
+        }
 
-        match snap.mode {
-            TacticalHudMode::Farm => {
-                // Draw deterministic 7.42a enemy waves marching down from enemy highground first
-                // so numbered route steps remain crisp on top.
-                draw_simulated_enemy_waves_on_minimap(
-                    g,
-                    &snap.simulated_enemy_waves,
+        let right_w = if unlocked { 36.0 * s } else { 22.0 * s };
+        let right_x = box_x + box_w - pad_x - right_w;
+        if unlocked {
+            draw_text_rect(
+                res,
+                "已解锁",
+                8.5 * s,
+                true,
+                rgba(56, 189, 248, 0.96),
+                d2d_rect(right_x, row1_y, right_w, row1_h),
+                2,
+            );
+        } else {
+            draw_text_rect(
+                res,
+                "F6",
+                8.0 * s,
+                false,
+                rgba(148, 163, 184, 0.45),
+                d2d_rect(right_x, row1_y, right_w, row1_h),
+                2,
+            );
+        }
+
+        let summary_w = (right_x - cur_x - 3.0 * s).max(20.0);
+        let summary_str = if has_smoke_alert {
+            snap.global_alerts[0].detail.as_str()
+        } else if let Some(route) = snap
+            .farm_route
+            .as_ref()
+            .filter(|r| !r.summary_short.is_empty())
+        {
+            route.summary_short.as_str()
+        } else if !snap.summary_line.is_empty() {
+            snap.summary_line.as_str()
+        } else {
+            "7.42a 局内态势监控中"
+        };
+        draw_text_rect(
+            res,
+            summary_str,
+            9.4 * s,
+            false,
+            rgba(226, 232, 240, 0.94),
+            d2d_rect(cur_x, row1_y, summary_w, row1_h),
+            0,
+        );
+
+        // --- Strip Row 2: 5 Compact Enemy Cards (De-noised borders when visible/safe) ---
+        let row2_y = row1_y + row1_h + 2.5 * s;
+        let row2_h = (box_y + box_h - pad_y - row2_y).max(20.0 * s);
+        let card_gap = 3.0 * s;
+        let cols = 5usize;
+        let card_w = (box_w - pad_x * 2.0 - card_gap * (cols as f32 - 1.0)) / (cols as f32);
+
+        for (i, enemy) in snap.enemies.iter().take(5).enumerate() {
+            let cx = box_x + pad_x + i as f32 * (card_w + card_gap);
+            let is_selected = unlocked && selected_enemy_id == Some(enemy.hero_id);
+            let card_bg = if !enemy.alive {
+                rgba(15, 20, 32, 0.42)
+            } else if is_selected {
+                rgba(22, 46, 74, 0.88)
+            } else {
+                rgba(18, 25, 38, 0.68)
+            };
+            let card_bd = if is_selected {
+                rgba(56, 189, 248, 0.96)
+            } else if enemy.needs_inspect {
+                rgba(251, 191, 36, 0.82)
+            } else if enemy.alive && !enemy.visible_now && enemy.missing_secs >= 8 {
+                rgba(239, 68, 68, 0.68)
+            } else {
+                rgba(100, 116, 139, 0.26)
+            };
+
+            fill_and_stroke_round_rect(
+                &res.d2d_ctx,
+                cx,
+                row2_y,
+                card_w,
+                row2_h,
+                3.5 * s,
+                card_bg,
+                Some((card_bd, 0.95)),
+            );
+
+            let sub1_h = row2_h * 0.56;
+            let (timer_txt, timer_col) = if !enemy.alive {
+                ("亡".to_string(), rgba(148, 163, 184, 0.65))
+            } else if enemy.visible_now {
+                ("见".to_string(), rgba(74, 222, 128, 0.96))
+            } else if !enemy.ever_seen {
+                ("未见".to_string(), rgba(148, 163, 184, 0.72))
+            } else {
+                (
+                    format!("{}s", enemy.missing_secs),
+                    rgba(248, 113, 113, 0.98),
+                )
+            };
+
+            if let Some(gpu_ic) = res.gpu_icons.get(&enemy.hero_id) {
+                let icon_sz = (sub1_h - 1.5 * s).clamp(13.0 * s, 20.0 * s);
+                let ix = cx + 2.5 * s;
+                let iy = row2_y + (sub1_h - icon_sz) * 0.5 + 0.5 * s;
+                let bmp = if enemy.alive {
+                    &gpu_ic.alive
+                } else {
+                    &gpu_ic.dead
+                };
+                let dst = d2d_rect(ix, iy, icon_sz, icon_sz);
+                res.d2d_ctx.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+
+                let tx = ix + icon_sz + 1.5 * s;
+                let tw = (cx + card_w - 2.0 * s - tx).max(14.0 * s);
+                draw_text_rect(
+                    res,
+                    &timer_txt,
+                    8.4 * s,
+                    true,
+                    timer_col,
+                    d2d_rect(tx, row2_y + 1.0 * s, tw, sub1_h),
+                    2,
+                );
+            } else {
+                let timer_w = 19.0 * s;
+                let name_col = if enemy.alive {
+                    rgba(248, 250, 252, 0.95)
+                } else {
+                    rgba(148, 163, 184, 0.52)
+                };
+                draw_text_rect(
+                    res,
+                    &enemy.hero_name,
+                    8.5 * s,
+                    true,
+                    name_col,
+                    d2d_rect(
+                        cx + 2.5 * s,
+                        row2_y + 1.0 * s,
+                        (card_w - timer_w - 3.5 * s).max(12.0),
+                        sub1_h,
+                    ),
+                    0,
+                );
+                draw_text_rect(
+                    res,
+                    &timer_txt,
+                    8.0 * s,
+                    true,
+                    timer_col,
+                    d2d_rect(
+                        cx + card_w - timer_w - 2.0 * s,
+                        row2_y + 1.0 * s,
+                        timer_w,
+                        sub1_h,
+                    ),
+                    2,
+                );
+            }
+
+            let sub2_y = row2_y + sub1_h;
+            let sub2_h = (row2_h - sub1_h - 2.0 * s).max(9.0 * s);
+            let mut bx = cx + 2.5 * s;
+            let max_bx = cx + card_w - 2.0 * s;
+
+            if enemy.needs_inspect {
+                let iw = 13.0 * s;
+                if bx + iw <= max_bx {
+                    fill_and_stroke_round_rect(
+                        &res.d2d_ctx,
+                        bx,
+                        sub2_y + 1.0 * s,
+                        iw,
+                        (sub2_h - 1.5 * s).max(8.0 * s),
+                        2.0 * s,
+                        rgba(245, 158, 11, 0.92),
+                        None,
+                    );
+                    draw_text_rect(
+                        res,
+                        "查",
+                        7.4 * s,
+                        true,
+                        rgba(17, 24, 39, 1.0),
+                        d2d_rect(bx, sub2_y + 0.5 * s, iw, sub2_h),
+                        1,
+                    );
+                    bx += iw + 2.0 * s;
+                }
+            }
+
+            for badge in enemy.item_badges.iter().take(2) {
+                let suf = match badge.state.as_str() {
+                    "confirmed" => "✓",
+                    "omen" => "⏳",
+                    _ => "?",
+                };
+                let lbl = format!("{}{}", badge.zh_short, suf);
+                let bw = ((lbl.chars().count() as f32) * 6.8 * s + 4.0 * s).min(max_bx - bx);
+                if bw < 11.0 * s {
+                    break;
+                }
+                let (bfill, bstroke, bfg) = match badge.state.as_str() {
+                    "confirmed" => (
+                        rgba(239, 68, 68, 0.46),
+                        rgba(248, 113, 113, 0.80),
+                        rgba(254, 202, 202, 1.0),
+                    ),
+                    "omen" => (
+                        rgba(245, 158, 11, 0.35),
+                        rgba(251, 191, 36, 0.78),
+                        rgba(253, 230, 138, 1.0),
+                    ),
+                    _ => (
+                        rgba(148, 163, 184, 0.20),
+                        rgba(148, 163, 184, 0.45),
+                        rgba(203, 213, 225, 0.88),
+                    ),
+                };
+                fill_and_stroke_round_rect(
+                    &res.d2d_ctx,
+                    bx,
+                    sub2_y + 1.0 * s,
+                    bw,
+                    (sub2_h - 1.5 * s).max(8.0 * s),
+                    2.0 * s,
+                    bfill,
+                    Some((bstroke, 0.85)),
+                );
+                draw_text_rect(
+                    res,
+                    &lbl,
+                    7.2 * s,
+                    badge.state == "confirmed",
+                    bfg,
+                    d2d_rect(bx, sub2_y + 0.5 * s, bw, sub2_h),
+                    1,
+                );
+                bx += bw + 2.0 * s;
+            }
+
+            regions.push(HitRegion {
+                x: cx,
+                y: row2_y,
+                w: card_w,
+                h: row2_h,
+                action: HitAction::SelectEnemy(enemy.hero_id),
+            });
+        }
+    }
+
+    // ========================================================================
+    // 3. Bottom 1:1 Minimap-Coincident Transparent Hardware Vector Layer
+    // ========================================================================
+    let map_x0 = 0.0f32;
+    let map_y0 = layout.strip_h as f32;
+    let map_w = layout.map_w as f32;
+    let map_h = layout.map_h as f32;
+
+    let zones_by_id: HashMap<_, &ZoneDecisionState> =
+        snap.zones.iter().map(|z| (z.zone_id, z)).collect();
+
+    let ring_stroke = (1.9 * s).max(1.6);
+    let label_size = (10.2 * s).max(9.8);
+    let outline_col = rgba(6, 10, 18, 0.92);
+
+    match snap.mode {
+        TacticalHudMode::Farm => {
+            draw_simulated_enemy_waves(
+                res,
+                &snap.simulated_enemy_waves,
+                map_x0,
+                map_y0,
+                map_w,
+                map_h,
+                s,
+                alpha_mul,
+            );
+
+            if let Some(route) = snap.farm_route.as_ref().filter(|r| !r.steps.is_empty()) {
+                draw_short_horizon_farm_route(
+                    res,
+                    route,
+                    snap.self_uv,
                     map_x0,
                     map_y0,
                     map_w,
                     map_h,
                     s,
                     alpha_mul,
+                    outline_col,
+                    pulse,
                 );
-                // Upgrade broad green "安全" circles into the concrete 1->2->3->4 farming route
-                // whenever a live route is planned; fall back to Top 2 Safe Farm rings otherwise
-                // (e.g. while dead / pre-horn / before first GSI hero position).
-                if let Some(route) = snap.farm_route.as_ref().filter(|r| !r.steps.is_empty()) {
-                    draw_farm_route_on_minimap(
-                        g,
-                        family,
-                        route,
-                        snap.self_uv,
-                        map_x0,
-                        map_y0,
-                        map_w,
-                        map_h,
-                        s,
-                        alpha_mul,
-                        outline_col,
-                        outline_w,
-                    );
-                } else {
-                    // Fallback: Top 2 Safe Farm Zones (hollow emerald outline + whisper-faint tint)
-                    for zid in snap.top_safe_farm.iter().take(2) {
-                        let Some(z) = zones_by_id.get(zid) else {
-                            continue;
-                        };
-                        let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(
-                            z.center_uv[0],
-                            z.center_uv[1],
-                        );
-                        let cx = map_x0 + bu.clamp(0.04, 0.96) * map_w;
-                        let cy = map_y0 + bv.clamp(0.04, 0.96) * map_h;
-                        let r = (z.radius_uv * map_w * 0.78).clamp(11.0 * s, 23.0 * s);
-                        draw_ring(
-                            g,
-                            cx,
-                            cy,
-                            r,
-                            argb(scaled_alpha(22, alpha_mul), 34, 197, 94),
-                            argb(scaled_alpha(228, alpha_mul), 74, 222, 128),
-                            ring_stroke,
-                            None,
-                        );
-                        let lbl_h = label_size * 1.35;
-                        let lbl_y = (cy - r - lbl_h).max(map_y0 + 1.0);
-                        draw_outlined_map_label(
-                            g,
-                            family,
-                            "安全",
-                            label_size,
-                            argb(scaled_alpha(248, alpha_mul), 134, 239, 172),
-                            outline_col,
-                            outline_w,
-                            RectF {
-                                X: (cx - 24.0 * s).max(map_x0),
-                                Y: lbl_y,
-                                Width: 48.0 * s,
-                                Height: lbl_h,
-                            },
-                            1,
-                        );
-                    }
-                }
-
-                // Always keep Top 2 Critical/Danger Zones ("危") dashed crimson outline & smoke alerts!
-                let danger_dash = [4.0f32, 2.2f32];
-                for zid in snap.top_danger_zones.iter().take(2) {
+            } else {
+                // Fallback when dead / pre-horn: quiet translucent Top-2 safe farm rings
+                for zid in snap.top_safe_farm.iter().take(2) {
                     let Some(z) = zones_by_id.get(zid) else {
                         continue;
                     };
@@ -2258,335 +2413,469 @@ fn render_into_pargb_buffer(
                         MapOverviewBounds::overview_uv_to_block_uv(z.center_uv[0], z.center_uv[1]);
                     let cx = map_x0 + bu.clamp(0.04, 0.96) * map_w;
                     let cy = map_y0 + bv.clamp(0.04, 0.96) * map_h;
-                    let r = (z.radius_uv * map_w * 0.82).clamp(12.0 * s, 24.0 * s);
-                    draw_ring(
-                        g,
+                    let r = (z.radius_uv * map_w * 0.74).clamp(11.0 * s, 22.0 * s);
+                    draw_radial_glow(
+                        &res.d2d_ctx,
                         cx,
                         cy,
                         r,
-                        argb(scaled_alpha(26, alpha_mul), 239, 68, 68),
-                        argb(scaled_alpha(238, alpha_mul), 248, 113, 113),
-                        ring_stroke,
-                        Some(&danger_dash),
+                        rgba(34, 197, 94, 0.14 * alpha_mul),
+                        rgba(34, 197, 94, 0.05 * alpha_mul),
                     );
-                    let lbl_h = label_size * 1.35;
-                    let lbl_y = (cy - r - lbl_h).max(map_y0 + 1.0);
-                    draw_outlined_map_label(
-                        g,
-                        family,
-                        "危",
-                        label_size,
-                        argb(scaled_alpha(250, alpha_mul), 252, 165, 165),
-                        outline_col,
-                        outline_w,
-                        RectF {
-                            X: (cx - 18.0 * s).max(map_x0),
-                            Y: lbl_y,
-                            Width: 36.0 * s,
-                            Height: lbl_h,
-                        },
-                        1,
-                    );
-                }
-            }
-            TacticalHudMode::Hunt => {
-                // Top 2 Hunt Targets: dashed amber/orange reticle ring + probability label
-                let hunt_dash = [3.5f32, 2.0f32];
-                for target in snap.hunt_targets.iter().take(2) {
-                    let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(
-                        target.primary_uv[0],
-                        target.primary_uv[1],
-                    );
-                    let cx = map_x0 + bu.clamp(0.05, 0.95) * map_w;
-                    let cy = map_y0 + bv.clamp(0.05, 0.95) * map_h;
-                    let r = 16.0 * s;
-                    let stroke_col = if target.counter_gank_risk == RiskLevel::Safe {
-                        argb(scaled_alpha(242, alpha_mul), 251, 191, 36)
-                    } else {
-                        argb(scaled_alpha(234, alpha_mul), 249, 115, 22)
-                    };
                     draw_ring(
-                        g,
+                        &res.d2d_ctx,
                         cx,
                         cy,
                         r,
-                        argb(scaled_alpha(20, alpha_mul), 245, 158, 11),
-                        stroke_col,
+                        rgba(0, 0, 0, 0.0),
+                        rgba(74, 222, 128, 0.84 * alpha_mul),
                         ring_stroke,
-                        Some(&hunt_dash),
-                    );
-                    // NEVER print a fog-prediction "XX%" on a hero who is currently visible in
-                    // our vision (or only occluded for 1-2s)! Only true fog predictions (>=3s)
-                    // show a percentage.
-                    let lbl = if target.visible_now || target.missing_secs < 3 {
-                        format!("抓·{}", target.hero_name)
-                    } else {
-                        let pct = (target.primary_prob * 100.0).round() as i32;
-                        format!("{} {}%", target.hero_name, pct)
-                    };
-                    let lbl_w = 88.0 * s;
-                    let lbl_h = label_size * 1.35;
-                    let lbl_x = (cx - lbl_w * 0.5).clamp(map_x0, (map_x0 + map_w - lbl_w).max(0.0));
-                    let lbl_y = (cy - r - lbl_h).max(map_y0 + 1.0);
-                    draw_outlined_map_label(
-                        g,
-                        family,
-                        &lbl,
-                        label_size * 0.94,
-                        argb(scaled_alpha(250, alpha_mul), 253, 230, 138),
-                        outline_col,
-                        outline_w,
-                        RectF {
-                            X: lbl_x,
-                            Y: lbl_y,
-                            Width: lbl_w,
-                            Height: lbl_h,
-                        },
-                        1,
-                    );
-                }
-            }
-            TacticalHudMode::Hidden => {}
-        }
-
-        // Fog-only ghosted last-seen hero avatars:
-        // Shows a softly blurred, semi-transparent enemy hero icon at the EXACT minimap spot
-        // where each missing alive enemy was last seen (`last_seen_uv`).
-        // NEVER double-draws over currently visible Dota 2 minimap heroes, dead enemies, or
-        // enemies who have never been spotted yet.
-        if snap.mode != TacticalHudMode::Hidden {
-            let ghost_sz = (map_w * 0.080).clamp(17.0, 42.0);
-            let ghost_r = ghost_sz * 0.50;
-            let edge_pad = ghost_r + 2.0 * s;
-
-            let mut ghost_entries: Vec<(&crate::tactical_engine::EnemyCardSummary, f32, f32)> =
-                Vec::new();
-            for enemy in &snap.enemies {
-                if !enemy.alive || enemy.visible_now || !enemy.ever_seen {
-                    continue;
-                }
-                let Some(last_uv) = enemy.last_seen_uv else {
-                    continue;
-                };
-                let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(last_uv[0], last_uv[1]);
-                let gx = (map_x0 + bu.clamp(0.03, 0.97) * map_w)
-                    .clamp(map_x0 + edge_pad, (map_x0 + map_w - edge_pad).max(map_x0));
-                let gy = (map_y0 + bv.clamp(0.03, 0.97) * map_h)
-                    .clamp(map_y0 + edge_pad, (map_y0 + map_h - edge_pad).max(map_y0));
-                ghost_entries.push((enemy, gx, gy));
-            }
-
-            // Gently separate overlapping ghosts (e.g. a duo that vanished together or two
-            // heroes freshly respawned in fountain) while keeping unclustered ghosts exact.
-            let min_sep = ghost_sz * 0.76;
-            let mut placed: Vec<(f32, f32)> =
-                ghost_entries.iter().map(|&(_, gx, gy)| (gx, gy)).collect();
-            for i in 0..placed.len() {
-                for j in (i + 1)..placed.len() {
-                    let dx = placed[j].0 - placed[i].0;
-                    let dy = placed[j].1 - placed[i].1;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    if dist < min_sep {
-                        let push = (min_sep - dist) * 0.52;
-                        let (ux, uy) = if dist > 0.5 {
-                            (dx / dist, dy / dist)
-                        } else {
-                            let ang = (i as f32) * 1.25 + 0.4;
-                            (ang.cos(), ang.sin())
-                        };
-                        placed[i].0 = (placed[i].0 - ux * push)
-                            .clamp(map_x0 + edge_pad, (map_x0 + map_w - edge_pad).max(map_x0));
-                        placed[i].1 = (placed[i].1 - uy * push)
-                            .clamp(map_y0 + edge_pad, (map_y0 + map_h - edge_pad).max(map_y0));
-                        placed[j].0 = (placed[j].0 + ux * push)
-                            .clamp(map_x0 + edge_pad, (map_x0 + map_w - edge_pad).max(map_x0));
-                        placed[j].1 = (placed[j].1 + uy * push)
-                            .clamp(map_y0 + edge_pad, (map_y0 + map_h - edge_pad).max(map_y0));
-                    }
-                }
-            }
-
-            let ghost_dash = [2.6f32, 2.0f32];
-            for ((enemy, _, _), (gx, gy)) in ghost_entries.into_iter().zip(placed) {
-                // Keep missing heroes' ghosted last-seen avatars persistently clear until their
-                // next confirmed appearance (only a subtle gentle tint shift after 20s, never
-                // fading away into invisibility!).
-                let age_fade = (1.0
-                    - ((enemy.missing_secs.saturating_sub(20)) as f32 / 140.0) * 0.14)
-                    .clamp(0.86, 1.0);
-                let ghost_alpha = (alpha_mul * age_fade).clamp(0.58, 0.96);
-
-                // Subtle dark translucent disc + dashed crimson ghost halo so it can never be
-                // mistaken for a solid live Dota 2 minimap icon.
-                // When an enemy JUST vanished (`missing_secs <= 6`, e.g., flashed on a Watcher or
-                // wave clear), add a thin bright amber outer attention ring so the fleeting info
-                // catches the player's eye immediately!
-                let is_fresh_ghost = enemy.missing_secs <= 6;
-                if is_fresh_ghost {
-                    let fresh_fade = (1.0 - (enemy.missing_secs as f32 / 7.5)).clamp(0.32, 1.0);
-                    draw_ring(
-                        g,
-                        gx,
-                        gy,
-                        ghost_r + 2.3 * s,
-                        0,
-                        argb(scaled_alpha(232, ghost_alpha * fresh_fade), 251, 191, 36),
-                        (1.45 * s).max(1.2),
                         None,
                     );
-                }
-                draw_ring(
-                    g,
-                    gx,
-                    gy,
-                    ghost_r,
-                    argb(scaled_alpha(86, ghost_alpha), 8, 12, 22),
-                    if is_fresh_ghost {
-                        argb(scaled_alpha(222, ghost_alpha), 251, 191, 36)
-                    } else {
-                        argb(scaled_alpha(196, ghost_alpha), 248, 113, 113)
-                    },
-                    (1.35 * s).max(1.2),
-                    Some(&ghost_dash),
-                );
-
-                // Compact pre-disappearance directional chevron on the outer ghost rim (first 18s)
-                // showing the captured minimap arrow / exit heading in screen coordinates `(hx, -hy)`.
-                if enemy.missing_secs <= 18 && enemy.last_facing_confidence >= 0.30 {
-                    if let Some([hx_w, hy_w]) = enemy.last_facing_world {
-                        let norm = (hx_w * hx_w + hy_w * hy_w).sqrt();
-                        if norm > 1e-4 {
-                            let ux = hx_w / norm;
-                            let uy = -hy_w / norm; // Dota 2 world +y (North) -> screen -y (Up)
-                            let dir_fade = if enemy.missing_secs <= 12 {
-                                1.0
-                            } else {
-                                (1.0 - (enemy.missing_secs - 12) as f32 / 8.0).clamp(0.45, 1.0)
-                            };
-                            let chev_alpha = (ghost_alpha * dir_fade).clamp(0.35, 0.98);
-                            let head_len = (5.2 * s).clamp(4.0, 9.5);
-                            let half_w = (3.4 * s).clamp(2.5, 6.0);
-                            let r_base = ghost_r + 0.4 * s;
-                            let base_x = gx + ux * r_base;
-                            let base_y = gy + uy * r_base;
-                            let tip_x = gx + ux * (r_base + head_len);
-                            let tip_y = gy + uy * (r_base + head_len);
-                            let px = -uy * half_w;
-                            let py = ux * half_w;
-
-                            let mut path: *mut GpPath = std::ptr::null_mut();
-                            if GdipCreatePath(FillModeAlternate, &mut path) == Status(0)
-                                && !path.is_null()
-                            {
-                                let _ =
-                                    GdipAddPathLine(path, tip_x, tip_y, base_x + px, base_y + py);
-                                let _ = GdipAddPathLine(
-                                    path,
-                                    base_x + px,
-                                    base_y + py,
-                                    base_x - px,
-                                    base_y - py,
-                                );
-                                let _ = GdipClosePathFigure(path);
-
-                                let mut out_pen: *mut GpPen = std::ptr::null_mut();
-                                if GdipCreatePen1(
-                                    argb(scaled_alpha(230, chev_alpha), 6, 10, 18),
-                                    (1.6 * s).max(1.3),
-                                    UnitPixel,
-                                    &mut out_pen,
-                                ) == Status(0)
-                                    && !out_pen.is_null()
-                                {
-                                    let _ = GdipDrawPath(g, out_pen, path);
-                                    let _ = GdipDeletePen(out_pen);
-                                }
-                                let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-                                if GdipCreateSolidFill(
-                                    argb(scaled_alpha(245, chev_alpha), 251, 191, 36),
-                                    &mut brush,
-                                ) == Status(0)
-                                    && !brush.is_null()
-                                {
-                                    let _ = GdipFillPath(g, brush as *mut GpBrush, path);
-                                    let _ = GdipDeleteBrush(brush as *mut GpBrush);
-                                }
-                                let _ = GdipDeletePath(path);
-                            }
-                        }
-                    }
-                }
-
-                if let Some(Some(icon)) = icon_cache.get(&enemy.hero_id) {
-                    draw_ghosted_hero_icon(g, icon, gx, gy, ghost_sz, ghost_alpha);
-                } else {
-                    let short: String = enemy.hero_name.chars().take(2).collect();
-                    draw_text_rect(
-                        g,
-                        family,
-                        &short,
-                        (7.6 * s).max(7.5),
-                        true,
-                        argb(scaled_alpha(220, ghost_alpha), 254, 202, 202),
-                        RectF {
-                            X: gx - ghost_r,
-                            Y: gy - ghost_r,
-                            Width: ghost_sz,
-                            Height: ghost_sz,
-                        },
+                    let lbl_h = label_size * 1.35;
+                    let lbl_y = (cy - r - lbl_h).max(map_y0 + 1.0);
+                    draw_outlined_map_label(
+                        res,
+                        "安全",
+                        label_size,
+                        rgba(134, 239, 172, 0.95 * alpha_mul),
+                        outline_col,
+                        1.4 * s,
+                        d2d_rect((cx - 24.0 * s).max(map_x0), lbl_y, 48.0 * s, lbl_h),
                         1,
                     );
                 }
+            }
 
-                // Compact missing-time badge tucked cleanly below (or above near bottom edge).
-                // Show "刚" right when a brief flash vanishes (`0s`), then `1s..` onward.
-                let lbl = if enemy.missing_secs == 0 {
-                    "刚".to_string()
-                } else {
-                    format!("{}s", enemy.missing_secs)
+            // Calibrated High-Confidence Danger Zones ONLY (soft GPU radial wash + thin dashed ring)
+            for zid in snap.top_danger_zones.iter().take(2) {
+                let Some(z) = zones_by_id.get(zid) else {
+                    continue;
                 };
-                let lbl_sz = (8.2 * s).max(8.0);
-                let lbl_w = 34.0 * s;
-                let lbl_h = lbl_sz * 1.28;
-                let lbl_x = (gx - lbl_w * 0.5)
-                    .clamp(map_x0 + 1.0, (map_x0 + map_w - lbl_w - 1.0).max(map_x0));
-                let lbl_y = if gy + ghost_r + lbl_h <= map_y0 + map_h - 1.0 {
-                    gy + ghost_r - 1.0 * s
+                if z.danger_score < 0.42 {
+                    continue;
+                }
+                let [bu, bv] =
+                    MapOverviewBounds::overview_uv_to_block_uv(z.center_uv[0], z.center_uv[1]);
+                let cx = map_x0 + bu.clamp(0.04, 0.96) * map_w;
+                let cy = map_y0 + bv.clamp(0.04, 0.96) * map_h;
+                let r = (z.radius_uv * map_w * 0.80).clamp(12.0 * s, 24.0 * s);
+                let is_crit = z.danger_score >= 0.72 || snap.smoke_risk == RiskLevel::Critical;
+                let wash_a = if is_crit {
+                    (0.20 + 0.08 * pulse) * alpha_mul
                 } else {
-                    (gy - ghost_r - lbl_h + 1.0 * s).max(map_y0 + 1.0)
+                    0.15 * alpha_mul
                 };
-                let lbl_col = if is_fresh_ghost {
-                    argb(scaled_alpha(248, ghost_alpha), 254, 240, 138)
-                } else {
-                    argb(scaled_alpha(236, ghost_alpha), 254, 202, 202)
-                };
+                draw_radial_glow(
+                    &res.d2d_ctx,
+                    cx,
+                    cy,
+                    r * 1.08,
+                    rgba(239, 68, 68, wash_a),
+                    rgba(239, 68, 68, wash_a * 0.40),
+                );
+                draw_ring(
+                    &res.d2d_ctx,
+                    cx,
+                    cy,
+                    r,
+                    rgba(0, 0, 0, 0.0),
+                    rgba(
+                        248,
+                        113,
+                        113,
+                        if is_crit {
+                            (0.76 + 0.20 * pulse) * alpha_mul
+                        } else {
+                            0.84 * alpha_mul
+                        },
+                    ),
+                    ring_stroke,
+                    Some(&res.strokes.dash_danger),
+                );
+                let lbl_h = label_size * 1.35;
+                let lbl_y = (cy - r - lbl_h).max(map_y0 + 1.0);
                 draw_outlined_map_label(
-                    g,
-                    family,
-                    &lbl,
-                    lbl_sz,
-                    lbl_col,
+                    res,
+                    "危",
+                    label_size,
+                    rgba(252, 165, 165, 0.96 * alpha_mul),
                     outline_col,
-                    (1.6 * s).max(1.3),
-                    RectF {
-                        X: lbl_x,
-                        Y: lbl_y,
-                        Width: lbl_w,
-                        Height: lbl_h,
-                    },
+                    1.4 * s,
+                    d2d_rect((cx - 18.0 * s).max(map_x0), lbl_y, 36.0 * s, lbl_h),
                     1,
                 );
             }
         }
-
-        if !family.is_null() {
-            let _ = GdipDeleteFontFamily(family);
+        TacticalHudMode::Hunt => {
+            for target in snap.hunt_targets.iter().take(2) {
+                let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(
+                    target.primary_uv[0],
+                    target.primary_uv[1],
+                );
+                let cx = map_x0 + bu.clamp(0.05, 0.95) * map_w;
+                let cy = map_y0 + bv.clamp(0.05, 0.95) * map_h;
+                let r = 15.5 * s;
+                let (sr, sg, sb) = if target.counter_gank_risk == RiskLevel::Safe {
+                    (251, 191, 36)
+                } else {
+                    (249, 115, 22)
+                };
+                draw_radial_glow(
+                    &res.d2d_ctx,
+                    cx,
+                    cy,
+                    r * 1.1,
+                    rgba(sr, sg, sb, 0.16 * alpha_mul),
+                    rgba(sr, sg, sb, 0.05 * alpha_mul),
+                );
+                draw_ring(
+                    &res.d2d_ctx,
+                    cx,
+                    cy,
+                    r,
+                    rgba(0, 0, 0, 0.0),
+                    rgba(sr, sg, sb, 0.92 * alpha_mul),
+                    ring_stroke,
+                    Some(&res.strokes.dash_hunt),
+                );
+                let lbl = if target.visible_now || target.missing_secs < 3 {
+                    format!("抓·{}", target.hero_name)
+                } else {
+                    let pct = (target.primary_prob * 100.0).round() as i32;
+                    format!("{} {}%", target.hero_name, pct)
+                };
+                let lbl_w = 88.0 * s;
+                let lbl_h = label_size * 1.35;
+                let lbl_x = (cx - lbl_w * 0.5).clamp(map_x0, (map_x0 + map_w - lbl_w).max(0.0));
+                let lbl_y = (cy - r - lbl_h).max(map_y0 + 1.0);
+                draw_outlined_map_label(
+                    res,
+                    &lbl,
+                    label_size * 0.94,
+                    rgba(253, 230, 138, 0.96 * alpha_mul),
+                    outline_col,
+                    1.4 * s,
+                    d2d_rect(lbl_x, lbl_y, lbl_w, lbl_h),
+                    1,
+                );
+            }
         }
-        let _ = GdipDeleteGraphics(g);
-        let _ = GdipDisposeImage(bmp as *mut GpImage);
+        TacticalHudMode::Hidden => {}
+    }
+
+    // ========================================================================
+    // 4. Fog-Only Ghosted Last-Seen Avatars (Age-Attenuated De-Noising)
+    // ========================================================================
+    if snap.mode != TacticalHudMode::Hidden {
+        let ghost_sz = (map_w * 0.078).clamp(17.0, 40.0);
+        let ghost_r = ghost_sz * 0.50;
+        let edge_pad = ghost_r + 2.0 * s;
+
+        let mut ghost_entries: Vec<(&crate::tactical_engine::EnemyCardSummary, f32, f32)> =
+            Vec::new();
+        for enemy in &snap.enemies {
+            if !enemy.alive || enemy.visible_now || !enemy.ever_seen {
+                continue;
+            }
+            let Some(last_uv) = enemy.last_seen_uv else {
+                continue;
+            };
+            let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(last_uv[0], last_uv[1]);
+            let gx = (map_x0 + bu.clamp(0.03, 0.97) * map_w)
+                .clamp(map_x0 + edge_pad, (map_x0 + map_w - edge_pad).max(map_x0));
+            let gy = (map_y0 + bv.clamp(0.03, 0.97) * map_h)
+                .clamp(map_y0 + edge_pad, (map_y0 + map_h - edge_pad).max(map_y0));
+            ghost_entries.push((enemy, gx, gy));
+        }
+
+        // Gently separate overlapping ghosts
+        let min_sep = ghost_sz * 0.76;
+        let mut placed: Vec<(f32, f32)> =
+            ghost_entries.iter().map(|&(_, gx, gy)| (gx, gy)).collect();
+        for i in 0..placed.len() {
+            for j in (i + 1)..placed.len() {
+                let dx = placed[j].0 - placed[i].0;
+                let dy = placed[j].1 - placed[i].1;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < min_sep {
+                    let push = (min_sep - dist) * 0.52;
+                    let (ux, uy) = if dist > 0.5 {
+                        (dx / dist, dy / dist)
+                    } else {
+                        let ang = (i as f32) * 1.25 + 0.4;
+                        (ang.cos(), ang.sin())
+                    };
+                    placed[i].0 = (placed[i].0 - ux * push)
+                        .clamp(map_x0 + edge_pad, (map_x0 + map_w - edge_pad).max(map_x0));
+                    placed[i].1 = (placed[i].1 - uy * push)
+                        .clamp(map_y0 + edge_pad, (map_y0 + map_h - edge_pad).max(map_y0));
+                    placed[j].0 = (placed[j].0 + ux * push)
+                        .clamp(map_x0 + edge_pad, (map_x0 + map_w - edge_pad).max(map_x0));
+                    placed[j].1 = (placed[j].1 + uy * push)
+                        .clamp(map_y0 + edge_pad, (map_y0 + map_h - edge_pad).max(map_y0));
+                }
+            }
+        }
+
+        for ((enemy, _, _), (gx, gy)) in ghost_entries.into_iter().zip(placed) {
+            // De-noising age attenuation: fresh flashes stay sharp; >25s ghosts soften gracefully
+            let age_fade = if enemy.missing_secs <= 12 {
+                1.0
+            } else if enemy.missing_secs <= 25 {
+                0.86
+            } else {
+                (0.76 - ((enemy.missing_secs - 25) as f32 / 60.0) * 0.24).clamp(0.50, 0.76)
+            };
+            let ghost_alpha = (alpha_mul * age_fade).clamp(0.45, 0.88);
+            let is_fresh_ghost = enemy.missing_secs <= 6;
+
+            if is_fresh_ghost {
+                let fresh_fade = (1.0 - (enemy.missing_secs as f32 / 7.5)).clamp(0.35, 1.0);
+                draw_ring(
+                    &res.d2d_ctx,
+                    gx,
+                    gy,
+                    ghost_r + (2.2 + 0.6 * pulse) * s,
+                    rgba(0, 0, 0, 0.0),
+                    rgba(251, 191, 36, 0.88 * ghost_alpha * fresh_fade),
+                    (1.45 * s).max(1.2),
+                    None,
+                );
+            }
+            draw_ring(
+                &res.d2d_ctx,
+                gx,
+                gy,
+                ghost_r,
+                rgba(8, 12, 22, 0.34 * ghost_alpha),
+                if is_fresh_ghost {
+                    rgba(251, 191, 36, 0.86 * ghost_alpha)
+                } else {
+                    rgba(248, 113, 113, 0.72 * ghost_alpha)
+                },
+                (1.3 * s).max(1.1),
+                Some(&res.strokes.dash_ghost),
+            );
+
+            // Pre-disappearance exit heading chevron (first 18s)
+            if enemy.missing_secs <= 18 && enemy.last_facing_confidence >= 0.30 {
+                if let Some([hx_w, hy_w]) = enemy.last_facing_world {
+                    let norm = (hx_w * hx_w + hy_w * hy_w).sqrt();
+                    if norm > 1e-4 {
+                        let ux = hx_w / norm;
+                        let uy = -hy_w / norm;
+                        let dir_fade = if enemy.missing_secs <= 12 {
+                            1.0
+                        } else {
+                            (1.0 - (enemy.missing_secs - 12) as f32 / 8.0).clamp(0.45, 1.0)
+                        };
+                        let chev_a = (ghost_alpha * dir_fade).clamp(0.35, 0.95);
+                        let head_len = (5.0 * s).clamp(3.8, 9.0);
+                        let half_w = (3.2 * s).clamp(2.4, 5.8);
+                        let r_base = ghost_r + 0.4 * s;
+                        let base_x = gx + ux * r_base;
+                        let base_y = gy + uy * r_base;
+                        let tip_x = gx + ux * (r_base + head_len);
+                        let tip_y = gy + uy * (r_base + head_len);
+                        let px = -uy * half_w;
+                        let py = ux * half_w;
+
+                        if let Ok(geo) = res.d2d_factory.CreatePathGeometry() {
+                            if let Ok(sink) = geo.Open() {
+                                sink.BeginFigure(pt(tip_x, tip_y), D2D1_FIGURE_BEGIN_FILLED);
+                                sink.AddLine(pt(base_x + px, base_y + py));
+                                sink.AddLine(pt(base_x - px, base_y - py));
+                                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                                if sink.Close().is_ok() {
+                                    if let Ok(obr) = res.d2d_ctx.CreateSolidColorBrush(
+                                        &rgba(6, 10, 18, 0.88 * chev_a),
+                                        None,
+                                    ) {
+                                        res.d2d_ctx.DrawGeometry(
+                                            &geo,
+                                            &obr,
+                                            (1.5 * s).max(1.2),
+                                            Some(&res.strokes.solid_round),
+                                        );
+                                    }
+                                    if let Ok(fbr) = res.d2d_ctx.CreateSolidColorBrush(
+                                        &rgba(251, 191, 36, 0.94 * chev_a),
+                                        None,
+                                    ) {
+                                        res.d2d_ctx.FillGeometry(&geo, &fbr, None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(gpu_ic) = res.gpu_icons.get(&enemy.hero_id) {
+                let pad_sz = ghost_sz * 1.12;
+                let dst = d2d_rect(gx - pad_sz * 0.5, gy - pad_sz * 0.5, pad_sz, pad_sz);
+                res.d2d_ctx.DrawBitmap(
+                    &gpu_ic.ghost,
+                    Some(&dst),
+                    ghost_alpha,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            } else {
+                let short: String = enemy.hero_name.chars().take(2).collect();
+                draw_text_rect(
+                    res,
+                    &short,
+                    (7.6 * s).max(7.5),
+                    true,
+                    rgba(254, 202, 202, 0.88 * ghost_alpha),
+                    d2d_rect(gx - ghost_r, gy - ghost_r, ghost_sz, ghost_sz),
+                    1,
+                );
+            }
+
+            let lbl = if enemy.missing_secs == 0 {
+                "刚".to_string()
+            } else {
+                format!("{}s", enemy.missing_secs)
+            };
+            let lbl_sz = (8.0 * s).max(7.8);
+            let lbl_w = 34.0 * s;
+            let lbl_h = lbl_sz * 1.28;
+            let lbl_x =
+                (gx - lbl_w * 0.5).clamp(map_x0 + 1.0, (map_x0 + map_w - lbl_w - 1.0).max(map_x0));
+            let lbl_y = if gy + ghost_r + lbl_h <= map_y0 + map_h - 1.0 {
+                gy + ghost_r - 1.0 * s
+            } else {
+                (gy - ghost_r - lbl_h + 1.0 * s).max(map_y0 + 1.0)
+            };
+            let lbl_col = if is_fresh_ghost {
+                rgba(254, 240, 138, 0.96 * ghost_alpha)
+            } else {
+                rgba(254, 202, 202, 0.90 * ghost_alpha)
+            };
+            draw_outlined_map_label(
+                res,
+                &lbl,
+                lbl_sz,
+                lbl_col,
+                outline_col,
+                1.2 * s,
+                d2d_rect(lbl_x, lbl_y, lbl_w, lbl_h),
+                1,
+            );
+        }
     }
 
     regions
+}
+
+// ============================================================================
+// Direct2D Offscreen Staging Readback (Used by Unit Tests Without OS Window)
+// ============================================================================
+
+#[cfg(test)]
+fn render_into_pargb_buffer_d2d(
+    buf: &mut [u8],
+    layout: OverlayLayout,
+    snap: &TacticalSnapshotPayload,
+    map_overlay_opacity: f32,
+    selected_enemy_id: Option<u32>,
+    icon_cache: &HashMap<u32, Option<CachedHeroIcon>>,
+) -> Vec<HitRegion> {
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    };
+
+    let w = layout.win_w;
+    let h = layout.win_h;
+    assert_eq!(buf.len(), (w * h * 4) as usize);
+
+    unsafe {
+        let mut res = D2dResources::new(false).expect("D2D WARP/HW offscreen init");
+        res.sync_gpu_icons(icon_cache);
+
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt_tex: Option<ID3D11Texture2D> = None;
+        res.d3d_device
+            .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+            .expect("create RT texture");
+        let rt_tex = rt_tex.expect("RT tex");
+
+        let mut staging_desc = rt_desc;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.BindFlags = 0;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging_tex: Option<ID3D11Texture2D> = None;
+        res.d3d_device
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+            .expect("create staging texture");
+        let staging_tex = staging_tex.expect("staging tex");
+
+        let surface: IDXGISurface = rt_tex.cast().expect("cast IDXGISurface");
+        let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let target_bmp = res
+            .d2d_ctx
+            .CreateBitmapFromDxgiSurface(&surface, Some(&bmp_props))
+            .expect("create D2D target bitmap");
+        res.d2d_ctx.SetTarget(&target_bmp);
+
+        res.d2d_ctx.BeginDraw();
+        let regions = draw_overlay_d2d(
+            &mut res,
+            layout,
+            snap,
+            map_overlay_opacity,
+            selected_enemy_id,
+            0.5,
+        );
+        res.d2d_ctx.EndDraw(None, None).expect("D2D EndDraw");
+
+        res.d3d_ctx.CopyResource(&staging_tex, &rt_tex);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        res.d3d_ctx
+            .Map(&staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .expect("Map staging texture");
+        let row_bytes = (w * 4) as usize;
+        let pitch = mapped.RowPitch as usize;
+        let src_ptr = mapped.pData as *const u8;
+        for y in 0..(h as usize) {
+            std::ptr::copy_nonoverlapping(
+                src_ptr.add(y * pitch),
+                buf.as_mut_ptr().add(y * row_bytes),
+                row_bytes,
+            );
+        }
+        res.d3d_ctx.Unmap(&staging_tex, 0);
+
+        regions
+    }
 }
 
 #[cfg(test)]
@@ -2596,10 +2885,8 @@ mod tests {
     use crate::map_data::TacticalZoneId;
     use crate::tactical_engine::{EnemyCardSummary, EnemyItemBadge};
 
-    #[test]
-    fn render_overlay_pixels_preserves_transparent_minimap_background() {
-        assert!(ensure_gdiplus_started());
-        let layout = OverlayLayout {
+    fn test_layout() -> OverlayLayout {
+        OverlayLayout {
             win_x: 0,
             win_y: 1470,
             win_w: 488,
@@ -2611,7 +2898,12 @@ mod tests {
             map_w: 488,
             map_h: 488,
             ui_scale: 2.0,
-        };
+        }
+    }
+
+    #[test]
+    fn render_overlay_pixels_preserves_transparent_minimap_background() {
+        let layout = test_layout();
         let snap = TacticalSnapshotPayload {
             patch: TARGET_DOTA_PATCH.to_string(),
             clock_time: 720,
@@ -2689,183 +2981,13 @@ mod tests {
         icons.insert(2, CachedHeroIcon::from_rgba_image(&synth_icon));
 
         let mut buf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
-        let regions =
-            render_into_pargb_buffer(buf.as_mut_ptr(), layout, &snap, 0.75, Some(2), &icons);
+        let regions = render_into_pargb_buffer_d2d(&mut buf, layout, &snap, 0.75, Some(2), &icons);
 
-        // 1. Verify hit regions for mode pill, enemy card, quick-toggle items, and close button
         assert!(
             regions.len() >= 9,
             "expected >=9 hit regions, got {}",
             regions.len()
         );
-
-        // 2. Verify minimap area is >90% completely transparent (A == 0), zero white box!
-        let mut map_total = 0usize;
-        let mut map_transparent = 0usize;
-        let mut map_drawn = 0usize;
-        for y in layout.strip_h..layout.win_h {
-            for x in 0..layout.win_w {
-                let idx = ((y * layout.win_w + x) * 4) as usize;
-                let a = buf[idx + 3];
-                map_total += 1;
-                if a == 0 {
-                    map_transparent += 1;
-                } else {
-                    map_drawn += 1;
-                }
-            }
-        }
-        let transparent_ratio = map_transparent as f32 / map_total as f32;
-        assert!(
-            transparent_ratio > 0.90,
-            "minimap overlay must stay >90% transparent, got {:.2}%",
-            transparent_ratio * 100.0
-        );
-        assert!(
-            map_drawn > 500,
-            "expected vector rings/labels drawn on minimap, got {map_drawn} px"
-        );
-    }
-
-    #[test]
-    fn render_farm_route_overlay_draws_route_and_keeps_minimap_mostly_transparent() {
-        assert!(ensure_gdiplus_started());
-        let layout = OverlayLayout {
-            win_x: 0,
-            win_y: 1470,
-            win_w: 488,
-            win_h: 690,
-            strip_h: 202,
-            strip_box_h: 128,
-            quick_bar_h: 56,
-            gap: 8,
-            map_w: 488,
-            map_h: 488,
-            ui_scale: 2.0,
-        };
-        let route = FarmRoutePlan {
-            patch: TARGET_DOTA_PATCH.to_string(),
-            minute_bucket: 15,
-            secs_left_in_minute: 34,
-            planned_at_clock: 926,
-            total_expected_gold: 615,
-            total_expected_xp: 980,
-            steps: vec![
-                crate::farm_planner::FarmRouteStep {
-                    step_index: 1,
-                    kind: FarmStepKind::LaneWave,
-                    node_key: "lane:2:900".to_string(),
-                    label_zh: "下路兵线".to_string(),
-                    world_pos: [600.0, -6100.0],
-                    uv: [0.53, 0.82],
-                    zone_id: TacticalZoneId::RadiantMainJungle,
-                    eta_secs: 4.5,
-                    clear_secs: 4.0,
-                    is_next_minute: false,
-                    via_twin_gate: false,
-                    twin_gate_uvs: None,
-                    via_tp: false,
-                    tp_tower_uv: None,
-                    expected_gold: 215.0,
-                    expected_xp: 297.0,
-                    risk_score: 0.14,
-                    stack_second: None,
-                },
-                crate::farm_planner::FarmRouteStep {
-                    step_index: 2,
-                    kind: FarmStepKind::NeutralCamp,
-                    node_key: "camp:5".to_string(),
-                    label_zh: "主野大野".to_string(),
-                    world_pos: [-1450.0, -3350.0],
-                    uv: [0.42, 0.68],
-                    zone_id: TacticalZoneId::RadiantMainJungle,
-                    eta_secs: 15.0,
-                    clear_secs: 5.5,
-                    is_next_minute: false,
-                    via_twin_gate: false,
-                    twin_gate_uvs: None,
-                    via_tp: false,
-                    tp_tower_uv: None,
-                    expected_gold: 95.0,
-                    expected_xp: 150.0,
-                    risk_score: 0.15,
-                    stack_second: None,
-                },
-                crate::farm_planner::FarmRouteStep {
-                    step_index: 3,
-                    kind: FarmStepKind::AncientCamp,
-                    node_key: "camp_next:7".to_string(),
-                    label_zh: "三角远古".to_string(),
-                    world_pos: [-5024.0, -96.0],
-                    uv: [0.23, 0.50],
-                    zone_id: TacticalZoneId::RadiantTriangle,
-                    eta_secs: 36.0,
-                    clear_secs: 7.5,
-                    is_next_minute: true,
-                    via_twin_gate: false,
-                    twin_gate_uvs: None,
-                    via_tp: false,
-                    tp_tower_uv: None,
-                    expected_gold: 165.0,
-                    expected_xp: 314.0,
-                    risk_score: 0.12,
-                    stack_second: None,
-                },
-            ],
-            summary_short: "剩34s +615g · 下路兵线→主野大野→三角远古".to_string(),
-            replan_reason: "初始化路线".to_string(),
-            role_style: crate::hero_farm_profile::FarmRoleStyle::SafeCarry,
-        };
-        let snap = TacticalSnapshotPayload {
-            patch: TARGET_DOTA_PATCH.to_string(),
-            clock_time: 926,
-            daytime: true,
-            mode: TacticalHudMode::Farm,
-            click_through: true,
-            ally_side: Side::Radiant,
-            self_uv: Some([0.48, 0.78]),
-            smoke_risk: RiskLevel::Safe,
-            global_alerts: Vec::new(),
-            zones: vec![ZoneDecisionState {
-                zone_id: TacticalZoneId::DireTriangle,
-                zh_name: "夜魇三角".to_string(),
-                center_uv: [0.73, 0.50],
-                radius_uv: 0.11,
-                danger_score: 0.80,
-                farm_yield_score: 0.70,
-                farm_rec_score: 0.0,
-                risk_level: RiskLevel::Critical,
-                expected_enemies: 1.5,
-                top_threat_hero: None,
-                has_ally_tower: false,
-                has_ally_vision: false,
-                reason_short: "高危".to_string(),
-            }],
-            top_safe_farm: Vec::new(),
-            top_danger_zones: vec![TacticalZoneId::DireTriangle],
-            hunt_targets: Vec::new(),
-            enemies: Vec::new(),
-            summary_line: "剩34s +615g · 下路兵线→主野大野→三角远古 · 禁:夜魇三角".to_string(),
-            farm_route: Some(route),
-            simulated_enemy_waves: vec![crate::lane_forecast::SimulatedEnemyWave {
-                lane: 1,
-                wave_spawn_clock: 900,
-                progress_rad_to_dire: 0.72,
-                stop_progress_rad_to_dire: 0.48,
-                world_pos: [1800.0, 1600.0],
-                uv: [0.60, 0.41],
-                meet_uv: [0.49, 0.51],
-                march_path_uvs: vec![[0.60, 0.41], [0.55, 0.46], [0.49, 0.51]],
-                eta_to_meet_secs: 12.0,
-                is_clashing: false,
-                is_flagbearer: true,
-                is_simulated_fog: true,
-            }],
-        };
-
-        let mut buf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
-        let _ =
-            render_into_pargb_buffer(buf.as_mut_ptr(), layout, &snap, 0.78, None, &HashMap::new());
 
         let mut map_total = 0usize;
         let mut map_transparent = 0usize;
@@ -2884,31 +3006,158 @@ mod tests {
         let transparent_ratio = map_transparent as f32 / map_total as f32;
         assert!(
             transparent_ratio > 0.88,
-            "farm route overlay must keep >88% minimap transparent, got {:.2}%",
+            "Direct2D minimap overlay must stay >88% transparent, got {:.2}%",
+            transparent_ratio * 100.0
+        );
+        assert!(
+            map_drawn > 500,
+            "expected vector rings/labels drawn on minimap, got {map_drawn} px"
+        );
+    }
+
+    #[test]
+    fn render_farm_route_overlay_draws_route_and_keeps_minimap_mostly_transparent() {
+        let layout = test_layout();
+        let route = FarmRoutePlan {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            minute_bucket: 15,
+            secs_left_in_minute: 28,
+            planned_at_clock: 932,
+            total_expected_gold: 430,
+            total_expected_xp: 610,
+            steps: vec![
+                crate::farm_planner::FarmRouteStep {
+                    step_index: 1,
+                    kind: FarmStepKind::LaneWave,
+                    node_key: "lane:2:930".to_string(),
+                    label_zh: "下路兵线".to_string(),
+                    world_pos: [600.0, -6100.0],
+                    uv: [0.54, 0.82],
+                    zone_id: TacticalZoneId::RadiantMainJungle,
+                    eta_secs: 4.5,
+                    clear_secs: 4.0,
+                    is_next_minute: false,
+                    via_twin_gate: false,
+                    twin_gate_uvs: None,
+                    via_tp: false,
+                    tp_tower_uv: None,
+                    expected_gold: 215.0,
+                    expected_xp: 297.0,
+                    risk_score: 0.14,
+                    stack_second: None,
+                },
+                crate::farm_planner::FarmRouteStep {
+                    step_index: 2,
+                    kind: FarmStepKind::NeutralCamp,
+                    node_key: "camp:5".to_string(),
+                    label_zh: "主野大野".to_string(),
+                    world_pos: [-1400.0, -3400.0],
+                    uv: [0.43, 0.68],
+                    zone_id: TacticalZoneId::RadiantMainJungle,
+                    eta_secs: 14.0,
+                    clear_secs: 4.8,
+                    is_next_minute: false,
+                    via_twin_gate: false,
+                    twin_gate_uvs: None,
+                    via_tp: false,
+                    tp_tower_uv: None,
+                    expected_gold: 112.0,
+                    expected_xp: 175.0,
+                    risk_score: 0.12,
+                    stack_second: None,
+                },
+                crate::farm_planner::FarmRouteStep {
+                    step_index: 3,
+                    kind: FarmStepKind::AncientCamp,
+                    node_key: "camp_next:2".to_string(),
+                    label_zh: "2层远古".to_string(),
+                    world_pos: [-5024.0, -96.0],
+                    uv: [0.24, 0.51],
+                    zone_id: TacticalZoneId::RadiantTriangle,
+                    eta_secs: 30.5,
+                    clear_secs: 6.5,
+                    is_next_minute: true,
+                    via_twin_gate: false,
+                    twin_gate_uvs: None,
+                    via_tp: false,
+                    tp_tower_uv: None,
+                    expected_gold: 220.0,
+                    expected_xp: 310.0,
+                    risk_score: 0.10,
+                    stack_second: None,
+                },
+            ],
+            summary_short: "剩28s +430g · 下路兵线→主野大野 ⇢ 2层远古".to_string(),
+            replan_reason: "初始化路线".to_string(),
+            role_style: crate::hero_farm_profile::FarmRoleStyle::SafeCarry,
+        };
+        let snap = TacticalSnapshotPayload {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            clock_time: 932,
+            daytime: true,
+            mode: TacticalHudMode::Farm,
+            click_through: true,
+            ally_side: Side::Radiant,
+            self_uv: Some([0.48, 0.78]),
+            smoke_risk: RiskLevel::Safe,
+            global_alerts: Vec::new(),
+            zones: vec![ZoneDecisionState {
+                zone_id: TacticalZoneId::DireTriangle,
+                zh_name: "夜魇三角".to_string(),
+                center_uv: [0.70, 0.30],
+                radius_uv: 0.11,
+                danger_score: 0.78,
+                farm_yield_score: 0.70,
+                farm_rec_score: 0.05,
+                risk_level: RiskLevel::Critical,
+                expected_enemies: 1.5,
+                top_threat_hero: Some(2),
+                has_ally_tower: false,
+                has_ally_vision: false,
+                reason_short: "高危".to_string(),
+            }],
+            top_safe_farm: vec![TacticalZoneId::RadiantMainJungle],
+            top_danger_zones: vec![TacticalZoneId::DireTriangle],
+            hunt_targets: Vec::new(),
+            enemies: Vec::new(),
+            summary_line: route.summary_short.clone(),
+            farm_route: Some(route),
+            simulated_enemy_waves: Vec::new(),
+        };
+
+        let icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
+        let mut buf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
+        let _ = render_into_pargb_buffer_d2d(&mut buf, layout, &snap, 0.85, None, &icons);
+
+        let mut map_total = 0usize;
+        let mut map_transparent = 0usize;
+        let mut map_drawn = 0usize;
+        for y in layout.strip_h..layout.win_h {
+            for x in 0..layout.win_w {
+                let a = buf[((y * layout.win_w + x) * 4 + 3) as usize];
+                map_total += 1;
+                if a == 0 {
+                    map_transparent += 1;
+                } else {
+                    map_drawn += 1;
+                }
+            }
+        }
+        let transparent_ratio = map_transparent as f32 / map_total as f32;
+        assert!(
+            transparent_ratio > 0.86,
+            "Direct2D farm route overlay must keep >86% minimap transparent, got {:.2}%",
             transparent_ratio * 100.0
         );
         assert!(
             map_drawn > 1200,
-            "expected route polyline, badges, and danger ring drawn, got {map_drawn} px"
+            "expected Step 1 glow beacon, Step 2, anchor diamond, and danger wash drawn, got {map_drawn} px"
         );
     }
 
     #[test]
     fn render_ghost_avatar_at_last_seen_uv_and_skips_visible_or_dead_enemies() {
-        assert!(ensure_gdiplus_started());
-        let layout = OverlayLayout {
-            win_x: 0,
-            win_y: 1470,
-            win_w: 488,
-            win_h: 690,
-            strip_h: 202,
-            strip_box_h: 128,
-            quick_bar_h: 56,
-            gap: 8,
-            map_w: 488,
-            map_h: 488,
-            ui_scale: 2.0,
-        };
+        let layout = test_layout();
         let last_uv = [0.28f32, 0.30f32];
         let pred_uv = [0.76f32, 0.76f32];
         let vis_uv = [0.74f32, 0.26f32];
@@ -3001,7 +3250,7 @@ mod tests {
         icons.insert(26, CachedHeroIcon::from_rgba_image(&synth_icon));
 
         let mut buf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
-        let _ = render_into_pargb_buffer(buf.as_mut_ptr(), layout, &snap, 0.80, None, &icons);
+        let _ = render_into_pargb_buffer_d2d(&mut buf, layout, &snap, 0.80, None, &icons);
 
         let sample_box = |uv: [f32; 2]| -> (usize, u8) {
             let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(uv[0], uv[1]);
@@ -3051,20 +3300,7 @@ mod tests {
 
     #[test]
     fn render_fresh_zero_sec_flash_ghost_immediately_with_amber_highlight_ring() {
-        assert!(ensure_gdiplus_started());
-        let layout = OverlayLayout {
-            win_x: 0,
-            win_y: 1470,
-            win_w: 488,
-            win_h: 690,
-            strip_h: 202,
-            strip_box_h: 128,
-            quick_bar_h: 56,
-            gap: 8,
-            map_w: 488,
-            map_h: 488,
-            ui_scale: 2.0,
-        };
+        let layout = test_layout();
         let flash_uv = [0.68f32, 0.32f32];
         let snap = TacticalSnapshotPayload {
             patch: TARGET_DOTA_PATCH.to_string(),
@@ -3113,7 +3349,7 @@ mod tests {
         icons.insert(75, CachedHeroIcon::from_rgba_image(&synth_icon));
 
         let mut buf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
-        let _ = render_into_pargb_buffer(buf.as_mut_ptr(), layout, &snap, 0.80, None, &icons);
+        let _ = render_into_pargb_buffer_d2d(&mut buf, layout, &snap, 0.80, None, &icons);
 
         let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(flash_uv[0], flash_uv[1]);
         let cx = (bu * layout.map_w as f32).round() as i32;
@@ -3122,7 +3358,7 @@ mod tests {
         for dy in -28..=28 {
             for dx in -28..=28 {
                 let d = ((dx * dx + dy * dy) as f32).sqrt();
-                if (20.0..=27.0).contains(&d) {
+                if (19.0..=27.0).contains(&d) {
                     let x = (cx + dx).clamp(0, layout.win_w as i32 - 1) as u32;
                     let y = (cy + dy).clamp(layout.strip_h as i32, layout.win_h as i32 - 1) as u32;
                     let off = ((y * layout.win_w + x) * 4) as usize;
@@ -3137,5 +3373,258 @@ mod tests {
             amber_ring_px > 40,
             "fresh 0s flash ghost must display warm amber attention ring, got {amber_ring_px} px"
         );
+    }
+
+    #[test]
+    fn direct2d_safe_state_suppresses_low_danger_clutter_and_keeps_minimap_ultra_clean() {
+        let layout = test_layout();
+        let snap = TacticalSnapshotPayload {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            clock_time: 600,
+            daytime: true,
+            mode: TacticalHudMode::Farm,
+            click_through: true,
+            ally_side: Side::Radiant,
+            self_uv: Some([0.32, 0.72]),
+            smoke_risk: RiskLevel::Safe,
+            global_alerts: Vec::new(),
+            zones: vec![ZoneDecisionState {
+                zone_id: TacticalZoneId::MidRiver,
+                zh_name: "中路河道".to_string(),
+                center_uv: [0.50, 0.50],
+                radius_uv: 0.11,
+                danger_score: 0.25, // Below 0.42 danger gate -> must stay completely hidden!
+                farm_yield_score: 0.50,
+                farm_rec_score: 0.40,
+                risk_level: RiskLevel::Safe,
+                expected_enemies: 0.2,
+                top_threat_hero: None,
+                has_ally_tower: false,
+                has_ally_vision: false,
+                reason_short: "安全".to_string(),
+            }],
+            top_safe_farm: Vec::new(),
+            top_danger_zones: vec![TacticalZoneId::MidRiver],
+            hunt_targets: Vec::new(),
+            enemies: Vec::new(),
+            summary_line: "安全发育".to_string(),
+            farm_route: None,
+            simulated_enemy_waves: Vec::new(),
+        };
+
+        let icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
+        let mut buf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
+        let _ = render_into_pargb_buffer_d2d(&mut buf, layout, &snap, 0.80, None, &icons);
+
+        let mut non_zero_map_px = 0usize;
+        for y in layout.strip_h..layout.win_h {
+            for x in 0..layout.win_w {
+                if buf[((y * layout.win_w + x) * 4 + 3) as usize] > 0 {
+                    non_zero_map_px += 1;
+                }
+            }
+        }
+        assert_eq!(
+            non_zero_map_px, 0,
+            "safe low-danger zone (<0.42) with no active route must leave minimap 100% transparent"
+        );
+    }
+
+    #[test]
+    fn direct2d_reused_gpu_context_renders_full_tactical_frame_fast() {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+
+        let layout = test_layout();
+        let route = FarmRoutePlan {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            minute_bucket: 15,
+            secs_left_in_minute: 28,
+            planned_at_clock: 932,
+            total_expected_gold: 430,
+            total_expected_xp: 610,
+            steps: vec![
+                crate::farm_planner::FarmRouteStep {
+                    step_index: 1,
+                    kind: FarmStepKind::LaneWave,
+                    node_key: "lane:2:930".to_string(),
+                    label_zh: "下路兵线".to_string(),
+                    world_pos: [600.0, -6100.0],
+                    uv: [0.54, 0.82],
+                    zone_id: TacticalZoneId::RadiantMainJungle,
+                    eta_secs: 4.5,
+                    clear_secs: 4.0,
+                    is_next_minute: false,
+                    via_twin_gate: false,
+                    twin_gate_uvs: None,
+                    via_tp: false,
+                    tp_tower_uv: None,
+                    expected_gold: 215.0,
+                    expected_xp: 297.0,
+                    risk_score: 0.14,
+                    stack_second: None,
+                },
+                crate::farm_planner::FarmRouteStep {
+                    step_index: 2,
+                    kind: FarmStepKind::NeutralCamp,
+                    node_key: "camp:5".to_string(),
+                    label_zh: "主野大野".to_string(),
+                    world_pos: [-1400.0, -3400.0],
+                    uv: [0.43, 0.68],
+                    zone_id: TacticalZoneId::RadiantMainJungle,
+                    eta_secs: 14.0,
+                    clear_secs: 4.8,
+                    is_next_minute: false,
+                    via_twin_gate: false,
+                    twin_gate_uvs: None,
+                    via_tp: false,
+                    tp_tower_uv: None,
+                    expected_gold: 112.0,
+                    expected_xp: 175.0,
+                    risk_score: 0.12,
+                    stack_second: None,
+                },
+                crate::farm_planner::FarmRouteStep {
+                    step_index: 3,
+                    kind: FarmStepKind::AncientCamp,
+                    node_key: "camp_next:2".to_string(),
+                    label_zh: "2层远古".to_string(),
+                    world_pos: [-5024.0, -96.0],
+                    uv: [0.24, 0.51],
+                    zone_id: TacticalZoneId::RadiantTriangle,
+                    eta_secs: 30.5,
+                    clear_secs: 6.5,
+                    is_next_minute: true,
+                    via_twin_gate: false,
+                    twin_gate_uvs: None,
+                    via_tp: false,
+                    tp_tower_uv: None,
+                    expected_gold: 220.0,
+                    expected_xp: 310.0,
+                    risk_score: 0.10,
+                    stack_second: None,
+                },
+            ],
+            summary_short: "剩28s +430g · 下路兵线→主野大野 ⇢ 2层远古".to_string(),
+            replan_reason: "初始化路线".to_string(),
+            role_style: crate::hero_farm_profile::FarmRoleStyle::SafeCarry,
+        };
+        let snap = TacticalSnapshotPayload {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            clock_time: 932,
+            daytime: true,
+            mode: TacticalHudMode::Farm,
+            click_through: true,
+            ally_side: Side::Radiant,
+            self_uv: Some([0.48, 0.78]),
+            smoke_risk: RiskLevel::Safe,
+            global_alerts: Vec::new(),
+            zones: vec![ZoneDecisionState {
+                zone_id: TacticalZoneId::DireTriangle,
+                zh_name: "夜魇三角".to_string(),
+                center_uv: [0.70, 0.30],
+                radius_uv: 0.11,
+                danger_score: 0.78,
+                farm_yield_score: 0.70,
+                farm_rec_score: 0.05,
+                risk_level: RiskLevel::Critical,
+                expected_enemies: 1.5,
+                top_threat_hero: Some(2),
+                has_ally_tower: false,
+                has_ally_vision: false,
+                reason_short: "高危".to_string(),
+            }],
+            top_safe_farm: vec![TacticalZoneId::RadiantMainJungle],
+            top_danger_zones: vec![TacticalZoneId::DireTriangle],
+            hunt_targets: Vec::new(),
+            enemies: vec![EnemyCardSummary {
+                hero_id: 2,
+                hero_name: "斧王".to_string(),
+                assigned_pos: 3,
+                alive: true,
+                visible_now: false,
+                ever_seen: true,
+                missing_secs: 5,
+                last_seen_uv: Some([0.65, 0.35]),
+                last_facing_world: Some([-0.707, -0.707]),
+                last_facing_confidence: 0.80,
+                predicted_zone: TacticalZoneId::DireTriangle,
+                predicted_uv: [0.66, 0.36],
+                predicted_prob: 0.58,
+                needs_inspect: false,
+                inspect_hint: None,
+                item_badges: Vec::new(),
+            }],
+            summary_line: route.summary_short.clone(),
+            farm_route: Some(route),
+            simulated_enemy_waves: Vec::new(),
+        };
+
+        let mut icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
+        let synth_icon = image::RgbaImage::from_pixel(32, 32, image::Rgba([220, 60, 40, 255]));
+        icons.insert(2, CachedHeroIcon::from_rgba_image(&synth_icon));
+
+        unsafe {
+            let mut res = D2dResources::new(true).expect("D2D hardware/WARP init");
+            res.sync_gpu_icons(&icons);
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: layout.win_w,
+                Height: layout.win_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt_tex: Option<ID3D11Texture2D> = None;
+            res.d3d_device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+                .expect("create RT texture");
+            let surface: IDXGISurface = rt_tex.expect("RT tex").cast().expect("cast IDXGISurface");
+            let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let target_bmp = res
+                .d2d_ctx
+                .CreateBitmapFromDxgiSurface(&surface, Some(&bmp_props))
+                .expect("create D2D target bitmap");
+            res.d2d_ctx.SetTarget(&target_bmp);
+
+            // Warm up text format & glyph atlas cache (1st frame)
+            res.d2d_ctx.BeginDraw();
+            let _ = draw_overlay_d2d(&mut res, layout, &snap, 0.85, None, 0.5);
+            res.d2d_ctx.EndDraw(None, None).expect("warmup EndDraw");
+
+            let frames = 30u32;
+            let t0 = Instant::now();
+            for i in 0..frames {
+                let p = (i as f32 / frames as f32) * std::f32::consts::TAU;
+                res.d2d_ctx.BeginDraw();
+                let _ = draw_overlay_d2d(&mut res, layout, &snap, 0.85, None, 0.5 + 0.5 * p.sin());
+                res.d2d_ctx.EndDraw(None, None).expect("bench EndDraw");
+            }
+            let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            println!(
+                "Direct2D GPU reused-context avg frame time ({frames} frames): {avg_ms:.3} ms"
+            );
+            assert!(
+                avg_ms < 25.0,
+                "Direct2D frame render exceeded 25ms budget: {avg_ms:.3} ms"
+            );
+        }
     }
 }

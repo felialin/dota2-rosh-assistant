@@ -7,9 +7,9 @@
 //! 3. Fixed-coordinate minimap yellow-triangle icon probes from `MinimapTracker` to detect
 //!    teammate clears and blocked camps with occlusion-safe debouncing.
 
-use crate::gsi::SelfLiveHeroState;
 use crate::map_data::{CampTier, MapGeometry742a};
-use crate::minimap_tracker::{CampIconProbe, MinimapFrameResult};
+use crate::types::SelfLiveHeroState;
+use crate::vision::{CampIconProbe, MinimapFrameResult};
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,14 +94,18 @@ impl CampStateTracker {
             .unwrap_or(CampStatus::Unknown)
     }
 
-    #[cfg(test)]
-    pub fn force_camp_status_for_test(&mut self, idx: usize, status: CampStatus) {
+    pub fn set_camp_status(&mut self, idx: usize, status: CampStatus) {
         if let Some(e) = self.entries.get_mut(idx) {
             e.status = status;
             if status == CampStatus::Cleared {
                 e.stack_count = 0;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn force_camp_status_for_test(&mut self, idx: usize, status: CampStatus) {
+        self.set_camp_status(idx, status);
     }
 
     pub fn is_available_now(&self, idx: usize) -> bool {
@@ -438,12 +442,12 @@ fn dist2d(a: [f32; 2], b: [f32; 2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TARGET_DOTA_PATCH;
     use crate::map_data::{
         CampOrigin, MapOverviewBounds, NeutralCampAnchor, TacticalZone, TacticalZoneId,
         MAP_GEOMETRY_SCHEMA_VERSION,
     };
-    use crate::minimap_tracker::{CreepFrontState, VisionGrid32};
+    use crate::types::TARGET_DOTA_PATCH;
+    use crate::vision::{CreepFrontState, VisionGrid32};
     use std::collections::HashMap;
 
     fn sample_geom() -> MapGeometry742a {

@@ -5,9 +5,38 @@
 ## 运行
 
 ```powershell
-cargo run --manifest-path tools/replay_audit/Cargo.toml -- `
+# 单局解析（schema v4，含眼位/防御塔/兵线/肉山/精准时钟与英雄朝向）
+cargo run --release -p rosh-replay-audit -- `
   "D:\Steam\steamapps\common\dota 2 beta\game\dota\replays\9161056740.dem" `
-  "data\replay_audit\9161056740.json"
+  "data\replay_audit_v4\9161056740.json"
+
+# 批量解析本地全部 7.42a（game_build >= 7045）录像，严格过滤旧版本
+cargo run --release -p rosh-replay-audit -- batch-export `
+  "D:\Steam\steamapps\common\dota 2 beta\game\dota\replays" `
+  "data\replay_audit_v4" 7045
+```
+
+## Replay-in-the-Loop 统一核心回测与 CI 门禁（`rosh-core`）
+
+`rosh-replay-audit` 直接依赖纯函数核心 `crates/rosh-core`，与实时桌面端运行完全一致的决策与短视野规划代码：
+
+```powershell
+# 1. 导出与线上 bit-for-bit 一致的 32 维时空特征供 tools/fog_model 训练
+cargo run --release -p rosh-replay-audit -- export-features `
+  "data\replay_audit_v4" `
+  "$env:LOCALAPPDATA\dota2rosh\dota2-rosh-assistant\data\cache\map_geometry_7.42a.json" `
+  "data\replay_audit_v4\fog_features_7.42a.csv"
+
+# 2. 在 7.42a 录像上跑 Hold / Legacy-54-HMM / rosh-core GBDT + 短视野规划器统一评测
+cargo run --release -p rosh-replay-audit -- eval-core `
+  "data\replay_audit_v4" `
+  "$env:LOCALAPPDATA\dota2rosh\dota2-rosh-assistant\data\cache\map_geometry_7.42a.json" `
+  heldout
+
+# 3. 执行 CI 自动化门禁（任一指标不敌基线直接返回非零退出码）
+cargo run --release --locked -p rosh-replay-audit -- ci-gate `
+  "benchmarks\golden_7.42a.json.gz" `
+  "benchmarks\baseline_7.42a.json"
 ```
 
 ## 路线轨迹指标

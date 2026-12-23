@@ -19,8 +19,7 @@ cargo fmt --all -- --check
 cargo check --locked
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
-node --check assets/stratz_bridge.js
-node --check assets/d2pt_bridge.js
+python -m unittest discover -s tools/meta_snapshot -p "test_*.py" -v
 $html = Get-Content assets/hud.html -Raw
 $match = [regex]::Match($html, '<script>([\s\S]*)</script>')
 if (-not $match.Success) { throw 'HUD script block not found' }

@@ -7,10 +7,10 @@
 //!    alive states (`building_hp` + minimap outer towers) to anchor where waves actually meet.
 //! 3. Smooth occlusion fallback when hero icons or pings temporarily obscure a lane on the minimap.
 
-use crate::config::Side;
-use crate::gsi::SelfLiveHeroState;
 use crate::map_data::{lane_wave_expected_gold_742a, MapGeometry742a, TacticalZoneId};
-use crate::minimap_tracker::CreepFrontState;
+use crate::types::SelfLiveHeroState;
+use crate::types::Side;
+use crate::vision::CreepFrontState;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
@@ -978,10 +978,10 @@ pub fn lane_zh_name(lane: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TARGET_DOTA_PATCH;
     use crate::map_data::{
         MapOverviewBounds, TacticalZone, TacticalZoneId, MAP_GEOMETRY_SCHEMA_VERSION,
     };
+    use crate::types::TARGET_DOTA_PATCH;
 
     fn make_lane_geom() -> MapGeometry742a {
         let overview = MapOverviewBounds {

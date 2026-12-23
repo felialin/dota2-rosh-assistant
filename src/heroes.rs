@@ -510,3 +510,9 @@ fn download_portrait(client: &reqwest::blocking::Client, url: &str, out_path: &P
     };
     img.to_rgba8().save(out_path).is_ok()
 }
+
+impl rosh_core::types::HeroNameResolver for HeroDb {
+    fn hero_name(&self, hero_id: u32) -> String {
+        HeroDb::hero_name(self, hero_id)
+    }
+}

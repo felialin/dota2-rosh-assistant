@@ -2,6 +2,18 @@
 /target/
 tools/replay_audit/target/
 
+# Python ML training env & runs (keep source scripts and exported models)
+__pycache__/
+*.pyc
+tools/minimap_ml/.venv/
+tools/minimap_ml/__pycache__/
+tools/minimap_ml/runs/
+tools/minimap_ml/*.pt
+tools/minimap_ml/*.pth
+tools/fog_model/.venv/
+tools/fog_model/__pycache__/
+tools/fog_model/runs/
+
 # Local runtime data and diagnostics
 /data/
 /graphify-out/

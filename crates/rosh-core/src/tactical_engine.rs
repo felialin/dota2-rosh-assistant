@@ -3576,7 +3576,45 @@ mod tests {
         let priors = TacticalPriorsCatalog::load_embedded().expect("load 7.42a priors");
         assert_eq!(priors.patch, "7.42a");
         assert!(priors.key_items.len() >= 50);
-        assert!(priors.heroes.len() >= 50);
+        assert!(
+            priors.heroes.len() >= 128,
+            "all 128 Dota 2 7.42a heroes must have explicit tactical priors, found {}",
+            priors.heroes.len()
+        );
+        let unique_ids: std::collections::HashSet<u32> =
+            priors.heroes.iter().map(|h| h.hero_id).collect();
+        assert_eq!(
+            unique_ids.len(),
+            priors.heroes.len(),
+            "duplicate hero_id in tactical_priors_7.42a.json"
+        );
+        let valid_items: std::collections::HashSet<&str> =
+            priors.key_items.iter().map(|k| k.slug.as_str()).collect();
+        for h in &priors.heroes {
+            assert!(
+                (0.3..=1.6).contains(&h.base_catch_score),
+                "out-of-range catch score for hero {}",
+                h.hero_id
+            );
+            assert!(
+                (0.3..=1.6).contains(&h.base_burst_score),
+                "out-of-range burst score for hero {}",
+                h.hero_id
+            );
+            assert!(
+                (-1.0..=1.0).contains(&h.farm_vs_gank_bias),
+                "out-of-range farm_vs_gank_bias for hero {}",
+                h.hero_id
+            );
+            for slug in &h.signature_items {
+                assert!(
+                    valid_items.contains(slug.as_str()),
+                    "unknown signature item '{}' on hero {}",
+                    slug,
+                    h.hero_id
+                );
+            }
+        }
     }
 
     #[test]

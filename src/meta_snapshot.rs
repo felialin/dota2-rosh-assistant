@@ -1279,4 +1279,24 @@ mod tests {
         assert!(plan.steps.iter().any(|s| !s.quantile_range.is_empty()));
         assert!(plan.data_source_note.contains("7.42a"));
     }
+
+    #[test]
+    fn bundled_742a_snapshot_heroes_have_tactical_priors() {
+        let snap =
+            MetaSnapshot::from_json_str(BUNDLED_SNAPSHOT_JSON).expect("bundled 7.42a snapshot");
+        let priors = rosh_core::tactical_engine::TacticalPriorsCatalog::load_embedded()
+            .expect("embedded 7.42a tactical priors");
+        let prior_ids: HashSet<u32> = priors.heroes.iter().map(|h| h.hero_id).collect();
+        let missing: Vec<u32> = snap
+            .hero_ids
+            .iter()
+            .copied()
+            .filter(|id| !prior_ids.contains(id))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "missing 7.42a tactical priors for snapshot hero_ids: {:?}",
+            missing
+        );
+    }
 }

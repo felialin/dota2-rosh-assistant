@@ -123,6 +123,7 @@ impl HeroFarmProfile {
             hero_id.unwrap_or(0),
             1 | 9
                 | 10
+                | 12
                 | 13
                 | 16
                 | 17
@@ -131,14 +132,22 @@ impl HeroFarmProfile {
                 | 44
                 | 53
                 | 61
+                | 63
                 | 65
                 | 67
                 | 93
+                | 98
+                | 105
                 | 106
+                | 110
                 | 114
+                | 120
+                | 123
                 | 126
+                | 128
                 | 135
                 | 136
+                | 145
         );
         let can_cross_terrain = has_blink_item || innate_mobility;
         let terrain_detour_factor = if can_cross_terrain { 1.06 } else { 1.22 };
@@ -147,15 +156,16 @@ impl HeroFarmProfile {
             effective_move_speed = (effective_move_speed * 1.12).min(580.0);
         }
 
-        // 3. Base hero natural wave/camp clearing archetype
+        // 3. Base hero natural wave/camp clearing archetype (all 128 Dota 2 7.42a heroes)
         let hero_arch_mult = match hero_id.unwrap_or(0) {
             // Top-tier innate flash farmers (cleave / split / bounces / AoE spam / illusions)
             18 | 46 | 48 | 72 | 73 | 82 | 89 | 94 | 109 => 1.38, // Sven, TA, Luna, Gyro, Alch, Meepo, Naga, Medusa, TB
             // Strong AoE / illusion / summon / fast waveclear farmers
-            2 | 11 | 16 | 17 | 19 | 23 | 25 | 34 | 39 | 43 | 52 | 53 | 61 | 65 | 77 | 97 | 99
-            | 106 | 114 | 120 | 126 | 128 | 138 => 1.20,
+            2 | 11 | 12 | 15 | 16 | 17 | 19 | 23 | 25 | 33 | 34 | 35 | 36 | 39 | 42 | 43 | 49
+            | 52 | 53 | 55 | 61 | 64 | 65 | 77 | 80 | 90 | 92 | 97 | 98 | 99 | 106 | 113 | 114
+            | 120 | 126 | 128 | 137 | 138 | 145 | 150 | 155 => 1.20,
             // Classic single-target carries (scale massively once BF/Maelstrom/Radiance comes online)
-            1 | 6 | 8 | 10 | 41 | 44 | 54 | 67 | 70 | 93 | 95 | 113 => 0.94,
+            1 | 6 | 8 | 10 | 41 | 44 | 54 | 56 | 59 | 63 | 67 | 70 | 81 | 93 | 95 | 102 => 0.94,
             _ => 1.00,
         };
 
@@ -245,7 +255,21 @@ impl HeroFarmProfile {
                 || lower.contains("firefly")
                 || lower.contains("ball_lightning")
                 || lower.contains("sleight")
-                || lower.contains("blink");
+                || lower.contains("blink")
+                || lower.contains("illuminate")
+                || lower.contains("ion_shell")
+                || lower.contains("plasma_field")
+                || lower.contains("whirling_death")
+                || lower.contains("swashbuckle")
+                || lower.contains("scatterblast")
+                || lower.contains("acorn_shot")
+                || lower.contains("dead_shot")
+                || lower.contains("echo_slash")
+                || lower.contains("poof")
+                || lower.contains("breath_fire")
+                || lower.contains("vampiric_spirit")
+                || lower.contains("dual_breath")
+                || lower.contains("spark_wraith");
             if is_farm_skill {
                 farm_skill_bonus += 0.045 * (ab_lvl.min(4) as f32);
             }
@@ -272,15 +296,22 @@ impl HeroFarmProfile {
                 | 43
                 | 48
                 | 52
+                | 55
+                | 64
                 | 65
                 | 72
                 | 74
+                | 90
                 | 94
+                | 98
                 | 99
                 | 106
                 | 120
+                | 123
                 | 126
+                | 128
                 | 137
+                | 150
         ) || farm_skill_bonus >= 1.13;
         let mp = if self_hero.mana_percent == 0 {
             100
@@ -318,7 +349,24 @@ impl HeroFarmProfile {
         };
         let innate_ancient_farmer = matches!(
             hero_id.unwrap_or(0),
-            2 | 18 | 19 | 46 | 48 | 49 | 72 | 73 | 82 | 94 | 99 | 109
+            2 | 12
+                | 18
+                | 19
+                | 42
+                | 46
+                | 48
+                | 49
+                | 59
+                | 72
+                | 73
+                | 80
+                | 82
+                | 89
+                | 94
+                | 99
+                | 109
+                | 138
+                | 145
         );
         let can_farm_ancients = hp >= 45
             && (self_hero.level >= 11

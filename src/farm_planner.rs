@@ -231,11 +231,11 @@ impl FarmRoutePlanner {
             && dist2d(self_pos, geom.zones[ally_base.index()].center_world) > 2500.0
         {
             let mut best_lane: Option<(usize, f32)> = None;
-            for lane in 0..3 {
-                if !self.lane_samplers[lane].is_valid() {
+            for (lane, sampler) in self.lane_samplers.iter().enumerate() {
+                if !sampler.is_valid() {
                     continue;
                 }
-                let (_, d) = self.lane_samplers[lane].project_world(self_pos);
+                let (_, d) = sampler.project_world(self_pos);
                 if d <= 1450.0 && best_lane.map(|(_, bd)| d < bd).unwrap_or(true) {
                     best_lane = Some((lane, d));
                 }

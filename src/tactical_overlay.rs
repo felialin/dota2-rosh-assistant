@@ -259,8 +259,8 @@ impl CachedHeroIcon {
         let raw = img.as_raw();
         let mut alive_pargb = vec![0u8; raw.len()];
         let mut dead_pargb = vec![0u8; raw.len()];
-        for (i, px) in raw.chunks_exact(4).enumerate() {
-            let (r, g, b, a) = (px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32);
+        for (i, &[r, g, b, a]) in raw.as_chunks::<4>().0.iter().enumerate() {
+            let (r, g, b, a) = (r as u32, g as u32, b as u32, a as u32);
             let off = i * 4;
             // Premultiplied BGRA for PixelFormat32bppPARGB
             alive_pargb[off] = ((b * a + 127) / 255) as u8;

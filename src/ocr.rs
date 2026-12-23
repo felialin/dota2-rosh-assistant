@@ -16,23 +16,47 @@ pub enum DraftPhase {
 
 pub struct RoleOcr {
     engine: Option<OcrEngine>,
+    fallback_en: Option<OcrEngine>,
     pub lang_tag: String,
+}
+
+fn try_create_ocr_engine(tag: &str) -> Option<OcrEngine> {
+    let lang = Language::CreateLanguage(&HSTRING::from(tag)).ok()?;
+    if !OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
+        return None;
+    }
+    OcrEngine::TryCreateFromLanguage(&lang).ok()
 }
 
 impl RoleOcr {
     pub fn new() -> Self {
-        let preferred = ["zh-Hans-CN", "zh-Hans", "zh-CN", "en-US"];
-        for tag in preferred {
-            if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(tag)) {
-                if OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
-                    if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
-                        return Self {
-                            engine: Some(engine),
-                            lang_tag: tag.to_string(),
-                        };
-                    }
-                }
+        let mut primary: Option<(OcrEngine, String)> = None;
+        for tag in ["zh-Hans-CN", "zh-Hans", "zh-CN"] {
+            if let Some(eng) = try_create_ocr_engine(tag) {
+                primary = Some((eng, tag.to_string()));
+                break;
             }
+        }
+        let en_engine = try_create_ocr_engine("en-US").or_else(|| try_create_ocr_engine("en-GB"));
+
+        if let Some((eng, tag)) = primary {
+            let combined_tag = if en_engine.is_some() {
+                format!("{tag}+en-US")
+            } else {
+                tag
+            };
+            return Self {
+                engine: Some(eng),
+                fallback_en: en_engine,
+                lang_tag: combined_tag,
+            };
+        }
+        if let Some(eng) = en_engine {
+            return Self {
+                engine: Some(eng),
+                fallback_en: None,
+                lang_tag: "en-US".to_string(),
+            };
         }
         if let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() {
             let tag = engine
@@ -42,11 +66,13 @@ impl RoleOcr {
                 .unwrap_or_else(|_| "system".to_string());
             return Self {
                 engine: Some(engine),
+                fallback_en: None,
                 lang_tag: tag,
             };
         }
         Self {
             engine: None,
+            fallback_en: None,
             lang_tag: "none".to_string(),
         }
     }
@@ -67,46 +93,78 @@ impl RoleOcr {
         let text2 = run_engine_on_rgba(engine, &prep_norm).unwrap_or_default();
         let phase2 = classify_draft_phase(&text2);
         if phase2 != DraftPhase::NotDraft {
-            (phase2, text2)
-        } else {
-            (DraftPhase::NotDraft, text)
+            return (phase2, text2);
         }
+        if let Some(en) = &self.fallback_en {
+            for prep in [&prep_inv, &prep_norm] {
+                if let Ok(t_en) = run_engine_on_rgba(en, prep) {
+                    let ph_en = classify_draft_phase(&t_en);
+                    if ph_en != DraftPhase::NotDraft {
+                        return (ph_en, t_en);
+                    }
+                }
+            }
+        }
+        (DraftPhase::NotDraft, text)
     }
 
-    /// Reads the left-side Strategy Time banner ("使用英雄 · 殁境神蚀者") and matches the
-    /// official Chinese hero name (longest match first) to identify which hero is YOU.
+    /// Reads the left-side Strategy Time banner ("使用英雄 · 殁境神蚀者" or "PLAYING AS ...")
+    /// and matches the official Chinese or English hero name (longest match first).
     pub fn read_self_hero(
         &self,
         left_crop: &RgbaImage,
-        zh_heroes: &[(u32, String)],
+        hero_names: &[(u32, String)],
     ) -> (Option<u32>, String) {
         let Some(engine) = &self.engine else {
             return (None, String::new());
         };
         let prep_inv = preprocess_for_ocr(left_crop, true);
         let text = run_engine_on_rgba(engine, &prep_inv).unwrap_or_default();
-        if let Some(hid) = match_hero_name_in_text(&text, zh_heroes) {
+        if let Some(hid) = match_hero_name_in_text(&text, hero_names) {
             return (Some(hid), text);
         }
         let prep_norm = preprocess_for_ocr(left_crop, false);
         let text2 = run_engine_on_rgba(engine, &prep_norm).unwrap_or_default();
-        if let Some(hid) = match_hero_name_in_text(&text2, zh_heroes) {
+        if let Some(hid) = match_hero_name_in_text(&text2, hero_names) {
             return (Some(hid), text2);
+        }
+        if let Some(en) = &self.fallback_en {
+            for prep in [&prep_inv, &prep_norm] {
+                if let Ok(t_en) = run_engine_on_rgba(en, prep) {
+                    if let Some(hid) = match_hero_name_in_text(&t_en, hero_names) {
+                        return (Some(hid), t_en);
+                    }
+                }
+            }
         }
         (None, text)
     }
 
     /// Reads a small free-form text crop, such as the player name above a draft portrait.
-    /// Both polarity variants are tried because the name can be rendered with different
-    /// contrast depending on the selected team color and display theme.
-    pub fn read_text_variants(&self, crop: &RgbaImage) -> [String; 2] {
+    /// Both polarity variants (and English fallback when Latin text is expected) are tried.
+    pub fn read_text_variants(&self, crop: &RgbaImage) -> Vec<String> {
         let Some(engine) = &self.engine else {
-            return [String::new(), String::new()];
+            return Vec::new();
         };
-        let inv = run_engine_on_rgba(engine, &preprocess_for_ocr(crop, true)).unwrap_or_default();
-        let normal =
-            run_engine_on_rgba(engine, &preprocess_for_ocr(crop, false)).unwrap_or_default();
-        [inv, normal]
+        let prep_inv = preprocess_for_ocr(crop, true);
+        let prep_norm = preprocess_for_ocr(crop, false);
+        let mut out = vec![
+            run_engine_on_rgba(engine, &prep_inv).unwrap_or_default(),
+            run_engine_on_rgba(engine, &prep_norm).unwrap_or_default(),
+        ];
+        if let Some(en) = &self.fallback_en {
+            if let Ok(t) = run_engine_on_rgba(en, &prep_inv) {
+                if !t.trim().is_empty() && !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+            if let Ok(t) = run_engine_on_rgba(en, &prep_norm) {
+                if !t.trim().is_empty() && !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+        }
+        out
     }
 
     pub fn read_role(&self, crop: &RgbaImage) -> (Option<Position>, String) {
@@ -116,30 +174,43 @@ impl RoleOcr {
 
         // Pass 1: inverted high-contrast black-text-on-white (best for Dota 2 white UI text)
         let prep_inv = preprocess_for_ocr(crop, true);
+        let mut first_text = String::new();
         if let Ok(text) = run_engine_on_rgba(engine, &prep_inv) {
             if let Some(pos) = classify_role_text(&text) {
                 return (Some(pos), text);
             }
             if !text.trim().is_empty() {
-                // Keep first non-empty text in case pass 2 also misses classification
-                let prep_norm = preprocess_for_ocr(crop, false);
-                if let Ok(text2) = run_engine_on_rgba(engine, &prep_norm) {
-                    if let Some(pos) = classify_role_text(&text2) {
-                        return (Some(pos), text2);
-                    }
-                }
-                return (None, text);
+                first_text = text;
             }
         }
 
         // Pass 2: normal polarity
         let prep_norm = preprocess_for_ocr(crop, false);
         if let Ok(text) = run_engine_on_rgba(engine, &prep_norm) {
-            let pos = classify_role_text(&text);
-            return (pos, text);
+            if let Some(pos) = classify_role_text(&text) {
+                return (Some(pos), text);
+            }
+            if first_text.is_empty() && !text.trim().is_empty() {
+                first_text = text;
+            }
         }
 
-        (None, String::new())
+        // Pass 3: dedicated English OCR engine fallback (essential when Dota 2 UI is English
+        // on a Chinese Windows host whose zh-Hans-CN recognizer mangles Latin uppercase glyphs)
+        if let Some(en) = &self.fallback_en {
+            for prep in [&prep_inv, &prep_norm] {
+                if let Ok(t_en) = run_engine_on_rgba(en, prep) {
+                    if let Some(pos) = classify_role_text(&t_en) {
+                        return (Some(pos), t_en);
+                    }
+                    if first_text.is_empty() && !t_en.trim().is_empty() {
+                        first_text = t_en;
+                    }
+                }
+            }
+        }
+
+        (None, first_text)
     }
 
     /// Reads all 5 role label regions for one team and applies uniqueness propagation.
@@ -272,29 +343,44 @@ fn normalize_zh_variant(c: char) -> char {
     }
 }
 
-/// Finds the longest official Chinese hero name contained inside OCR text.
-pub fn match_hero_name_in_text(raw: &str, zh_heroes: &[(u32, String)]) -> Option<u32> {
+/// Finds the longest official Chinese or English hero name contained inside OCR text.
+pub fn match_hero_name_in_text(raw: &str, hero_names: &[(u32, String)]) -> Option<u32> {
     let compact: String = raw
         .chars()
         .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && *c != '·' && *c != '．')
         .map(normalize_zh_variant)
+        .flat_map(|c| c.to_lowercase())
         .collect();
     if compact.is_empty() {
         return None;
     }
-    let mut candidates: Vec<&(u32, String)> = zh_heroes
+    let mut candidates: Vec<&(u32, String)> = hero_names
         .iter()
         .filter(|(_, nm)| nm.chars().count() >= 1)
         .collect();
-    // Longest hero name first so multi-char names win over single-char names like "獸".
+    // Longest hero name first so multi-char names win over short names like "兽" / "Io".
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.1.chars().count()));
     for (id, nm) in candidates {
         let clean: String = nm
             .chars()
-            .filter(|c| !c.is_whitespace())
+            .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && *c != '·' && *c != '．')
             .map(normalize_zh_variant)
+            .flat_map(|c| c.to_lowercase())
             .collect();
-        if !clean.is_empty() && compact.contains(&clean) {
+        if clean.is_empty() {
+            continue;
+        }
+        // Guard tiny 2-letter ASCII hero names ("io") from matching inside arbitrary English words
+        if clean.is_ascii() && clean.len() < 3 {
+            let word_hit = raw
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| !w.is_empty() && w.eq_ignore_ascii_case(&clean));
+            if word_hit {
+                return Some(*id);
+            }
+            continue;
+        }
+        if compact.contains(&clean) {
             return Some(*id);
         }
     }
@@ -305,7 +391,11 @@ pub fn match_hero_name_in_text(raw: &str, zh_heroes: &[(u32, String)]) -> Option
 pub fn classify_draft_phase(raw: &str) -> DraftPhase {
     let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
     let lower = compact.to_lowercase();
-    if compact.contains("决策") || compact.contains("战略") || lower.contains("strategy") {
+    if compact.contains("决策")
+        || compact.contains("战略")
+        || lower.contains("strategy")
+        || lower.contains("стратег")
+    {
         return DraftPhase::Strategy;
     }
     if compact.contains("选人")
@@ -321,6 +411,11 @@ pub fn classify_draft_phase(raw: &str) -> DraftPhase {
         || compact.contains("准备")
         || compact.contains("最后")
         || lower.contains("allpick")
+        || lower.contains("pickyourhero")
+        || lower.contains("radiantpick")
+        || lower.contains("direpick")
+        || lower.contains("radiantban")
+        || lower.contains("direban")
         || lower.contains("picking")
         || lower.contains("banning")
         || lower.contains("draft")
@@ -328,13 +423,15 @@ pub fn classify_draft_phase(raw: &str) -> DraftPhase {
         || lower.contains("reserve")
         || lower.contains("remaining")
         || lower.contains("bonus")
+        || lower.contains("выбор")
+        || lower.contains("запрет")
     {
         return DraftPhase::Picking;
     }
     DraftPhase::NotDraft
 }
 
-/// Classifies Chinese and English Dota 2 Ranked Role text.
+/// Classifies Chinese, English, and Russian Dota 2 Ranked Role text.
 pub fn classify_role_text(raw: &str) -> Option<Position> {
     let compact: String = raw
         .chars()
@@ -346,7 +443,7 @@ pub fn classify_role_text(raw: &str) -> Option<Position> {
     let lower = compact.to_lowercase();
 
     // Chinese checks — check "纯辅助" BEFORE "辅助"!
-    if compact.contains("纯辅助") || compact.contains("纯辅") {
+    if compact.contains("纯辅助") || compact.contains("纯辅") || compact.contains("硬辅") {
         return Some(Position::HardSupport);
     }
     if compact.contains("优势路") || compact.contains("优势") {
@@ -358,24 +455,49 @@ pub fn classify_role_text(raw: &str) -> Option<Position> {
     if compact.contains("中路") || compact.contains("中单") {
         return Some(Position::Mid);
     }
-    if compact.contains("半辅助") || compact.contains("辅助") {
+    if compact.contains("半辅助") || compact.contains("软辅") || compact.contains("辅助") {
         return Some(Position::SoftSupport);
     }
 
-    // English fallbacks
-    if lower.contains("hardsupport") || lower.contains("hard") {
+    // English checks (tolerant of common WinRT uppercase OCR slips such as SATE/SUPP)
+    if lower.contains("hardsupport") || lower.contains("hardsupp") || lower.contains("hard") {
         return Some(Position::HardSupport);
     }
-    if lower.contains("softsupport") || lower.contains("soft") || lower.contains("support") {
+    if lower.contains("softsupport")
+        || lower.contains("softsupp")
+        || lower.contains("soft")
+        || lower.contains("support")
+    {
         return Some(Position::SoftSupport);
     }
-    if lower.contains("safelane") || lower.contains("safe") || lower.contains("carry") {
+    if lower.contains("safelane")
+        || lower.contains("satelane")
+        || lower.contains("safe")
+        || lower.contains("carry")
+    {
         return Some(Position::Safe);
     }
-    if lower.contains("midlane") || lower.contains("mid") {
+    if lower.contains("midlane") || lower.contains("middle") || lower.contains("mid") {
         return Some(Position::Mid);
     }
     if lower.contains("offlane") || lower.contains("off") {
+        return Some(Position::Off);
+    }
+
+    // Russian Ranked Roles checks
+    if lower.contains("полнаяподдержка") {
+        return Some(Position::HardSupport);
+    }
+    if lower.contains("поддержка") {
+        return Some(Position::SoftSupport);
+    }
+    if lower.contains("легкая") || lower.contains("лёгкая") {
+        return Some(Position::Safe);
+    }
+    if lower.contains("центр") || lower.contains("мид") {
+        return Some(Position::Mid);
+    }
+    if lower.contains("сложная") {
         return Some(Position::Off);
     }
 
@@ -449,8 +571,12 @@ mod tests {
     fn matches_self_hero_name_in_banner_ocr() {
         let heroes = vec![
             (76, "殁境神蚀者".to_string()),
+            (76, "Outworld Destroyer".to_string()),
             (51, "发条技师".to_string()),
+            (91, "Io".to_string()),
             (137, "獸".to_string()),
+            (1, "敌法师".to_string()),
+            (1, "Anti-Mage".to_string()),
         ];
         assert_eq!(
             match_hero_name_in_text("、 5 0 ， 0 0 使 用 英 雄 ． 殁 境 神 蚀 者", &heroes),
@@ -459,6 +585,22 @@ mod tests {
         assert_eq!(
             match_hero_name_in_text("使 用 英 雄 ． 发 条 技 师", &heroes),
             Some(51)
+        );
+        assert_eq!(
+            match_hero_name_in_text("PLAYING AS OUTWORLD DESTROYER", &heroes),
+            Some(76)
+        );
+        assert_eq!(
+            match_hero_name_in_text("PLAYING AS ANTI-MAGE", &heroes),
+            Some(1)
+        );
+        assert_eq!(match_hero_name_in_text("HERO SELECTION", &heroes), None);
+        assert_eq!(match_hero_name_in_text("PLAYING AS IO", &heroes), Some(91));
+        assert_eq!(classify_draft_phase("PICK YOUR HERO"), DraftPhase::Picking);
+        assert_eq!(classify_draft_phase("STRATEGY TIME"), DraftPhase::Strategy);
+        assert_eq!(
+            classify_role_text("Полная поддержка"),
+            Some(Position::HardSupport)
         );
     }
 }

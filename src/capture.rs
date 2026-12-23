@@ -4,13 +4,18 @@ use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
+use serde::Serialize;
 use std::io::Cursor;
 use std::path::Path;
-use windows::Win32::Foundation::{HWND, POINT};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HALFTONE, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC,
+    SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HALFTONE, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::Com::CoFreeUnusedLibraries;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
@@ -18,10 +23,231 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowTextW,
-    GetWindowThreadProcessId, SetWindowDisplayAffinity, WindowFromPoint, GA_ROOT, SM_CXSCREEN,
-    SM_CYSCREEN, WDA_EXCLUDEFROMCAPTURE,
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, SetWindowDisplayAffinity, WindowFromPoint, GA_ROOT,
+    MONITORINFOF_PRIMARY, SM_CXSCREEN, SM_CYSCREEN, WDA_EXCLUDEFROMCAPTURE,
 };
+
+/// `-1` = Auto (follow Dota 2 window's monitor, fallback to primary); `>= 0` = explicit index in `enumerate_monitors()`.
+static ACTIVE_MONITOR_INDEX: AtomicIsize = AtomicIsize::new(-1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+impl MonitorInfo {
+    pub fn label(&self) -> String {
+        let tag = if self.is_primary { "主屏" } else { "副屏" };
+        format!(
+            "显示器 {} ({} {}x{} @{},{})",
+            self.index + 1,
+            tag,
+            self.width,
+            self.height,
+            self.x,
+            self.y
+        )
+    }
+}
+
+/// Updates the process-wide capture/overlay monitor preference (`None` = auto follow Dota 2).
+pub fn set_capture_monitor_index(index: Option<usize>) {
+    let val = index.map(|i| i as isize).unwrap_or(-1);
+    ACTIVE_MONITOR_INDEX.store(val, Ordering::Relaxed);
+}
+
+pub fn capture_monitor_index() -> Option<usize> {
+    let val = ACTIVE_MONITOR_INDEX.load(Ordering::Relaxed);
+    if val >= 0 {
+        Some(val as usize)
+    } else {
+        None
+    }
+}
+
+unsafe extern "system" fn enum_monitors_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let out = &mut *(data.0 as *mut Vec<MonitorInfo>);
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+        let rc = mi.monitorInfo.rcMonitor;
+        let width = (rc.right - rc.left).max(1) as u32;
+        let height = (rc.bottom - rc.top).max(1) as u32;
+        let is_primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        let end = mi
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(mi.szDevice.len());
+        let name = String::from_utf16_lossy(&mi.szDevice[..end]);
+        out.push(MonitorInfo {
+            index: 0,
+            name,
+            x: rc.left,
+            y: rc.top,
+            width,
+            height,
+            is_primary,
+        });
+    }
+    BOOL(1)
+}
+
+/// Lists all attached Windows monitors, ordered with the primary monitor first (index 0)
+/// followed by secondary monitors sorted left-to-right, top-to-bottom.
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    let mut list: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitors_proc),
+            LPARAM(&mut list as *mut Vec<MonitorInfo> as isize),
+        );
+    }
+    if list.is_empty() {
+        let (w, h) = primary_screen_size();
+        list.push(MonitorInfo {
+            index: 0,
+            name: "DISPLAY1".to_string(),
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+            is_primary: true,
+        });
+        return list;
+    }
+    list.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.y.cmp(&b.y))
+    });
+    for (idx, m) in list.iter_mut().enumerate() {
+        m.index = idx;
+    }
+    list
+}
+
+unsafe extern "system" fn enum_dota2_window_proc(hwnd: HWND, data: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut title_buf = [0u16; 256];
+    let title_len = GetWindowTextW(hwnd, &mut title_buf);
+    if title_len <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&title_buf[..title_len as usize]).to_lowercase();
+    let mut class_buf = [0u16; 128];
+    let class_len = GetClassNameW(hwnd, &mut class_buf);
+    let class_name = if class_len > 0 {
+        String::from_utf16_lossy(&class_buf[..class_len as usize]).to_lowercase()
+    } else {
+        String::new()
+    };
+    let mut pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if is_dota2_window_identity(&title, &class_name, pid, std::process::id(), false) {
+        let target = &mut *(data.0 as *mut Option<HWND>);
+        *target = Some(hwnd);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn find_dota2_hwnd() -> Option<HWND> {
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_dota2_window_proc),
+            LPARAM(&mut found as *mut Option<HWND> as isize),
+        );
+    }
+    found
+}
+
+fn monitor_info_for_hwnd(hwnd: HWND) -> Option<MonitorInfo> {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let rc = mi.monitorInfo.rcMonitor;
+        let is_primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        let end = mi
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(mi.szDevice.len());
+        let name = String::from_utf16_lossy(&mi.szDevice[..end]);
+        Some(MonitorInfo {
+            index: 0,
+            name,
+            x: rc.left,
+            y: rc.top,
+            width: (rc.right - rc.left).max(1) as u32,
+            height: (rc.bottom - rc.top).max(1) as u32,
+            is_primary,
+        })
+    }
+}
+
+/// Resolves the currently active capture/overlay monitor:
+/// - Explicit `capture_monitor_index` if configured and still connected
+/// - Otherwise the monitor hosting the visible `Dota 2` window (auto-tracking)
+/// - Otherwise the Windows primary monitor.
+pub fn active_monitor_info() -> MonitorInfo {
+    let monitors = enumerate_monitors();
+    if let Some(idx) = capture_monitor_index() {
+        if let Some(m) = monitors.get(idx) {
+            return m.clone();
+        }
+    }
+    if let Some(hwnd) = find_dota2_hwnd() {
+        if let Some(dota_mon) = monitor_info_for_hwnd(hwnd) {
+            if let Some(matched) = monitors.iter().find(|m| {
+                m.x == dota_mon.x
+                    && m.y == dota_mon.y
+                    && m.width == dota_mon.width
+                    && m.height == dota_mon.height
+            }) {
+                return matched.clone();
+            }
+            return dota_mon;
+        }
+    }
+    monitors.into_iter().next().unwrap_or_else(|| {
+        let (w, h) = primary_screen_size();
+        MonitorInfo {
+            index: 0,
+            name: "DISPLAY1".to_string(),
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+            is_primary: true,
+        }
+    })
+}
 
 /// Releases unused COM/WinRT libraries and asks Windows to trim the process working set.
 pub fn trim_process_memory() {
@@ -116,15 +342,15 @@ pub fn is_dota2_topbar_visible() -> bool {
         return true;
     }
     let self_pid = std::process::id();
-    let (screen_w, screen_h) = primary_screen_size();
+    let mon = active_monitor_info();
     let sample_points = [
         (
-            (screen_w as f32 * 0.25).round() as i32,
-            (screen_h as f32 * 0.03).round() as i32,
+            mon.x + (mon.width as f32 * 0.25).round() as i32,
+            mon.y + (mon.height as f32 * 0.03).round() as i32,
         ),
         (
-            (screen_w as f32 * 0.75).round() as i32,
-            (screen_h as f32 * 0.03).round() as i32,
+            mon.x + (mon.width as f32 * 0.75).round() as i32,
+            mon.y + (mon.height as f32 * 0.03).round() as i32,
         ),
     ];
     unsafe {
@@ -203,11 +429,11 @@ impl Drop for GdiObjGuard {
     }
 }
 
-/// Fast GDI BitBlt capture of a normalized rectangle on the primary monitor.
+/// Fast GDI BitBlt capture of a normalized rectangle on the active (Dota 2 / selected) monitor.
 pub fn capture_primary_region(rect: NormRect) -> Result<RgbaImage, String> {
-    let (screen_w, screen_h) = primary_screen_size();
-    let (x, y, w, h) = rect.to_pixels(screen_w, screen_h);
-    capture_primary_pixels(x as i32, y as i32, w, h)
+    let mon = active_monitor_info();
+    let (x, y, w, h) = rect.to_pixels(mon.width, mon.height);
+    capture_primary_pixels(mon.x + x as i32, mon.y + y as i32, w, h)
 }
 
 /// Captures a normalized rectangle downscaled in GDI (via StretchBlt HALFTONE) to fit within
@@ -217,20 +443,22 @@ pub fn capture_primary_region_scaled(
     max_w: u32,
     max_h: u32,
 ) -> Result<RgbaImage, String> {
-    let (screen_w, screen_h) = primary_screen_size();
-    let (x, y, src_w, src_h) = rect.to_pixels(screen_w, screen_h);
+    let mon = active_monitor_info();
+    let (x, y, src_w, src_h) = rect.to_pixels(mon.width, mon.height);
+    let vx = mon.x + x as i32;
+    let vy = mon.y + y as i32;
     if src_w <= max_w && src_h <= max_h {
-        return capture_primary_pixels(x as i32, y as i32, src_w, src_h);
+        return capture_primary_pixels(vx, vy, src_w, src_h);
     }
     let scale = (max_w as f32 / src_w as f32).min(max_h as f32 / src_h as f32);
     let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
     let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
-    capture_primary_pixels_scaled(x as i32, y as i32, src_w, src_h, dst_w, dst_h)
+    capture_primary_pixels_scaled(vx, vy, src_w, src_h, dst_w, dst_h)
 }
 
 pub fn capture_primary_full() -> Result<RgbaImage, String> {
-    let (w, h) = primary_screen_size();
-    capture_primary_pixels(0, 0, w, h)
+    let mon = active_monitor_info();
+    capture_primary_pixels(mon.x, mon.y, mon.width, mon.height)
 }
 
 pub fn capture_primary_pixels(x: i32, y: i32, w: u32, h: u32) -> Result<RgbaImage, String> {

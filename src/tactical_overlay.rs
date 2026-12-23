@@ -153,8 +153,8 @@ struct OverlayLayout {
 
 impl OverlayLayout {
     fn from_config(cfg: &AppConfig) -> Self {
-        let (screen_w, screen_h) = capture::primary_screen_size();
-        let (mx, my, mw, mh) = cfg.tactical.minimap_rect.to_pixels(screen_w, screen_h);
+        let mon = capture::active_monitor_info();
+        let (mx, my, mw, mh) = cfg.tactical.minimap_rect.to_pixels(mon.width, mon.height);
         let map_w = mw.max(200);
         let map_h = mh.max(180);
         let ui_scale = (map_w as f32 / 244.0).clamp(0.95, 2.4);
@@ -162,13 +162,13 @@ impl OverlayLayout {
         let quick_bar_h = (28.0 * ui_scale).round() as u32;
         let gap = (4.0 * ui_scale).round().max(3.0) as u32;
         let desired_strip_h = strip_box_h + quick_bar_h + gap * 3;
-        let win_y = my.saturating_sub(desired_strip_h);
-        let strip_h = my.saturating_sub(win_y);
+        let win_y_rel = my.saturating_sub(desired_strip_h);
+        let strip_h = my.saturating_sub(win_y_rel);
         let win_w = map_w;
         let win_h = map_h + strip_h;
         Self {
-            win_x: mx as i32,
-            win_y: win_y as i32,
+            win_x: mon.x + mx as i32,
+            win_y: mon.y + win_y_rel as i32,
             win_w,
             win_h,
             strip_h,

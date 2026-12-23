@@ -103,8 +103,6 @@ pub struct TacticalConfig {
     pub overlay_click_through: bool,
     /// Visual opacity multiplier for the minimap-coincident vector overlay (0.2..=1.0).
     pub map_overlay_opacity: f32,
-    /// Dock compact intel strip directly above the minimap outer edge.
-    pub strip_dock_above_minimap: bool,
     /// Normalized ROI for the in-game minimap (16:9 bottom-left default; 1:1 overlay target).
     pub minimap_rect: NormRect,
     /// Normalized ROIs for in-game top-bar hero portraits (distinct from draft top-bar).
@@ -140,7 +138,6 @@ impl Default for TacticalConfig {
             unit_query_mode: UnitQueryPanelMode::SideQueryPanel,
             overlay_click_through: true,
             map_overlay_opacity: 0.75,
-            strip_dock_above_minimap: true,
             minimap_rect: default_16x9_minimap_rect(false),
             ingame_radiant_topbar,
             ingame_dire_topbar,
@@ -151,6 +148,117 @@ impl Default for TacticalConfig {
             bottom_query_backpack,
             bottom_query_neutral,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudAnchor {
+    Left,
+    Center,
+    Right,
+}
+
+/// Adapts a normalized 16:9 Dota 2 Panorama HUD rectangle to arbitrary display aspect ratios
+/// (16:9, 16:10, 21:9, 32:9). Dota 2 Panorama scales HUD elements uniformly by `screen_h / 1080`,
+/// so vertical ratios stay invariant while horizontal offsets scale by `(16/9) / (W/H)` relative
+/// to each element's anchor edge (left, center, or right).
+pub fn adapt_16x9_rect_to_aspect(
+    r: NormRect,
+    screen_w: u32,
+    screen_h: u32,
+    anchor: HudAnchor,
+) -> NormRect {
+    let aspect = (screen_w.max(1) as f32) / (screen_h.max(1) as f32);
+    let k = ((16.0 / 9.0) / aspect).clamp(0.42, 1.35);
+    let w = r.w * k;
+    let x = match anchor {
+        HudAnchor::Left => r.x * k,
+        HudAnchor::Center => 0.5 + (r.x - 0.5) * k,
+        HudAnchor::Right => {
+            let right_margin = (1.0 - (r.x + r.w)) * k;
+            1.0 - right_margin - w
+        }
+    };
+    NormRect::new(x, r.y, w, r.h).clamp()
+}
+
+pub fn default_minimap_rect_for_resolution(
+    screen_w: u32,
+    screen_h: u32,
+    on_right: bool,
+) -> NormRect {
+    let base = default_16x9_minimap_rect(on_right);
+    let anchor = if on_right {
+        HudAnchor::Right
+    } else {
+        HudAnchor::Left
+    };
+    adapt_16x9_rect_to_aspect(base, screen_w, screen_h, anchor)
+}
+
+pub fn default_ingame_topbar_rois_for_resolution(
+    screen_w: u32,
+    screen_h: u32,
+) -> ([NormRect; 5], [NormRect; 5]) {
+    let (rad, dire) = default_16x9_ingame_topbar_rois();
+    (
+        rad.map(|r| adapt_16x9_rect_to_aspect(r, screen_w, screen_h, HudAnchor::Center)),
+        dire.map(|r| adapt_16x9_rect_to_aspect(r, screen_w, screen_h, HudAnchor::Center)),
+    )
+}
+
+pub fn default_side_query_rois_for_resolution(
+    screen_w: u32,
+    screen_h: u32,
+) -> (NormRect, [NormRect; 6]) {
+    let (port, items) = default_16x9_side_query_rois();
+    (
+        adapt_16x9_rect_to_aspect(port, screen_w, screen_h, HudAnchor::Right),
+        items.map(|r| adapt_16x9_rect_to_aspect(r, screen_w, screen_h, HudAnchor::Right)),
+    )
+}
+
+pub fn default_bottom_query_rois_for_resolution(
+    screen_w: u32,
+    screen_h: u32,
+) -> (NormRect, [NormRect; 6], [NormRect; 3], NormRect) {
+    let (port, items, bp, neut) = default_16x9_bottom_query_rois();
+    (
+        adapt_16x9_rect_to_aspect(port, screen_w, screen_h, HudAnchor::Center),
+        items.map(|r| adapt_16x9_rect_to_aspect(r, screen_w, screen_h, HudAnchor::Center)),
+        bp.map(|r| adapt_16x9_rect_to_aspect(r, screen_w, screen_h, HudAnchor::Center)),
+        adapt_16x9_rect_to_aspect(neut, screen_w, screen_h, HudAnchor::Center),
+    )
+}
+
+pub fn default_draft_rois_for_resolution(
+    screen_w: u32,
+    screen_h: u32,
+) -> ([NormRect; 5], [NormRect; 5], [NormRect; 5], [NormRect; 5]) {
+    let (rp, dp, rr, dr) = default_16x9_draft_rois();
+    (
+        rp.map(|r| adapt_16x9_rect_to_aspect(r, screen_w, screen_h, HudAnchor::Center)),
+        dp.map(|r| adapt_16x9_rect_to_aspect(r, screen_w, screen_h, HudAnchor::Center)),
+        rr.map(|r| adapt_16x9_rect_to_aspect(r, screen_w, screen_h, HudAnchor::Center)),
+        dr.map(|r| adapt_16x9_rect_to_aspect(r, screen_w, screen_h, HudAnchor::Center)),
+    )
+}
+
+impl TacticalConfig {
+    pub fn reset_rois_for_resolution(&mut self, screen_w: u32, screen_h: u32) {
+        self.minimap_rect =
+            default_minimap_rect_for_resolution(screen_w, screen_h, self.minimap_on_right);
+        let (ir, id) = default_ingame_topbar_rois_for_resolution(screen_w, screen_h);
+        self.ingame_radiant_topbar = ir;
+        self.ingame_dire_topbar = id;
+        let (sp, si) = default_side_query_rois_for_resolution(screen_w, screen_h);
+        self.side_query_portrait = sp;
+        self.side_query_items = si;
+        let (bp, bi, bb, bn) = default_bottom_query_rois_for_resolution(screen_w, screen_h);
+        self.bottom_query_portrait = bp;
+        self.bottom_query_items = bi;
+        self.bottom_query_backpack = bb;
+        self.bottom_query_neutral = bn;
     }
 }
 
@@ -262,8 +370,6 @@ pub struct AppConfig {
     pub auto_update_snapshot: bool,
     /// Primary recommended role (1..=5). Default: 2 (中路)
     pub primary_role: u8,
-    /// Secondary recommended role (1..=5). Default: 1 (优势路)
-    pub secondary_role: u8,
     /// Player side preference
     pub side_pref: SidePref,
     /// Player name/ID shown above the hero portrait, used to identify the user's slot.
@@ -302,6 +408,8 @@ pub struct AppConfig {
     pub hud_w: u32,
     pub hud_h: u32,
     pub hud_opacity: f32,
+    /// Optional explicit capture/overlay monitor index (`None` = auto follow Dota 2 window / primary).
+    pub capture_monitor_index: Option<usize>,
     /// In-game tactical safe/danger zone & enemy intel settings
     pub tactical: TacticalConfig,
 }
@@ -315,9 +423,8 @@ impl Default for AppConfig {
             snapshot_url: crate::meta_snapshot::DEFAULT_SNAPSHOT_URL.to_string(),
             auto_update_snapshot: true,
             primary_role: Position::Mid.pos_id(),
-            secondary_role: Position::Safe.pos_id(),
             side_pref: SidePref::Auto,
-            player_name: "WIND".to_string(),
+            player_name: String::new(),
             scan_interval_ms: 450,
             match_threshold: 0.46,
             match_margin: 0.03,
@@ -337,6 +444,7 @@ impl Default for AppConfig {
             hud_w: 452,
             hud_h: 680,
             hud_opacity: 0.94,
+            capture_monitor_index: None,
             tactical: TacticalConfig::default(),
         }
     }
@@ -486,11 +594,16 @@ impl AppConfig {
     }
 
     pub fn reset_rois_to_default(&mut self) {
-        let (rp, dp, rr, dr) = default_16x9_draft_rois();
+        self.reset_rois_for_resolution(1920, 1080);
+    }
+
+    pub fn reset_rois_for_resolution(&mut self, screen_w: u32, screen_h: u32) {
+        let (rp, dp, rr, dr) = default_draft_rois_for_resolution(screen_w, screen_h);
         self.radiant_portraits = rp;
         self.dire_portraits = dp;
         self.radiant_roles = rr;
         self.dire_roles = dr;
+        self.tactical.reset_rois_for_resolution(screen_w, screen_h);
     }
 }
 
@@ -507,11 +620,14 @@ mod tests {
                 "secondary_role": 1,
                 "side_pref": "auto",
                 "auto_sync_stratz": true,
-                "stratz_visible_on_start": false
+                "stratz_visible_on_start": false,
+                "tactical": {
+                    "strip_dock_above_minimap": true
+                }
             }"#,
         )
         .expect("legacy config should remain readable");
-        assert_eq!(cfg.player_name, "WIND");
+        assert!(cfg.player_name.is_empty());
         assert!(cfg.auto_update_snapshot);
         assert!(cfg.snapshot_url.starts_with("https://"));
         assert_eq!(TARGET_DOTA_PATCH, "7.42a");
@@ -530,5 +646,37 @@ mod tests {
     #[test]
     fn target_dota_patch_is_pinned_to_7_42a() {
         assert_eq!(TARGET_DOTA_PATCH, "7.42a");
+    }
+
+    #[test]
+    fn aspect_ratio_adaptation_preserves_16x9_and_scales_21x9_and_16x10() {
+        // 16:9 must match exact baseline
+        let mm_16x9 = default_minimap_rect_for_resolution(1920, 1080, false);
+        let base_mm = default_16x9_minimap_rect(false);
+        assert!((mm_16x9.w - base_mm.w).abs() < 1e-5);
+        assert!((mm_16x9.h - base_mm.h).abs() < 1e-5);
+
+        // 21:9 (3440x1440): minimap stays square in pixels and flush to left/right edge
+        let mm_ul_l = default_minimap_rect_for_resolution(3440, 1440, false);
+        let (_, _, mw_l, mh_l) = mm_ul_l.to_pixels(3440, 1440);
+        assert!((mw_l as i32 - mh_l as i32).abs() <= 2);
+        assert!(mm_ul_l.x.abs() < 1e-5);
+
+        let mm_ul_r = default_minimap_rect_for_resolution(3440, 1440, true);
+        let (mx_r, _, mw_r, mh_r) = mm_ul_r.to_pixels(3440, 1440);
+        assert!((mw_r as i32 - mh_r as i32).abs() <= 2);
+        assert!((mx_r + mw_r) >= 3438);
+
+        // 21:9 centered draft portraits remain symmetric around x=0.5
+        let (rp, dp, _, _) = default_draft_rois_for_resolution(3440, 1440);
+        assert!(rp[0].x > default_16x9_draft_rois().0[0].x);
+        assert!(
+            dp[4].x + dp[4].w < default_16x9_draft_rois().1[4].x + default_16x9_draft_rois().1[4].w
+        );
+
+        // 16:10 (2560x1600): valid clamped bounds and square minimap
+        let mm_16x10 = default_minimap_rect_for_resolution(2560, 1600, false);
+        let (_, _, mw10, mh10) = mm_16x10.to_pixels(2560, 1600);
+        assert!((mw10 as i32 - mh10 as i32).abs() <= 2);
     }
 }

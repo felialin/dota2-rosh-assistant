@@ -631,6 +631,7 @@ def main() -> None:
     parser.add_argument("--emb-episodes", type=int, default=320)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--det-only", action="store_true", help="Retrain only detector and reuse existing icon_encoder.pt")
+    parser.add_argument("--emb-only", action="store_true", help="Retrain only Siamese encoder and reuse existing minimap_detector.pt")
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -644,14 +645,19 @@ def main() -> None:
         f"(train={len(bank.train_hero_ids)}, heldout_unseen={len(bank.heldout_hero_ids)})"
     )
 
-    detector = train_detector(
-        bank,
-        args.out_dir,
-        device,
-        epochs=args.det_epochs,
-        scenes_per_epoch=args.det_scenes,
-        num_workers=args.workers,
-    )
+    if args.emb_only and (args.out_dir / "minimap_detector.pt").exists():
+        print("\n=== [Stage 1] Reusing existing minimap_detector.pt ===")
+        detector = MinimapDetectorNet().to(device)
+        detector.load_state_dict(torch.load(args.out_dir / "minimap_detector.pt", map_location=device, weights_only=True))
+    else:
+        detector = train_detector(
+            bank,
+            args.out_dir,
+            device,
+            epochs=args.det_epochs,
+            scenes_per_epoch=args.det_scenes,
+            num_workers=args.workers,
+        )
     if args.det_only and (args.out_dir / "icon_encoder.pt").exists():
         print("\n=== [Stage 2] Reusing existing icon_encoder.pt (100% UNSEEN@10) ===")
         encoder = SiameseIconEncoder(emb_dim=64).to(device)

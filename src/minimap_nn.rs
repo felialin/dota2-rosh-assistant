@@ -65,6 +65,8 @@ pub struct NeuralMatchHit {
     pub det_score: f32,
     pub cos_sim: f32,
     pub second_best_cos: f32,
+    /// Best Siamese cosine score among known allied heroes at this same peak (`-1.0` if none).
+    pub best_ally_cos: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -521,6 +523,7 @@ impl NeuralMinimapEngine {
         ally_ids: &[u32],
         ally_gallery: &NeuralHeroGallery,
         icon_px_override: Option<f32>,
+        calibrated_icon_px: Option<f32>,
         det_thresh: f32,
         cos_thresh: f32,
         joint_thresh: f32,
@@ -550,10 +553,17 @@ impl NeuralMinimapEngine {
             });
         }
 
-        // Encode every detected peak crop once
+        // Encode every detected peak crop once (clamp oversized 2-hero clump scale predictions
+        // tightly around calibrated/default hero icon diameter so overlapping faces stay sharp)
+        let default_px = (minimap.width() as f32 * 0.0833).clamp(16.0, 32.0);
+        let ref_px = calibrated_icon_px.unwrap_or(default_px);
         let mut peak_embs: Vec<[f32; EMB_DIM]> = Vec::with_capacity(peaks.len());
         for p in &peaks {
-            let sz = icon_px_override.unwrap_or(p.icon_px);
+            let sz = if let Some(ov) = icon_px_override {
+                ov
+            } else {
+                p.icon_px.clamp(ref_px * 0.76, ref_px * 1.06)
+            };
             let emb = self.encode_minimap_crop(minimap, p.cx, p.cy, sz)?;
             peak_embs.push(emb);
         }
@@ -601,6 +611,12 @@ impl NeuralMinimapEngine {
                 .filter(|&(j, _)| j != ri)
                 .map(|(_, &v)| v)
                 .fold(-1.0f32, f32::max);
+            let best_ally_cos = sim[pi]
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| !roster[j].1)
+                .map(|(_, &v)| v)
+                .fold(-1.0f32, f32::max);
             let (hid, is_enemy) = roster[ri];
             let p = peaks[pi];
             let hit = NeuralMatchHit {
@@ -611,6 +627,7 @@ impl NeuralMinimapEngine {
                 det_score: p.det_score,
                 cos_sim,
                 second_best_cos: second_best,
+                best_ally_cos,
             };
             if is_enemy {
                 enemies.push(hit);
@@ -645,6 +662,12 @@ impl NeuralMinimapEngine {
                     .filter(|&(j, _)| j != ri)
                     .map(|(_, &v)| v)
                     .fold(-1.0f32, f32::max);
+                let best_ally_cos = sim[pi]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| !roster[j].1)
+                    .map(|(_, &v)| v)
+                    .fold(-1.0f32, f32::max);
                 snap_candidates.push(NeuralMatchHit {
                     hero_id: hid,
                     cx: p.cx,
@@ -653,6 +676,7 @@ impl NeuralMinimapEngine {
                     det_score: p.det_score,
                     cos_sim: best_cos,
                     second_best_cos: second_best,
+                    best_ally_cos,
                 });
             }
         }

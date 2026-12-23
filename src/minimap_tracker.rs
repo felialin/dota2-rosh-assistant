@@ -2474,8 +2474,9 @@ impl MinimapTracker {
             &ally_ids,
             &self.neural_ally_gallery,
             self.icon_px_override,
+            self.calibrated_icon_px,
             0.045,
-            0.44,
+            0.47,
             0.48,
         ) {
             Ok(m) => m,
@@ -2508,15 +2509,23 @@ impl MinimapTracker {
             .chain(matches.allies.iter())
             .map(|h| [h.cx, h.cy])
             .collect();
+        let default_icon_px = (w * 0.0833).clamp(16.0, 32.0);
+        let ref_icon_px = self
+            .icon_px_override
+            .or(self.calibrated_icon_px)
+            .unwrap_or(default_icon_px);
         let min_side = (w * 0.055).max(14.0);
-        let max_side = (w * 0.145).min(38.0);
+        let max_side = (w * 0.115).min(32.0);
 
         let mut snap_patch = PatchF32::zeroed();
         let mut candidate_hits: Vec<crate::minimap_nn::NeuralMatchHit> = matches.enemies.clone();
         // Recover shifted unclaimed enemy peaks (e.g. long directional arrow pulling initial centroid
-        // 5-6px off center): snap ±6px first, re-encode once, and accept only on high cosine (>=0.70).
+        // 5-6px off center, or semi-transparent invisible hero shifted by nearby ward/creep):
+        // snap ±6px first, re-encode once, and accept on clear cosine (>=0.60) & joint (>=0.48).
         for cand in &matches.snap_candidates {
-            let snap_px = self.icon_px_override.unwrap_or(cand.icon_px);
+            let snap_px = self
+                .icon_px_override
+                .unwrap_or_else(|| cand.icon_px.clamp(ref_icon_px * 0.78, ref_icon_px * 1.06));
             let mut coarse_cx = cand.cx;
             let mut coarse_cy = cand.cy;
             let mut best_snap = f32::NEG_INFINITY;
@@ -2541,7 +2550,7 @@ impl MinimapTracker {
                     .neural_enemy_gallery
                     .max_sim_for_hero(cand.hero_id, &emb);
                 let new_joint = 0.35 * cand.det_score + 0.65 * new_cos;
-                if new_cos >= 0.70 && new_joint >= 0.48 {
+                if new_cos >= 0.60 && new_joint >= 0.48 {
                     let mut recovered = cand.clone();
                     recovered.cx = coarse_cx;
                     recovered.cy = coarse_cy;
@@ -2561,7 +2570,9 @@ impl MinimapTracker {
 
             // Fast 0.06ms two-stage (±6px coarse step-2 -> ±2px fine) sub-pixel snap around neural
             // center so protruding arrow centroids and teamfight overlaps align to <0.5px exact face center.
-            let snap_px = self.icon_px_override.unwrap_or(hit.icon_px);
+            let snap_px = self
+                .icon_px_override
+                .unwrap_or_else(|| hit.icon_px.clamp(ref_icon_px * 0.78, ref_icon_px * 1.06));
             let mut coarse_cx = hit.cx;
             let mut coarse_cy = hit.cy;
             let mut best_snap = f32::NEG_INFINITY;
@@ -2599,8 +2610,12 @@ impl MinimapTracker {
                 (hit.cx, hit.cy)
             };
 
-            // When ally roster is unknown, guard marginal cosine matches against clear allied halos
-            if ally_ids.is_empty() && hit.cos_sim < 0.62 {
+            // Unconditional bright-ally-halo veto: if a candidate sits inside a solid bright
+            // ally team-color ring/arrow with zero enemy team/player pixels (e.g. allied Enigma
+            // occluded by a cyan courier diamond mimicking purple-blue Vengeful Spirit), reject it
+            // unless enemy identity cleanly dominates every known ally (margin >= 0.22 and cos >= 0.72).
+            // (Small green creep dots next to a real enemy only produce a_ring <= 8, never >= 14.)
+            {
                 let (a_ring, e_ring, p_ring) = sample_halo_counts(
                     minimap,
                     backdrop,
@@ -2610,7 +2625,14 @@ impl MinimapTracker {
                     enemy_side,
                     enemy_is_red,
                 );
-                if a_ring >= 16 && e_ring <= 3 && p_ring < 10 {
+                let strong_pure_ally_halo = a_ring >= 14 && e_ring <= 3 && p_ring < 10;
+                let ally_margin_weak =
+                    !ally_ids.is_empty() && (hit.cos_sim - hit.best_ally_cos) < 0.22;
+                if strong_pure_ally_halo
+                    && (ally_margin_weak
+                        || hit.cos_sim < 0.72
+                        || (ally_ids.is_empty() && hit.cos_sim < 0.80))
+                {
                     continue;
                 }
             }
@@ -2642,12 +2664,18 @@ impl MinimapTracker {
                 }
             }
 
-            if self.icon_px_override.is_none() && hit.cos_sim >= 0.56 {
-                let clamped = hit.icon_px.clamp(min_side, max_side);
-                self.calibrated_icon_px = Some(match self.calibrated_icon_px {
-                    Some(prev) => prev * 0.80 + clamped * 0.20,
-                    None => clamped,
+            if self.icon_px_override.is_none() && hit.cos_sim >= 0.74 {
+                let is_isolated = confirmed_hero_centers.iter().all(|&[ox, oy]| {
+                    let d2 = (ox - cx).powi(2) + (oy - cy).powi(2);
+                    d2 <= 25.0 || d2 >= (ref_icon_px * 1.5).powi(2)
                 });
+                if is_isolated {
+                    let clamped = hit.icon_px.clamp(min_side, max_side);
+                    self.calibrated_icon_px = Some(match self.calibrated_icon_px {
+                        Some(prev) => prev * 0.85 + clamped * 0.15,
+                        None => clamped,
+                    });
+                }
             }
 
             let zone_id = geom.locate_zone(world[0], world[1]);

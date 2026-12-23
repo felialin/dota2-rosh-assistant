@@ -3125,6 +3125,95 @@ mod live_audit_tests {
         let is_match1 = enemies == vec![18u32, 19, 55, 63, 43];
         let enemy_roster = infer_roster_positions(&enemies, &cfg, &hero_db);
 
+        let backend_mode = std::env::var("ROSH_WATCH_BACKEND").unwrap_or_default();
+        if backend_mode == "ab" {
+            let mut tr_nn = MinimapTracker::new(
+                Side::Radiant,
+                &enemies,
+                MinimapVisualMode::HeroIcons,
+                None,
+                &geom,
+                backdrop_opt,
+            );
+            tr_nn.set_detector_backend(crate::config::MinimapDetectorBackend::NeuralOnnx);
+            tr_nn.set_ally_hero_ids(&allies);
+
+            let mut tr_zncc = MinimapTracker::new(
+                Side::Radiant,
+                &enemies,
+                MinimapVisualMode::HeroIcons,
+                None,
+                &geom,
+                backdrop_opt,
+            );
+            tr_zncc.set_detector_backend(crate::config::MinimapDetectorBackend::LegacyZncc);
+            tr_zncc.set_ally_hero_ids(&allies);
+
+            let mut nn_total_ms = 0.0f64;
+            let mut zn_total_ms = 0.0f64;
+            let mut nn_dets = 0usize;
+            let mut zn_dets = 0usize;
+            let mut agree_pairs = 0usize;
+            for (idx, p) in raw_paths.iter().enumerate() {
+                let fname = p.file_name().unwrap().to_string_lossy().to_string();
+                let img = image::open(p).expect("open raw").to_rgba8();
+                let clock = 1200 + (idx as i32) * 2;
+                let t0 = Instant::now();
+                let r_nn = tr_nn.process_minimap_frame(&img, &geom, clock);
+                let dt_nn = t0.elapsed().as_secs_f64() * 1000.0;
+                let t1 = Instant::now();
+                let r_zn = tr_zncc.process_minimap_frame(&img, &geom, clock);
+                let dt_zn = t1.elapsed().as_secs_f64() * 1000.0;
+                if idx > 0 {
+                    nn_total_ms += dt_nn;
+                    zn_total_ms += dt_zn;
+                }
+                nn_dets += r_nn.detections.len();
+                zn_dets += r_zn.detections.len();
+                let fmt = |dets: &[crate::minimap_tracker::EnemyDetection]| -> String {
+                    dets.iter()
+                        .map(|d| {
+                            let [bu, bv] =
+                                MapOverviewBounds::overview_uv_to_block_uv(d.uv[0], d.uv[1]);
+                            format!(
+                                "{}({:.2} @{:.0},{:.0})",
+                                hero_db.hero_name(d.hero_id.unwrap_or(0)),
+                                d.confidence,
+                                bu * 256.0,
+                                bv * 256.0
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                for dn in &r_nn.detections {
+                    if r_zn.detections.iter().any(|dz| {
+                        dz.hero_id == dn.hero_id
+                            && ((dz.uv[0] - dn.uv[0]).powi(2) + (dz.uv[1] - dn.uv[1]).powi(2))
+                                .sqrt()
+                                < 0.045
+                    }) {
+                        agree_pairs += 1;
+                    }
+                }
+                println!(
+                    "{fname:14} | NN({dt_nn:5.1}ms): [{}]\n               | ZN({dt_zn:5.1}ms): [{}]",
+                    fmt(&r_nn.detections),
+                    fmt(&r_zn.detections)
+                );
+            }
+            let n = (raw_paths.len().saturating_sub(1)).max(1) as f64;
+            println!(
+                "\n=== REAL-GAME A/B SUMMARY ({} frames, excluding cold frame 0) ===\n  NeuralOnnx: total_dets={nn_dets}, avg_ms={:.2}ms/frame, cal_px={:?}\n  LegacyZncc: total_dets={zn_dets}, avg_ms={:.2}ms/frame, cal_px={:?}\n  Exact Same-Hero Same-Spot Agreement: {agree_pairs} detections",
+                raw_paths.len(),
+                nn_total_ms / n,
+                tr_nn.debug_calibrated_icon_px(),
+                zn_total_ms / n,
+                tr_zncc.debug_calibrated_icon_px(),
+            );
+            return;
+        }
+
         let mut tracker = MinimapTracker::new(
             Side::Radiant,
             &enemies,
@@ -3133,6 +3222,9 @@ mod live_audit_tests {
             &geom,
             backdrop_opt,
         );
+        if backend_mode == "zncc" {
+            tracker.set_detector_backend(crate::config::MinimapDetectorBackend::LegacyZncc);
+        }
         tracker.set_ally_hero_ids(&allies);
         let mut farm_engine =
             TacticalEngine::new(Side::Radiant, &enemy_roster, &geom, priors.clone());
@@ -3254,6 +3346,9 @@ mod live_audit_tests {
             );
 
             let assert_mode = std::env::var("ROSH_WATCH_ASSERT").unwrap_or_default();
+            if assert_mode == "none" {
+                continue;
+            }
             // Key ground-truth assertions from pixel audits:
             if is_match1 {
                 if fname.starts_with("t000_") || fname.starts_with("t042_") {

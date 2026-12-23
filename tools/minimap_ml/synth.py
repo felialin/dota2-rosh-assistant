@@ -244,10 +244,11 @@ class VpkAssetBank:
         self.bg_std_blk_u8 = np.asarray(self.bg_std_blk, dtype=np.uint8)
         self.bg_min_blk_u8 = np.asarray(self.bg_min_blk, dtype=np.uint8)
 
-        # Load 7.42a geometry (towers, camps, lane splines)
+        # Load 7.42a geometry (towers, camps, objectives, lane splines)
         geom_path = cache_dir / "map_geometry_7.42a.json"
         self.tower_uvs: List[Tuple[float, float, bool]] = []
         self.camp_uvs: List[Tuple[float, float]] = []
+        self.objective_uvs: List[Tuple[str, float, float]] = []
         self.lane_uvs: List[List[Tuple[float, float]]] = []
         if geom_path.exists():
             with open(geom_path, "r", encoding="utf-8") as f:
@@ -262,6 +263,9 @@ class VpkAssetBank:
             for c in g.get("camps", []):
                 u, v = c["uv"]
                 self.camp_uvs.append((float(u), float(v)))
+            for obj in g.get("objectives", []):
+                u, v = obj["uv"]
+                self.objective_uvs.append((str(obj.get("kind", "")), float(u), float(v)))
             for spline in g.get("lane_splines", []):
                 pts = []
                 for wx, wy in spline:
@@ -331,13 +335,95 @@ def _draw_arrow_and_ring(
         draw.polygon([p_tip, p_l, p_r], fill=(*color, 245), outline=(12, 14, 16, 200))
 
 
-def _paste_rgba(dst: Image.Image, src: Image.Image, cx: float, cy: float, size_px: float, rng: random.Random) -> None:
+def _paste_rgba(
+    dst: Image.Image,
+    src: Image.Image,
+    cx: float,
+    cy: float,
+    size_px: float,
+    rng: random.Random,
+    alpha_mult: float = 1.0,
+) -> None:
     sz = max(8, int(round(size_px)))
     interp = Image.Resampling.BILINEAR if rng.random() < 0.7 else Image.Resampling.BICUBIC
     scaled = src.resize((sz, sz), interp)
+    if alpha_mult < 0.99:
+        arr = np.asarray(scaled, dtype=np.float32).copy()
+        arr[..., 3] = np.clip(arr[..., 3] * alpha_mult, 0.0, 255.0)
+        scaled = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
     x0 = int(round(cx - sz / 2.0))
     y0 = int(round(cy - sz / 2.0))
     dst.alpha_composite(scaled, (x0, y0))
+
+
+def _draw_courier_diamond(
+    draw: ImageDraw.ImageDraw, cx: float, cy: float, r: float, is_ally: bool = True
+) -> None:
+    """Draws Dota 2's bright cyan/teal (or dark red) diamond courier icon."""
+    col = (70, 232, 245, 240) if is_ally else (235, 72, 62, 235)
+    pts = [(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)]
+    draw.polygon(pts, fill=col, outline=(12, 20, 24, 220))
+
+
+def _draw_real_map_landmarks(
+    draw: ImageDraw.ImageDraw, bank: VpkAssetBank, use_block: bool, rng: random.Random
+) -> None:
+    """Draws realistic Dota 2 7.42a static/dynamic map landmarks as hard negatives for the detector:
+    Roshan crimson horned head, Twin Gate white U-portals, Lotus Pool white bowls, Outpost circles,
+    Wisdom Shrines, Tormentors, and green Observer Ward eye icons."""
+    rosh_pits = [(u, v) for k, u, v in bank.objective_uvs if k == "roshan_pit"]
+    if rosh_pits:
+        # Pick 1 active Roshan pit (top-left daytime or bot-right nighttime)
+        ru, rv = rng.choice(rosh_pits)
+        pu, pv = _proj_uv(ru, rv, use_block)
+        rx, ry = pu * IMG_SIZE, pv * IMG_SIZE
+        # Red horned demon mask icon (~11-14px wide)
+        rr = rng.uniform(5.0, 6.8)
+        draw.ellipse((rx - rr, ry - rr, rx + rr, ry + rr), fill=(175, 28, 28, 240), outline=(14, 10, 10, 235), width=2)
+        draw.polygon([(rx - rr * 0.9, ry - rr * 0.2), (rx - rr * 1.15, ry - rr * 1.1), (rx - rr * 0.25, ry - rr * 0.7)], fill=(215, 52, 42, 240))
+        draw.polygon([(rx + rr * 0.9, ry - rr * 0.2), (rx + rr * 1.15, ry - rr * 1.1), (rx + rr * 0.25, ry - rr * 0.7)], fill=(215, 52, 42, 240))
+        draw.ellipse((rx - rr * 0.45, ry - rr * 0.15, rx - rr * 0.1, ry + rr * 0.15), fill=(250, 210, 120, 230))
+        draw.ellipse((rx + rr * 0.1, ry - rr * 0.15, rx + rr * 0.45, ry + rr * 0.15), fill=(250, 210, 120, 230))
+
+    for kind, u, v in bank.objective_uvs:
+        pu, pv = _proj_uv(u, v, use_block)
+        x, y = pu * IMG_SIZE, pv * IMG_SIZE
+        if not (4 <= x <= IMG_SIZE - 4 and 4 <= y <= IMG_SIZE - 4):
+            continue
+        if kind == "twin_gate":
+            # White U-shaped portal with bright orb
+            r = rng.uniform(4.2, 5.8)
+            draw.arc((x - r, y - r, x + r, y + r), 20, 160, fill=(235, 242, 250, 235), width=2)
+            draw.ellipse((x - 2.2, y - 2.5, x + 2.2, y + 2.0), fill=(195, 235, 255, 235), outline=(20, 30, 40, 200))
+        elif kind == "lotus_pool":
+            # White lotus bowl icon
+            r = rng.uniform(4.0, 5.5)
+            draw.chord((x - r, y - r * 0.7, x + r, y + r * 0.9), 0, 180, fill=(225, 238, 242, 235), outline=(25, 35, 42, 210))
+            draw.ellipse((x - r * 0.45, y - r * 0.65, x + r * 0.45, y + r * 0.1), fill=(248, 215, 235, 235))
+        elif kind == "outpost":
+            # Filled green or red capture circle
+            r = rng.uniform(3.8, 5.2)
+            col = TEAM_GREEN if rng.random() < 0.5 else TEAM_RED
+            draw.ellipse((x - r, y - r, x + r, y + r), fill=(*col, 220), outline=(14, 16, 18, 220), width=1)
+        elif kind in ("wisdom_shrine", "tormentor"):
+            r = rng.uniform(3.5, 5.0)
+            col = (195, 130, 250, 225) if kind == "wisdom_shrine" else (240, 190, 60, 225)
+            draw.ellipse((x - r, y - r, x + r, y + r), fill=col, outline=(18, 18, 22, 215), width=1)
+
+    # Also add 2-4 realistic green Observer Ward eye icons + 1-2 blue TP polygon outlines
+    for _ in range(rng.randint(2, 5)):
+        wx = rng.uniform(18, IMG_SIZE - 18)
+        wy = rng.uniform(18, IMG_SIZE - 18)
+        r = rng.uniform(4.0, 5.5)
+        draw.ellipse((wx - r, wy - r * 0.65, wx + r, wy + r * 0.65), fill=(235, 230, 145, 230), outline=(35, 195, 55, 240), width=2)
+        draw.ellipse((wx - 1.8, wy - 1.8, wx + 1.8, wy + 1.8), fill=(28, 120, 45, 240))
+
+    if rng.random() < 0.45:
+        tx = rng.uniform(24, IMG_SIZE - 24)
+        ty = rng.uniform(24, IMG_SIZE - 24)
+        tr = rng.uniform(10.0, 18.0)
+        pts = [(tx + math.cos(k * math.pi / 3.0) * tr, ty + math.sin(k * math.pi / 3.0) * tr) for k in range(6)]
+        draw.polygon(pts, outline=(120, 210, 255, 195), width=rng.choice([1, 2]))
 
 
 def extract_minimap_crop_rgb(frame_rgb: np.ndarray, cx: float, cy: float, icon_px: float) -> np.ndarray:
@@ -485,19 +571,23 @@ def synthesize_minimap_scene(
                     r = rng.uniform(1.3, 2.3)
                     draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(*col, 235))
 
-    # 2d. Wards, sentries, runes, couriers
+    # 2d. Real Dota 2 7.42a static/dynamic landmarks (Roshan, Lotus, Twin Gate, Outpost, Wards, TP rings)
+    if bg_mode < 0.85 and rng.random() < 0.90:
+        _draw_real_map_landmarks(draw, bank, use_block, rng)
     if rng.random() < 0.80:
-        for _ in range(rng.randint(2, 9)):
+        for _ in range(rng.randint(2, 7)):
             wx = rng.uniform(12, IMG_SIZE - 12)
             wy = rng.uniform(12, IMG_SIZE - 12)
-            wcol = rng.choice([
-                (245, 220, 60, 230),  # observer ward
-                (70, 165, 250, 230),  # sentry ward
-                (90, 235, 215, 220),  # rune / lotus
-                (60, 225, 70, 210),   # ally courier
-            ])
-            r = rng.uniform(1.8, 3.4)
-            draw.ellipse((wx - r, wy - r, wx + r, wy + r), fill=wcol, outline=(12, 12, 12, 180))
+            if rng.random() < 0.45:
+                _draw_courier_diamond(draw, wx, wy, rng.uniform(2.8, 4.2), is_ally=(rng.random() < 0.75))
+            else:
+                wcol = rng.choice([
+                    (245, 220, 60, 230),  # observer ward
+                    (70, 165, 250, 230),  # sentry ward
+                    (90, 235, 215, 220),  # rune / lotus
+                ])
+                r = rng.uniform(1.8, 3.4)
+                draw.ellipse((wx - r, wy - r, wx + r, wy + r), fill=wcol, outline=(12, 12, 12, 180))
 
     # 3. Sample heroes & positions (with realistic teamfight clumps!)
     n_heroes = rng.randint(min_heroes, min(max_heroes, len(hero_pool)))
@@ -583,7 +673,14 @@ def synthesize_minimap_scene(
         # and `dota_minimap_primary_option 3` fire cleanly; 85% ringed when backdrop is absent/mismatched)
         if rng.random() >= bare_prob:
             _draw_arrow_and_ring(draw, cx, cy, icon_px, col, rng, draw_arrow=draw_arrows and rng.random() < 0.85)
-        _paste_rgba(frame_rgba, asset.rgba, cx, cy, icon_px, rng)
+        # 18% semi-transparent invisible / true-sight / spectator-faded heroes (e.g. Clinkz Skeleton Walk!)
+        alpha_mult = rng.uniform(0.42, 0.74) if rng.random() < 0.18 else 1.0
+        _paste_rgba(frame_rgba, asset.rgba, cx, cy, icon_px, rng, alpha_mult=alpha_mult)
+        # 30% chance of a cyan courier diamond flying right next to / touching the hero icon
+        if rng.random() < 0.30:
+            ang = rng.uniform(0, 2 * math.pi)
+            cdist = icon_px * rng.uniform(0.32, 0.62)
+            _draw_courier_diamond(draw, cx + math.cos(ang) * cdist, cy + math.sin(ang) * cdist, rng.uniform(2.8, 4.2), is_ally=True)
 
         placed.append(
             PlacedHero(
@@ -638,8 +735,8 @@ def synthesize_minimap_scene(
 
     # 6. Construct signed residual channels: 0.5 + 0.5 * (frame - backdrop) (or 0.5 when absent)
     if has_matching_bd:
-        dx = rng.randint(-3, 3)
-        dy = rng.randint(-3, 3)
+        dx = rng.randint(-6, 6)
+        dy = rng.randint(-6, 6)
         bd_arr = np.roll(np.roll(np.asarray(base_bg, dtype=np.uint8), dy, axis=0), dx, axis=1)
         if rng.random() < 0.35:
             bd_arr = np.clip(bd_arr.astype(np.float32) * rng.uniform(0.86, 1.14), 0, 255).astype(np.uint8)
@@ -746,8 +843,30 @@ def synthesize_siamese_crop(
         dist = icon_px * rng.uniform(0.55, 1.05)
         _paste_rgba(canvas_img, occ.rgba, cx + math.cos(ang) * dist, cy + math.sin(ang) * dist, icon_px * rng.uniform(0.9, 1.1), rng)
 
-    # 4. Target hero icon
-    _paste_rgba(canvas_img, asset.rgba, cx, cy, icon_px, rng)
+    # 4. Target hero icon: simulate Dota 2's real invisibility / True-Sight / spectator-fade shader!
+    #    - 26% washed-out pale grey-blue tint (exact physics measured on live 4K Clinkz Skeleton Walk:
+    #      desaturated, raised blue channel, reduced contrast std=34 vs 57)
+    #    - 12% darker alpha fade (fog/shadow fade)
+    invis_roll = rng.random()
+    if invis_roll < 0.26:
+        arr = np.asarray(asset.rgba, dtype=np.float32).copy()
+        tint = np.array([
+            rng.uniform(135.0, 185.0),
+            rng.uniform(138.0, 182.0),
+            rng.uniform(148.0, 200.0),
+        ], dtype=np.float32)
+        t = rng.uniform(0.28, 0.64)
+        # Partially desaturate + blend toward pale blue-grey invisibility tint
+        luma = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2])[..., None]
+        desat = arr[..., :3] * rng.uniform(0.45, 0.85) + luma * (1.0 - rng.uniform(0.45, 0.85))
+        arr[..., :3] = np.clip(desat * (1.0 - t) + tint * t, 0.0, 255.0)
+        arr[..., 3] = np.clip(arr[..., 3] * rng.uniform(0.60, 0.92), 0.0, 255.0)
+        washed_icon = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
+        _paste_rgba(canvas_img, washed_icon, cx, cy, icon_px, rng, alpha_mult=1.0)
+    elif invis_roll < 0.38:
+        _paste_rgba(canvas_img, asset.rgba, cx, cy, icon_px, rng, alpha_mult=rng.uniform(0.42, 0.74))
+    else:
+        _paste_rgba(canvas_img, asset.rgba, cx, cy, icon_px, rng, alpha_mult=1.0)
 
     # 5. Optional foreground occluder (partially covering target icon — simulates teamfight!)
     if occluder_assets and rng.random() < 0.45:
@@ -757,7 +876,16 @@ def synthesize_siamese_crop(
         dist = icon_px * rng.uniform(0.58, 1.12)
         _paste_rgba(canvas_img, occ.rgba, cx + math.cos(ang) * dist, cy + math.sin(ang) * dist, icon_px * rng.uniform(0.9, 1.1), rng)
 
-    # 6. Optional creep dots / white camera box line / ping crossing the crop
+    # 6. Optional cyan courier diamond / green ward eye / creep dots / white camera box / blue TP ring
+    if rng.random() < 0.35:
+        ang = rng.uniform(0, 2 * math.pi)
+        cdist = icon_px * rng.uniform(0.28, 0.58)
+        _draw_courier_diamond(draw, cx + math.cos(ang) * cdist, cy + math.sin(ang) * cdist, rng.uniform(2.8, 4.4), is_ally=True)
+    if rng.random() < 0.18:
+        ang = rng.uniform(0, 2 * math.pi)
+        wdist = icon_px * rng.uniform(0.38, 0.68)
+        wx, wy = cx + math.cos(ang) * wdist, cy + math.sin(ang) * wdist
+        draw.ellipse((wx - 4.5, wy - 3.0, wx + 4.5, wy + 3.0), fill=(235, 230, 145, 230), outline=(35, 195, 55, 240), width=2)
     if rng.random() < 0.35:
         for _ in range(rng.randint(1, 3)):
             dx = rng.uniform(-icon_px * 0.6, icon_px * 0.6)

@@ -85,6 +85,7 @@ jobs:
               dist/meta_snapshot_7.42a.json \
               dist/meta_snapshot_7.42a.json.gz \
               dist/meta_snapshot_7.42a.json.sha256 \
+              --latest=false \
               --title "Dota 2 7.42a Static Meta Snapshot (Daily)" \
               --notes "Automated daily offline meta snapshot for R.O.S.H. Assistant (7.42a): Bayesian Log-Odds synergy/counter matrices and per-bracket item timing quantiles (< 2MB)."
           fi

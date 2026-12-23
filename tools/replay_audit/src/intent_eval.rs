@@ -400,14 +400,10 @@ impl EnemyTrackState {
         self.ablation_probs.fill(0.0);
         self.ablation_probs[zone] = 1.0;
 
-        for row in &mut self.intent3_joint {
-            *row = [0.0; INTENT_COUNT];
-        }
+        self.intent3_joint.fill([0.0; INTENT_COUNT]);
         self.intent3_joint[zone] = init_intents;
 
-        for row in &mut self.intent3_oracle_joint {
-            *row = [0.0; INTENT_COUNT];
-        }
+        self.intent3_oracle_joint.fill([0.0; INTENT_COUNT]);
         self.intent3_oracle_joint[zone] = init_intents;
     }
 
@@ -900,13 +896,9 @@ fn evaluate_replay_perspective(
                 tr.velocity = [0.0, 0.0];
                 tr.ablation_probs.fill(0.0);
                 tr.ablation_probs[enemy_base] = 1.0;
-                for row in &mut tr.intent3_joint {
-                    *row = [0.0; INTENT_COUNT];
-                }
+                tr.intent3_joint.fill([0.0; INTENT_COUNT]);
                 tr.intent3_joint[enemy_base] = [1.0, 0.0, 0.0];
-                for row in &mut tr.intent3_oracle_joint {
-                    *row = [0.0; INTENT_COUNT];
-                }
+                tr.intent3_oracle_joint.fill([0.0; INTENT_COUNT]);
                 tr.intent3_oracle_joint[enemy_base] = [1.0, 0.0, 0.0];
                 tr.hold_probs.fill(0.0);
                 tr.hold_probs[enemy_base] = 1.0;
@@ -921,13 +913,9 @@ fn evaluate_replay_perspective(
                 let respawn_i = role_base_intent_prior(tr.role);
                 tr.ablation_probs.fill(0.0);
                 tr.ablation_probs[enemy_base] = 1.0;
-                for row in &mut tr.intent3_joint {
-                    *row = [0.0; INTENT_COUNT];
-                }
+                tr.intent3_joint.fill([0.0; INTENT_COUNT]);
                 tr.intent3_joint[enemy_base] = respawn_i;
-                for row in &mut tr.intent3_oracle_joint {
-                    *row = [0.0; INTENT_COUNT];
-                }
+                tr.intent3_oracle_joint.fill([0.0; INTENT_COUNT]);
                 tr.intent3_oracle_joint[enemy_base] = respawn_i;
                 tr.hold_probs.fill(0.0);
                 tr.hold_probs[enemy_base] = 1.0;

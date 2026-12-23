@@ -402,9 +402,7 @@ impl NeuralMinimapEngine {
                     .clamp(0.0, 1.0);
             }
         } else {
-            for v in &mut buf[3 * plane..6 * plane] {
-                *v = NEUTRAL_RESIDUAL_VAL;
-            }
+            buf[3 * plane..6 * plane].fill(NEUTRAL_RESIDUAL_VAL);
         }
 
         let tensor = Tensor::from_shape(&[1, 6, DET_IMG_SIZE, DET_IMG_SIZE], &buf)

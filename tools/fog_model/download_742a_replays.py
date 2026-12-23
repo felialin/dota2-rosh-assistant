@@ -404,6 +404,7 @@ def process_single_replay(
     min_build: int,
     min_samples: int,
     cdn_timeout: float,
+    delete_dem: bool = False,
 ) -> ProcessOutcome:
     """Download, decompress, parse with rosh-replay-audit.exe, and strictly validate."""
     dem_path = dem_dir / f"{meta.match_id}.dem"
@@ -476,13 +477,18 @@ def process_single_replay(
             detail=f"samples={sample_count} < {min_samples}",
         )
 
+    dem_bytes = dem_path.stat().st_size if dem_path.exists() else 0
+    json_bytes = json_path.stat().st_size
+    if delete_dem:
+        safe_unlink(dem_path)
+
     return ProcessOutcome(
         meta.match_id,
         "verified",
         game_build=game_build,
         sample_count=sample_count,
-        dem_bytes=dem_path.stat().st_size,
-        json_bytes=json_path.stat().st_size,
+        dem_bytes=dem_bytes,
+        json_bytes=json_bytes,
     )
 
 
@@ -541,6 +547,7 @@ def discover_candidates(
     max_pro_pages: int = 2,
     max_public_pages: int = 4,
     include_public: bool = True,
+    max_public_candidates: int = 40,
 ) -> tuple[list[CandidateMatch], int]:
     """Discover candidate pro and Immortal matches sorted newest-first (pro prioritized)."""
     seen_ids: set[int] = set()
@@ -611,7 +618,7 @@ def discover_candidates(
                     continue
                 seen_ids.add(mid)
                 pub_candidates.append(CandidateMatch(mid, int(dur), "public"))
-            if min_seen is None or min_seen <= min_match_id or len(pub_candidates) >= 40:
+            if min_seen is None or min_seen <= min_match_id or len(pub_candidates) >= max_public_candidates:
                 break
             cursor = min_seen
 
@@ -642,14 +649,19 @@ def main() -> int:
         help="Path to pre-built rosh-replay-audit binary.",
     )
     parser.add_argument("--batch-size", type=int, default=6, help="Matches to resolve per OpenDota batch.")
-    parser.add_argument("--workers", type=int, default=2, help="Polite Valve CDN download/parse workers (1-2).")
+    parser.add_argument("--workers", type=int, default=2, help="Polite Valve CDN download/parse workers (1-3).")
     parser.add_argument("--opendota-delay", type=float, default=1.25, help="Seconds between OpenDota API requests.")
     parser.add_argument("--cdn-timeout", type=float, default=60.0, help="Per-request timeout for Valve CDN (seconds).")
     parser.add_argument("--max-seconds", type=float, default=450.0, help="Overall wall-clock budget (seconds).")
     parser.add_argument("--no-public", action="store_true", help="Skip /api/publicMatches fallback.")
+    parser.add_argument(
+        "--delete-dem",
+        action="store_true",
+        help="Delete raw .dem file immediately after verified v4 JSON export to save disk space.",
+    )
     args = parser.parse_args()
 
-    workers = max(1, min(args.workers, 2))
+    workers = max(1, min(args.workers, 3))
     batch_size = max(1, min(args.batch_size, 10))
     start_ts = time.monotonic()
 
@@ -663,21 +675,24 @@ def main() -> int:
     existing_ids = get_existing_match_ids(args.out_dir)
     print(
         f"[INIT] Existing JSONs in {args.out_dir}: {len(existing_ids)} | "
-        f"Target new 7.42a replays: {args.target} (build >= {args.min_build}, samples >= {args.min_samples})",
+        f"Target new 7.42a replays: {args.target} (build >= {args.min_build}, samples >= {args.min_samples}, delete_dem={args.delete_dem})",
         flush=True,
     )
 
     client = OpenDotaClient(delay_sec=args.opendota_delay)
     stats = RunStats()
 
+    max_pro_pages = max(2, (args.target // 20) + 2)
+    max_public_pages = max(3, (args.target // 15) + 3)
     candidates, skipped_existing = discover_candidates(
         client=client,
         existing_ids=existing_ids,
         min_duration=args.min_duration,
         min_match_id=args.min_match_id,
-        max_pro_pages=2,
-        max_public_pages=3,
+        max_pro_pages=max_pro_pages,
+        max_public_pages=max_public_pages,
         include_public=not args.no_public,
+        max_public_candidates=max(40, args.target * 2),
     )
     stats.skipped_existing = skipped_existing
 
@@ -741,7 +756,14 @@ def main() -> int:
             print(f"  [PROBE SKIP] {cand.match_id} missing cluster/replay_salt", flush=True)
             continue
         outcome = process_single_replay(
-            metas[0], args.dem_dir, args.out_dir, args.audit_bin, args.min_build, args.min_samples, args.cdn_timeout
+            metas[0],
+            args.dem_dir,
+            args.out_dir,
+            args.audit_bin,
+            args.min_build,
+            args.min_samples,
+            args.cdn_timeout,
+            delete_dem=args.delete_dem,
         )
         record_outcome(outcome)
         if outcome.status == "verified":
@@ -845,6 +867,7 @@ def main() -> int:
                         args.min_build,
                         args.min_samples,
                         args.cdn_timeout,
+                        args.delete_dem,
                     )
                     in_flight[fut] = meta
 

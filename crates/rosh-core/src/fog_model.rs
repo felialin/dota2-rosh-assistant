@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 const EMBEDDED_FOG_GBDT_JSON: &str = include_str!("../../../assets/fog_gbdt_7.42a.json");
 
-pub const FOG_FEATURE_DIM: usize = 32;
+pub const FOG_FEATURE_DIM: usize = 44;
 
 pub const FOG_FEATURE_NAMES: [&str; FOG_FEATURE_DIM] = [
     "is_last_seen_zone",
@@ -40,7 +40,7 @@ pub const FOG_FEATURE_NAMES: [&str; FOG_FEATURE_DIM] = [
     "z_lane_wave_pressure",
     "z_enemy_tower_alive",
     "z_enemy_tower_under_threat",
-    "z_rune_window_urgency",
+    "z_rune_urgency",
     "z_lotus_wisdom_urgency",
     "z_roshan_urgency",
     "z_ally_tower_alive",
@@ -49,6 +49,18 @@ pub const FOG_FEATURE_NAMES: [&str; FOG_FEATURE_DIM] = [
     "z_shadow_enemy_core",
     "z_ally_vision_cov",
     "missing_enemies_norm",
+    "role_is_mid",
+    "role_is_offlane",
+    "z_is_triangle",
+    "z_is_main_jungle",
+    "z_is_river_or_mid",
+    "z_is_outer_lane",
+    "z_diag_depth",
+    "last_seen_diag_depth",
+    "retreat_toward_enemy_base",
+    "z_wing_pos",
+    "wing_delta_norm",
+    "tp_shortcut_signal",
 ];
 
 // ============================================================================
@@ -555,6 +567,84 @@ pub fn extract_zone_features(
     let z_ally_vision_cov = vision_cov_z.clamp(0.0, 1.0);
     let missing_enemies_norm = (ctx.missing_enemies.min(5) as f32) / 5.0;
 
+    // 12 side-invariant spatial, role, terrain-archetype & TP-shortcut features (zero train-serve skew)
+    let role_is_mid = if query.assigned_pos == Position::Mid {
+        1.0
+    } else {
+        0.0
+    };
+    let role_is_offlane = if query.assigned_pos == Position::Off {
+        1.0
+    } else {
+        0.0
+    };
+    let z_is_triangle = if matches!(
+        z.id,
+        TacticalZoneId::RadiantTriangle | TacticalZoneId::DireTriangle
+    ) {
+        1.0
+    } else {
+        0.0
+    };
+    let z_is_main_jungle = if matches!(
+        z.id,
+        TacticalZoneId::RadiantMainJungle | TacticalZoneId::DireMainJungle
+    ) {
+        1.0
+    } else {
+        0.0
+    };
+    let z_is_river_or_mid = if matches!(
+        z.id,
+        TacticalZoneId::TopRiverRoshan | TacticalZoneId::MidRiver | TacticalZoneId::BotRiverRoshan
+    ) {
+        1.0
+    } else {
+        0.0
+    };
+    let z_is_outer_lane = if matches!(
+        z.id,
+        TacticalZoneId::RadiantSafeOuter
+            | TacticalZoneId::RadiantOffOuter
+            | TacticalZoneId::DireSafeOuter
+            | TacticalZoneId::DireOffOuter
+            | TacticalZoneId::TopLaneMidpoint
+            | TacticalZoneId::BotLaneMidpoint
+    ) {
+        1.0
+    } else {
+        0.0
+    };
+
+    // Side-invariant map axes:
+    // - diag_depth: -1.0 = enemy base, +1.0 = ally base
+    // - wing_pos:   -1.0 = enemy safelane wing, +1.0 = enemy offlane wing
+    let axis_sign = if ctx.enemy_side == Side::Radiant {
+        1.0f32
+    } else {
+        -1.0f32
+    };
+    let origin = query
+        .last_seen_world
+        .unwrap_or(geom.zones[last_zi].center_world);
+    let z_diag_depth =
+        (axis_sign * (z.center_world[0] + z.center_world[1]) / 14_000.0).clamp(-1.0, 1.0);
+    let last_seen_diag_depth = (axis_sign * (origin[0] + origin[1]) / 14_000.0).clamp(-1.0, 1.0);
+    let retreat_toward_enemy_base = (last_seen_diag_depth - z_diag_depth).clamp(-2.0, 2.0);
+    let z_wing_pos =
+        (axis_sign * (z.center_world[1] - z.center_world[0]) / 14_000.0).clamp(-1.0, 1.0);
+    let last_seen_wing_pos = (axis_sign * (origin[1] - origin[0]) / 14_000.0).clamp(-1.0, 1.0);
+    let wing_delta_norm = (z_wing_pos - last_seen_wing_pos).abs().clamp(0.0, 2.0);
+    let tp_shortcut_signal = if zi != last_zi
+        && reach_gate_z > 0.5
+        && walk_secs > query.missing_secs + 3.0
+        && z_enemy_tower_alive > 0.5
+    {
+        1.0
+    } else {
+        0.0
+    };
+
     [
         is_last_seen,
         missing_norm,
@@ -588,6 +678,18 @@ pub fn extract_zone_features(
         z_shadow_enemy_core,
         z_ally_vision_cov,
         missing_enemies_norm,
+        role_is_mid,
+        role_is_offlane,
+        z_is_triangle,
+        z_is_main_jungle,
+        z_is_river_or_mid,
+        z_is_outer_lane,
+        z_diag_depth,
+        last_seen_diag_depth,
+        retreat_toward_enemy_base,
+        z_wing_pos,
+        wing_delta_norm,
+        tp_shortcut_signal,
     ]
 }
 

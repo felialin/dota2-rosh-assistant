@@ -56,7 +56,7 @@ FEATURE_NAMES = [
     "z_lane_wave_pressure",
     "z_enemy_tower_alive",
     "z_enemy_tower_under_threat",
-    "z_rune_window_urgency",
+    "z_rune_urgency",
     "z_lotus_wisdom_urgency",
     "z_roshan_urgency",
     "z_ally_tower_alive",
@@ -65,6 +65,18 @@ FEATURE_NAMES = [
     "z_shadow_enemy_core",
     "z_ally_vision_cov",
     "missing_enemies_norm",
+    "role_is_mid",
+    "role_is_offlane",
+    "z_is_triangle",
+    "z_is_main_jungle",
+    "z_is_river_or_mid",
+    "z_is_outer_lane",
+    "z_diag_depth",
+    "last_seen_diag_depth",
+    "retreat_toward_enemy_base",
+    "z_wing_pos",
+    "wing_delta_norm",
+    "tp_shortcut_signal",
 ]
 
 IDX_IS_LAST_SEEN = FEATURE_NAMES.index("is_last_seen_zone")
@@ -75,6 +87,17 @@ IDX_EXPOSURE = FEATURE_NAMES.index("z_ally_core_exposure")
 
 def load_dataset(csv_path: Path) -> Dict[str, np.ndarray]:
     t0 = time.time()
+    cache_path = csv_path.with_suffix(".npz")
+    if cache_path.exists() and cache_path.stat().st_mtime >= csv_path.stat().st_mtime:
+        npz = np.load(cache_path)
+        n_rows = int(npz["X"].shape[0])
+        if int(npz["X"].shape[1]) == len(FEATURE_NAMES):
+            print(
+                f"Loaded cached {cache_path.name}: {n_rows:,} rows ({n_rows // N_ZONES:,} groups) "
+                f"in {time.time() - t0:.2f}s"
+            )
+            return {k: npz[k] for k in npz.files}
+
     with csv_path.open("r", encoding="utf-8") as f:
         header = f.readline().strip().split(",")
     expected_prefix = [
@@ -93,23 +116,64 @@ def load_dataset(csv_path: Path) -> Dict[str, np.ndarray]:
         f"Feature mismatch! CSV={header[len(expected_prefix):]} vs expected={FEATURE_NAMES}"
     )
 
-    data = np.loadtxt(csv_path, delimiter=",", skiprows=1, dtype=np.float64)
-    assert data.shape[0] % N_ZONES == 0, "Row count must be a multiple of 18 zones"
-    n_groups = data.shape[0] // N_ZONES
-    print(f"Loaded {data.shape[0]:,} rows ({n_groups:,} groups) in {time.time() - t0:.2f}s")
+    # Fast multi-threaded C++ SIMD CSV parser via pyarrow when available (2.8GB CSV -> ~3s)
+    try:
+        import pyarrow as pa
+        import pyarrow.csv as pacsv
 
-    return {
-        "match_id": data[:, 0].astype(np.int64),
-        "side": data[:, 1].astype(np.int8),
-        "clock": data[:, 2].astype(np.int32),
-        "group_id": data[:, 3].astype(np.int64),
-        "missing_secs": data[:, 4].astype(np.float32),
-        "bucket": data[:, 5].astype(np.int8),
-        "zone_idx": data[:, 6].astype(np.int8),
-        "y_true": data[:, 7].astype(np.float32),
-        "y_pre_gank": data[:, 8].astype(np.float32),
-        "X": data[:, 9:].astype(np.float32),
-    }
+        col_types = {
+            "match_id": pa.int64(),
+            "side": pa.int8(),
+            "clock": pa.int32(),
+            "group_id": pa.int64(),
+            "missing_secs": pa.float32(),
+            "bucket": pa.int8(),
+            "zone_idx": pa.int8(),
+            "label_true_zone": pa.float32(),
+            "label_pre_gank": pa.float32(),
+        }
+        for fname in FEATURE_NAMES:
+            col_types[fname] = pa.float32()
+        tbl = pacsv.read_csv(
+            csv_path,
+            convert_options=pacsv.ConvertOptions(column_types=col_types),
+        )
+        X = np.column_stack([tbl[fname].to_numpy(zero_copy_only=False) for fname in FEATURE_NAMES]).astype(
+            np.float32, copy=False
+        )
+        res = {
+            "match_id": tbl["match_id"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False),
+            "side": tbl["side"].to_numpy(zero_copy_only=False).astype(np.int8, copy=False),
+            "clock": tbl["clock"].to_numpy(zero_copy_only=False).astype(np.int32, copy=False),
+            "group_id": tbl["group_id"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False),
+            "missing_secs": tbl["missing_secs"].to_numpy(zero_copy_only=False).astype(np.float32, copy=False),
+            "bucket": tbl["bucket"].to_numpy(zero_copy_only=False).astype(np.int8, copy=False),
+            "zone_idx": tbl["zone_idx"].to_numpy(zero_copy_only=False).astype(np.int8, copy=False),
+            "y_true": tbl["label_true_zone"].to_numpy(zero_copy_only=False).astype(np.float32, copy=False),
+            "y_pre_gank": tbl["label_pre_gank"].to_numpy(zero_copy_only=False).astype(np.float32, copy=False),
+            "X": np.ascontiguousarray(X),
+        }
+    except ImportError:
+        data = np.loadtxt(csv_path, delimiter=",", skiprows=1, dtype=np.float64)
+        res = {
+            "match_id": data[:, 0].astype(np.int64),
+            "side": data[:, 1].astype(np.int8),
+            "clock": data[:, 2].astype(np.int32),
+            "group_id": data[:, 3].astype(np.int64),
+            "missing_secs": data[:, 4].astype(np.float32),
+            "bucket": data[:, 5].astype(np.int8),
+            "zone_idx": data[:, 6].astype(np.int8),
+            "y_true": data[:, 7].astype(np.float32),
+            "y_pre_gank": data[:, 8].astype(np.float32),
+            "X": np.ascontiguousarray(data[:, 9 : 9 + len(FEATURE_NAMES)].astype(np.float32)),
+        }
+
+    assert res["X"].shape[0] % N_ZONES == 0, "Row count must be a multiple of 18 zones"
+    n_groups = res["X"].shape[0] // N_ZONES
+    print(f"Loaded {res['X'].shape[0]:,} rows ({n_groups:,} groups) in {time.time() - t0:.2f}s", flush=True)
+    np.savez(cache_path, **res)
+    print(f"Cached binary dataset -> {cache_path}", flush=True)
+    return res
 
 
 def group_softmax(
@@ -383,9 +447,18 @@ def main() -> None:
         help="Comma-separated golden CI match IDs strictly locked into Held-Out Test (zero leakage).",
     )
     ap.add_argument("--model-version", type=str, default="gbdt-v1-goal-driven-calibrated")
+    ap.add_argument(
+        "--ablate-to-32",
+        action="store_true",
+        help="Zero out features 32..43 for apples-to-apples 32-dim vs 44-dim A/B ablation.",
+    )
     args = ap.parse_args()
 
     ds = load_dataset(args.csv)
+    if args.ablate_to_32 and ds["X"].shape[1] > 32:
+        ds["X"] = ds["X"].copy()
+        ds["X"][:, 32:] = 0.0
+        print("[ABLATION] Masked features 32..43 to 0.0 (32-dim baseline comparison)")
     n_groups = ds["X"].shape[0] // N_ZONES
     g_match = ds["match_id"].reshape(n_groups, N_ZONES)[:, 0]
     g_bucket = ds["bucket"].reshape(n_groups, N_ZONES)[:, 0]

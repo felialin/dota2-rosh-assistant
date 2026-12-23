@@ -3382,12 +3382,33 @@ mod tests {
             scale: 18.5,
             overview_res: 1024.0,
         };
+        // Authentic 7.42a VPK zone centers & radii (from maps/dota.vpk, matching golden_7.42a.json.gz)
+        let authentic_742a_layout = |id: TacticalZoneId| -> ([f32; 2], f32) {
+            match id {
+                TacticalZoneId::RadiantBase => ([0.106, 0.866], 2400.0),
+                TacticalZoneId::RadiantMainJungle => ([0.482, 0.729], 2100.0),
+                TacticalZoneId::RadiantTriangle => ([0.235, 0.505], 1900.0),
+                TacticalZoneId::RadiantSafeOuter => ([0.702, 0.891], 2000.0),
+                TacticalZoneId::RadiantOffOuter => ([0.161, 0.474], 1950.0),
+                TacticalZoneId::RadiantTormentor => ([0.896, 0.733], 1650.0),
+                TacticalZoneId::DireBase => ([0.878, 0.152], 2400.0),
+                TacticalZoneId::DireMainJungle => ([0.525, 0.294], 2100.0),
+                TacticalZoneId::DireTriangle => ([0.730, 0.497], 1900.0),
+                TacticalZoneId::DireSafeOuter => ([0.286, 0.117], 2000.0),
+                TacticalZoneId::DireOffOuter => ([0.834, 0.549], 1950.0),
+                TacticalZoneId::DireTormentor => ([0.098, 0.222], 1650.0),
+                TacticalZoneId::TopRiverRoshan => ([0.331, 0.374], 1900.0),
+                TacticalZoneId::MidRiver => ([0.489, 0.510], 1850.0),
+                TacticalZoneId::BotRiverRoshan => ([0.649, 0.645], 1900.0),
+                TacticalZoneId::TopLaneMidpoint => ([0.228, 0.198], 1800.0),
+                TacticalZoneId::BotLaneMidpoint => ([0.803, 0.805], 1800.0),
+                TacticalZoneId::RiverFloodedMid => ([0.301, 0.278], 1750.0),
+            }
+        };
         let mut zones: Vec<TacticalZone> = TacticalZoneId::ALL
             .iter()
-            .enumerate()
-            .map(|(i, &id)| {
-                let u = 0.12 + (i % 6) as f32 * 0.15;
-                let v = 0.15 + (i / 6) as f32 * 0.34;
+            .map(|&id| {
+                let ([u, v], radius_world) = authentic_742a_layout(id);
                 let cw = overview.uv_to_world(u, v);
                 TacticalZone {
                     id,
@@ -3395,7 +3416,7 @@ mod tests {
                     owner_side: id.owner_side(),
                     center_world: cw,
                     center_uv: [u, v],
-                    radius_world: 1800.0,
+                    radius_world,
                     tower_names: Vec::new(),
                     camp_indices: Vec::new(),
                     is_dead_lane_for: match id {
@@ -3838,6 +3859,8 @@ mod tests {
         );
 
         let mut tracked_fog = tracked_vis;
+        let mut last_snap_exp = None;
+        let mut last_snap_calm = None;
         for step in 1..=14 {
             for m in tracked_fog.values_mut() {
                 m.visible_now = false;
@@ -3848,7 +3871,7 @@ mod tests {
                 daytime: true,
                 ..Default::default()
             };
-            engine_exposed.evaluate_tick(
+            last_snap_exp = Some(engine_exposed.evaluate_tick(
                 &geom,
                 &c,
                 &self_hero,
@@ -3858,8 +3881,8 @@ mod tests {
                 &hero_db,
                 TacticalHudMode::Farm,
                 true,
-            );
-            engine_calm.evaluate_tick(
+            ));
+            last_snap_calm = Some(engine_calm.evaluate_tick(
                 &geom,
                 &c,
                 &self_hero,
@@ -3869,18 +3892,28 @@ mod tests {
                 &hero_db,
                 TacticalHudMode::Farm,
                 true,
-            );
+            ));
         }
 
-        let p_bot_exp =
-            engine_exposed.enemy_zone_probs(17).unwrap()[TacticalZoneId::BotLaneMidpoint.index()];
-        let p_bot_calm =
-            engine_calm.enemy_zone_probs(17).unwrap()[TacticalZoneId::BotLaneMidpoint.index()];
+        let bot_danger_exp = last_snap_exp
+            .unwrap()
+            .zones
+            .iter()
+            .find(|z| z.zone_id == TacticalZoneId::BotLaneMidpoint)
+            .unwrap()
+            .danger_score;
+        let bot_danger_calm = last_snap_calm
+            .unwrap()
+            .zones
+            .iter()
+            .find(|z| z.zone_id == TacticalZoneId::BotLaneMidpoint)
+            .unwrap()
+            .danger_score;
         let gank_exp = engine_exposed.enemy_intent_shares(17).unwrap()[INTENT_GANK];
         let gank_calm = engine_calm.enemy_intent_shares(17).unwrap()[INTENT_GANK];
         assert!(
-            p_bot_exp > p_bot_calm && gank_exp > gank_calm + 0.05,
-            "exposed ally core on minimap should increase Gank intent & target-zone probability: p={p_bot_exp:.3} vs {p_bot_calm:.3}, gank={gank_exp:.3} vs {gank_calm:.3}"
+            bot_danger_exp > bot_danger_calm && gank_exp > gank_calm + 0.05,
+            "exposed ally core on minimap should increase Gank intent & target-zone danger: danger={bot_danger_exp:.3} vs {bot_danger_calm:.3}, gank={gank_exp:.3} vs {gank_calm:.3}"
         );
     }
 

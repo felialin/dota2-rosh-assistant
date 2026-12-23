@@ -1,0 +1,79 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.3.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Verify formatting, Clippy, tests, and 7.42a CI gate
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
+          cargo run --release --locked -p rosh-replay-audit -- ci-gate benchmarks/golden_7.42a.json.gz benchmarks/baseline_7.42a.json
+
+      - name: Check embedded HUD & Calibration JS syntax
+        shell: pwsh
+        run: |
+          foreach ($file in @("assets/hud.html", "assets/calibration.html")) {
+            $html = Get-Content $file -Raw
+            $match = [regex]::Match($html, '<script>([\s\S]*)</script>')
+            if (-not $match.Success) { throw "Script block not found in $file" }
+            $out = Join-Path $env:RUNNER_TEMP ((Split-Path $file -Leaf) + ".js")
+            Set-Content -Path $out -Value $match.Groups[1].Value -Encoding utf8
+            node --check $out
+          }
+
+      - name: Build Windows x64 release binary
+        run: cargo build --release --locked
+
+      - name: Package zip and SHA-256 checksum
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag }}" -ne "") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $stage = "dist/dota2-rosh-assistant-$tag-windows-x64"
+          $zip = "dist/dota2-rosh-assistant-$tag-windows-x64.zip"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/dota2-rosh-assistant.exe" -Destination $stage
+          Copy-Item "README.md", "LICENSE" -Destination $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path $zip -Leaf)" | Set-Content -Path "$zip.sha256" -Encoding ascii
+          echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          echo "RELEASE_ZIP=$zip" >> $env:GITHUB_ENV
+
+      - name: Upload GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$env:RELEASE_TAG" 2>$null; then
+            gh release upload "$env:RELEASE_TAG" "$env:RELEASE_ZIP" "$env:RELEASE_ZIP.sha256" --clobber
+          else
+            gh release create "$env:RELEASE_TAG" "$env:RELEASE_ZIP" "$env:RELEASE_ZIP.sha256" --title "R.O.S.H. Assistant $env:RELEASE_TAG" --generate-notes
+          fi

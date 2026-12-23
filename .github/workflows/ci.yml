@@ -41,12 +41,14 @@ jobs:
       - name: Run Replay-in-the-Loop 7.42a CI Gate (rosh-core)
         run: cargo run --release --locked -p rosh-replay-audit -- ci-gate benchmarks/golden_7.42a.json.gz benchmarks/baseline_7.42a.json
 
-      - name: Check embedded HUD script syntax
+      - name: Check embedded HUD & Calibration script syntax
         shell: pwsh
         run: |
-          $html = Get-Content assets/hud.html -Raw
-          $match = [regex]::Match($html, '<script>([\s\S]*)</script>')
-          if (-not $match.Success) { throw 'HUD script block not found' }
-          $script = $match.Groups[1].Value
-          Set-Content -Path "$env:RUNNER_TEMP\hud-script.js" -Value $script -Encoding utf8
-          node --check "$env:RUNNER_TEMP\hud-script.js"
+          foreach ($file in @("assets/hud.html", "assets/calibration.html")) {
+            $html = Get-Content $file -Raw
+            $match = [regex]::Match($html, '<script>([\s\S]*)</script>')
+            if (-not $match.Success) { throw "Script block not found in $file" }
+            $out = Join-Path $env:RUNNER_TEMP ((Split-Path $file -Leaf) + ".js")
+            Set-Content -Path $out -Value $match.Groups[1].Value -Encoding utf8
+            node --check $out
+          }

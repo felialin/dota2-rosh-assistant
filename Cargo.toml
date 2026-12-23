@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "dota2-rosh-assistant"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A Windows desktop assistant for recognizing Dota 2 hero drafts and showing lane recommendations."
 license = "MIT"

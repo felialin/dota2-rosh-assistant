@@ -71,7 +71,7 @@ fn build_http_client() -> Result<reqwest::blocking::Client, String> {
         .get_or_init(|| {
             reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(14))
-                .user_agent("dota2-rosh-assistant/0.1")
+                .user_agent("dota2-rosh-assistant/0.3")
                 .build()
                 .map_err(|e| e.to_string())
         })

@@ -213,6 +213,30 @@ enum WorkerCmd {
     Shutdown,
 }
 
+/// Merges authoritative GSI `draft` picks (available in Captains Mode / Lobby / Spectator)
+/// into the 10-slot observation array without duplicating any visually detected hero.
+fn merge_gsi_draft_picks(
+    observed: &mut [Option<u32>; 10],
+    confs: &mut [f32; 10],
+    rad_picks: &[u32],
+    dire_picks: &[u32],
+) {
+    for (offset, team_picks) in [(0usize, rad_picks), (5usize, dire_picks)] {
+        for &hid in team_picks {
+            if hid == 0 {
+                continue;
+            }
+            if observed.contains(&Some(hid)) {
+                continue;
+            }
+            if let Some(empty_idx) = (offset..offset + 5).find(|&i| observed[i].is_none()) {
+                observed[empty_idx] = Some(hid);
+                confs[empty_idx] = 0.99;
+            }
+        }
+    }
+}
+
 fn compute_top_strip(cfg: &AppConfig) -> NormRect {
     let mut max_y = 0.12f32;
     for r in cfg
@@ -458,15 +482,34 @@ fn spawn_vision_worker(
                         last_bans.clear();
                         last_grid_layout = None;
                         saved_grid_debug = false;
+                        if shared_gsi
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.draft_phase())
+                            .is_some_and(|p| p != DraftPhase::NotDraft)
+                        {
+                            gsi_woke = true;
+                        }
                     }
                     WorkerCmd::ResetSelfHero => {
                         last_my_hero = None;
                         last_my_slot = None;
                     }
                     WorkerCmd::ForceSleep => {
+                        debouncer.reset();
+                        if let Some(gs) = grid_scanner.as_mut() {
+                            gs.reset_draft();
+                        }
+                        last_rad_roles = [None; 5];
+                        last_dire_roles = [None; 5];
+                        last_rad_hits = 0;
+                        last_dire_hits = 0;
                         last_phase = DraftPhase::NotDraft;
                         last_my_hero = None;
                         last_my_slot = None;
+                        last_bans.clear();
+                        last_grid_layout = None;
+                        saved_grid_debug = false;
                         unload_worker_heavy_resources(
                             &mut matcher,
                             &mut grid_scanner,
@@ -823,14 +866,29 @@ fn run_one_scan(
         return None;
     }
 
-    // 2. When NOT yet in a draft and GSI isn't telling us we're in draft, strictly require Dota 2
-    //    itself (not our own HUD) to be the foreground window before touching GDI/OCR.
-    let dota_fg = if *last_phase == DraftPhase::NotDraft && gsi_phase.is_none() {
+    // 2. Visibility gate:
+    //    - When GSI explicitly confirms Hero Selection / Strategy Time, allow scanning whenever
+    //      Dota 2's top bar is visibly uncovered on screen (even if focus briefly left Dota 2).
+    //    - When NOT yet in a draft and GSI isn't telling us we're in draft, strictly require
+    //      Dota 2 itself (not our own HUD) to be the foreground window before touching GDI/OCR.
+    let gsi_confirms_draft = matches!(gsi_phase, Some(DraftPhase::Picking | DraftPhase::Strategy));
+    let dota_fg = if gsi_confirms_draft {
+        capture::is_dota2_topbar_visible()
+    } else if *last_phase == DraftPhase::NotDraft && gsi_phase.is_none() {
         capture::is_dota2_foreground_strict()
     } else {
         capture::is_dota2_foreground()
     };
     if !manual_scan && !dota_fg {
+        if gsi_confirms_draft && gsi_changed {
+            diagnostics::info(
+                "选人扫描跳过",
+                format!(
+                    "GSI={:?} 但 Dota 2 顶部栏当前被其他窗口遮挡或最小化",
+                    gsi_phase
+                ),
+            );
+        }
         if gsi_changed {
             return Some(make_idle_tick(
                 *last_phase,
@@ -946,6 +1004,14 @@ fn run_one_scan(
         cfg.match_threshold,
         cfg.match_margin,
     );
+    if gsi_active {
+        merge_gsi_draft_picks(
+            &mut observed,
+            &mut confs,
+            &gsi_snap.draft_rad_picks,
+            &gsi_snap.draft_dire_picks,
+        );
+    }
 
     // Auto-reset cleanly when entering a brand-new draft after a previous completed draft/Strategy.
     let obs_count = observed.iter().filter(|x| x.is_some()).count();
@@ -2760,15 +2826,28 @@ fn main() {
                     in_live_match,
                     game_in_progress,
                 } => {
+                    let prev_phase = state.current_phase;
+                    if prev_phase != phase || state.game_in_progress != game_in_progress {
+                        diagnostics::info(
+                            "GSI 阶段切换",
+                            format!(
+                                "{:?} -> {:?} · in_live={} in_progress={} monitoring={}",
+                                prev_phase, phase, in_live_match, game_in_progress, state.monitoring
+                            ),
+                        );
+                    }
                     state.gsi_active = true;
                     state.current_phase = phase;
                     state.in_live_match = in_live_match;
                     state.game_in_progress = game_in_progress;
                     if phase != DraftPhase::NotDraft {
                         leave_live_tactical_mode(&mut host, &mut state, &tactical_tx);
-                        if phase == DraftPhase::Picking {
-                            // A new draft starts with no confirmed local hero. Do not carry the
-                            // previous match's identity into the next team's picks.
+                        let entered_picking =
+                            phase == DraftPhase::Picking && prev_phase != DraftPhase::Picking;
+                        if entered_picking {
+                            // Only reset when genuinely entering a new Picking phase, and reset
+                            // the worker's SlotDebouncer in lockstep so already-locked picks can
+                            // never be wiped in UI while staying stale in the worker.
                             state.my_hero_id = None;
                             state.my_hero_locked = false;
                             state.my_player_slot = None;
@@ -2787,6 +2866,7 @@ fn main() {
                             state.requested_lane_roles.clear();
                             state.last_auto_build_key.clear();
                             state.build_advice = None;
+                            let _ = worker_tx.send(WorkerCmd::ResetDebouncer);
                             state.recompute_draft_from_snapshot();
                         }
                         state.hud_hidden = false;
@@ -2794,7 +2874,16 @@ fn main() {
                         if let Some(t) = &tray {
                             t.set_tooltip("R.O.S.H. 选人助手 — 选人阶段运行中 (0 爬虫 WebView)");
                         }
-                        state.status_message = "已进入选人阶段，离线矩阵就绪 (<1ms)".to_string();
+                        state.status_message = if !state.monitoring {
+                            "已进入选人，但自动识别已暂停（按 F8 或点右上角「暂停」恢复）"
+                                .to_string()
+                        } else if entered_picking {
+                            "已进入选人阶段，正在自动识别双方选人...".to_string()
+                        } else if phase == DraftPhase::Strategy {
+                            "决策时间 · 锁定阵容并计算最优出装".to_string()
+                        } else {
+                            state.status_message.clone()
+                        };
                         state.push_hud(&mut host);
                     } else if game_in_progress {
                         state.sync_side_from_gsi(&ui_gsi);

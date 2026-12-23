@@ -6,7 +6,7 @@ use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 use std::io::Cursor;
 use std::path::Path;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -18,8 +18,9 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId,
-    SetWindowDisplayAffinity, SM_CXSCREEN, SM_CYSCREEN, WDA_EXCLUDEFROMCAPTURE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowTextW,
+    GetWindowThreadProcessId, SetWindowDisplayAffinity, WindowFromPoint, GA_ROOT, SM_CXSCREEN,
+    SM_CYSCREEN, WDA_EXCLUDEFROMCAPTURE,
 };
 
 /// Releases unused COM/WinRT libraries and asks Windows to trim the process working set.
@@ -105,6 +106,53 @@ pub fn is_dota2_foreground() -> bool {
     foreground_window_identity()
         .map(|(t, c, pid)| is_dota2_window_identity(&t, &c, pid, self_pid, true))
         .unwrap_or(false)
+}
+
+/// Returns true if Dota 2 is foreground OR its draft top-bar strip (both Radiant & Dire sides)
+/// is visibly uncovered on the primary monitor (e.g. Borderless Window while the user briefly
+/// focuses a side window or notification). Returns false when minimized or covered by another app.
+pub fn is_dota2_topbar_visible() -> bool {
+    if is_dota2_foreground() {
+        return true;
+    }
+    let self_pid = std::process::id();
+    let (screen_w, screen_h) = primary_screen_size();
+    let sample_points = [
+        (
+            (screen_w as f32 * 0.25).round() as i32,
+            (screen_h as f32 * 0.03).round() as i32,
+        ),
+        (
+            (screen_w as f32 * 0.75).round() as i32,
+            (screen_h as f32 * 0.03).round() as i32,
+        ),
+    ];
+    unsafe {
+        sample_points.iter().all(|&(x, y)| {
+            let hwnd = WindowFromPoint(POINT { x, y });
+            if hwnd.0.is_null() {
+                return false;
+            }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let target = if !root.0.is_null() { root } else { hwnd };
+            let mut title_buf = [0u16; 256];
+            let title_len = GetWindowTextW(target, &mut title_buf);
+            if title_len <= 0 {
+                return false;
+            }
+            let title = String::from_utf16_lossy(&title_buf[..title_len as usize]).to_lowercase();
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(target, &mut class_buf);
+            let class_name = if class_len > 0 {
+                String::from_utf16_lossy(&class_buf[..class_len as usize]).to_lowercase()
+            } else {
+                String::new()
+            };
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(target, Some(&mut pid));
+            is_dota2_window_identity(&title, &class_name, pid, self_pid, true)
+        })
+    }
 }
 
 /// Enable Per-Monitor DPI v2 awareness so 4K Windows scaling matches raw screen pixels.

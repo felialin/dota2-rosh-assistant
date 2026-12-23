@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn merge_gsi_draft_picks_fills_missing_slots_without_duplicating_visual_matches() {
+    let mut observed = [None; 10];
+    let mut confs = [0.0f32; 10];
+    observed[0] = Some(17);
+    confs[0] = 0.91;
+    observed[6] = Some(26);
+    confs[6] = 0.88;
+
+    merge_gsi_draft_picks(&mut observed, &mut confs, &[17, 39, 0], &[2, 26, 8]);
+
+    assert_eq!(observed[0], Some(17));
+    assert_eq!(observed[1], Some(39));
+    assert!((confs[1] - 0.99).abs() < 1e-6);
+    assert_eq!(observed[5], Some(2));
+    assert_eq!(observed[6], Some(26));
+    assert_eq!(observed[7], Some(8));
+    assert_eq!(observed[8], None);
+}
+
+#[test]
 fn player_id_matching_is_case_and_punctuation_tolerant() {
     assert!(player_name_matches("Wind", "WIND"));
     assert!(player_name_matches("  Wind_123  ", "wind123"));

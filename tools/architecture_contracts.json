@@ -1,0 +1,368 @@
+{
+  "schema_version": 1,
+  "patch": "7.42a",
+  "description": "Single source of truth for R.O.S.H. Assistant layers, cross-language silent contracts, known legacy cycle baseline, and verification recipes.",
+  "layers": {
+    "L1_core_base": {
+      "title": "Layer 1: Pure Core Types & 7.42a Map Geometry",
+      "rank": 1,
+      "modules": [
+        "crates/rosh-core/src/types.rs",
+        "crates/rosh-core/src/map_data.rs",
+        "crates/rosh-core/src/vision.rs",
+        "crates/rosh-core/src/enemy_items.rs"
+      ],
+      "verify": [
+        "cargo test -p rosh-core --lib"
+      ]
+    },
+    "L1_desktop_infra": {
+      "title": "Layer 1: Desktop Config, Storage, Diagnostics, GSI & VPK",
+      "rank": 1,
+      "modules": [
+        "src/storage.rs",
+        "src/config.rs",
+        "src/diagnostics.rs",
+        "src/vpk.rs",
+        "src/map_data.rs",
+        "src/gsi.rs",
+        "src/tray.rs",
+        "src/webview_opt.rs"
+      ],
+      "verify": [
+        "cargo test --bin dota2-rosh-assistant"
+      ]
+    },
+    "L2_core_decision": {
+      "title": "Layer 2: Pure Decision Engine (rosh-core)",
+      "rank": 2,
+      "modules": [
+        "crates/rosh-core/src/lib.rs",
+        "crates/rosh-core/src/farm_state.rs",
+        "crates/rosh-core/src/lane_forecast.rs",
+        "crates/rosh-core/src/hero_farm_profile.rs",
+        "crates/rosh-core/src/farm_graph.rs",
+        "crates/rosh-core/src/fog_model.rs",
+        "crates/rosh-core/src/threat_tracker.rs",
+        "crates/rosh-core/src/tactical_engine.rs",
+        "crates/rosh-core/src/farm_value_model.rs",
+        "crates/rosh-core/src/farm_planner.rs"
+      ],
+      "verify": [
+        "cargo test -p rosh-core",
+        "cargo run --release --locked -p rosh-replay-audit -- ci-gate benchmarks/golden_7.42a.json.gz benchmarks/baseline_7.42a.json"
+      ]
+    },
+    "L3A_draft_meta": {
+      "title": "Layer 3A: Draft Solver, Builds & Offline Meta Snapshot",
+      "rank": 3,
+      "modules": [
+        "src/heroes.rs",
+        "src/builds.rs",
+        "src/meta_snapshot.rs",
+        "src/solver.rs"
+      ],
+      "verify": [
+        "cargo test --bin dota2-rosh-assistant"
+      ]
+    },
+    "L3B_vision_capture": {
+      "title": "Layer 3B: Screen Capture, OCR, Grid, ONNX & Minimap Tracking",
+      "rank": 3,
+      "modules": [
+        "src/capture.rs",
+        "src/ocr.rs",
+        "src/matcher.rs",
+        "src/grid_scanner.rs",
+        "src/enemy_items.rs",
+        "src/minimap_nn.rs",
+        "src/minimap_tracker.rs"
+      ],
+      "verify": [
+        "cargo test --bin dota2-rosh-assistant minimap"
+      ]
+    },
+    "L3C_overlay_ui": {
+      "title": "Layer 3C: Direct2D Tactical Overlay & WebView HUD/Calibration UI",
+      "rank": 3,
+      "modules": [
+        "src/tactical_overlay.rs",
+        "src/preview_lab.rs",
+        "assets/hud.html",
+        "assets/calibration.html"
+      ],
+      "verify": [
+        "cargo test --bin dota2-rosh-assistant tactical_overlay",
+        "cargo test --bin dota2-rosh-assistant preview_lab"
+      ]
+    },
+    "L4_desktop_runtime": {
+      "title": "Layer 4: Desktop Entrypoint, IPC & Live Tactical Runtime",
+      "rank": 4,
+      "modules": [
+        "src/tactical_runtime.rs",
+        "src/ipc_handlers.rs",
+        "src/main.rs",
+        "src/integration_tests.rs"
+      ],
+      "verify": [
+        "cargo test --workspace --locked"
+      ]
+    },
+    "OFFLINE_audit_ml": {
+      "title": "Offline Audit, CI Gate & Python ML Training Pipelines",
+      "rank": 5,
+      "modules": [
+        "tools/replay_audit/src/main.rs",
+        "tools/replay_audit/src/ci_gate.rs",
+        "tools/replay_audit/src/core_replay_eval.rs",
+        "tools/replay_audit/src/farm_eval.rs",
+        "tools/replay_audit/src/forecast_eval.rs",
+        "tools/replay_audit/src/intent_eval.rs",
+        "tools/replay_audit/src/resource_eval.rs",
+        "tools/replay_audit/src/route_eval.rs",
+        "tools/replay_audit/src/visibility_eval.rs",
+        "tools/replay_audit/src/visual_diff.rs",
+        "tools/fog_model/train_fog_gbdt.py",
+        "tools/fog_model/download_742a_replays.py",
+        "tools/fog_model/diagnose_fog_gbdt.py",
+        "tools/farm_model/common.py",
+        "tools/farm_model/extract_farm_dataset.py",
+        "tools/farm_model/train_farm_value.py",
+        "tools/farm_model/eval_farm_value.py",
+        "tools/farm_model/train_farm_ltr.py",
+        "tools/farm_model/build_index_for_rust.py",
+        "tools/farm_model/sync_pro_provenance.py",
+        "tools/minimap_ml/models.py",
+        "tools/minimap_ml/synth.py",
+        "tools/minimap_ml/train.py",
+        "tools/minimap_ml/finetune_real.py",
+        "tools/minimap_ml/eval_and_export.py",
+        "tools/minimap_ml/benchmark_real.py",
+        "tools/minimap_ml/audit_real_ab.py",
+        "tools/meta_snapshot/build_snapshot.py"
+      ],
+      "verify": [
+        "cargo run --release --locked -p rosh-replay-audit -- ci-gate benchmarks/golden_7.42a.json.gz benchmarks/baseline_7.42a.json"
+      ]
+    }
+  },
+  "silent_contracts": [
+    {
+      "id": "fog_gbdt_68d",
+      "name": "Fog 68-Dim Spatiotemporal GBDT & Dual-Head Danger Contract",
+      "severity": "HIGH",
+      "retrain_risk": "Changing 29 micro-zones, feature ordering/scaling, lane/vision inputs, or GBDT tree format causes silent train-serve skew until assets/fog_gbdt_7.42a.json is retrained.",
+      "producers": [
+        "crates/rosh-core/src/fog_model.rs",
+        "crates/rosh-core/src/map_data.rs",
+        "crates/rosh-core/src/lane_forecast.rs",
+        "crates/rosh-core/src/vision.rs",
+        "tools/replay_audit/src/core_replay_eval.rs",
+        "tools/fog_model/train_fog_gbdt.py"
+      ],
+      "artifacts": [
+        "assets/fog_gbdt_7.42a.json",
+        "benchmarks/golden_7.42a.json.gz",
+        "benchmarks/baseline_7.42a.json"
+      ],
+      "consumers": [
+        "crates/rosh-core/src/fog_model.rs",
+        "crates/rosh-core/src/tactical_engine.rs",
+        "crates/rosh-core/src/threat_tracker.rs",
+        "crates/rosh-core/src/farm_value_model.rs",
+        "tools/replay_audit/src/ci_gate.rs",
+        "tools/fog_model/diagnose_fog_gbdt.py"
+      ],
+      "verify": [
+        "cargo test -p rosh-core fog_model",
+        "cargo run --release --locked -p rosh-replay-audit -- ci-gate benchmarks/golden_7.42a.json.gz benchmarks/baseline_7.42a.json"
+      ]
+    },
+    {
+      "id": "farm_value_58d_and_weights",
+      "name": "Farm Terminal Value 58-Dim GBDT & TD-OPTW Planner Weights Contract",
+      "severity": "HIGH",
+      "retrain_risk": "Changing 58-dim feature extraction, camp/lane/risk semantics, or GbdtTree layout shifts Pos1/Pos2 value predictions; verify Rust-vs-Python parity (<0.0002g) and pro replay metrics.",
+      "producers": [
+        "crates/rosh-core/src/farm_value_model.rs",
+        "crates/rosh-core/src/farm_graph.rs",
+        "crates/rosh-core/src/farm_state.rs",
+        "crates/rosh-core/src/lane_forecast.rs",
+        "crates/rosh-core/src/hero_farm_profile.rs",
+        "tools/replay_audit/src/farm_eval.rs",
+        "tools/farm_model/common.py",
+        "tools/farm_model/train_farm_value.py",
+        "tools/farm_model/train_farm_ltr.py"
+      ],
+      "artifacts": [
+        "assets/farm_value_pos1_7.42a.json",
+        "assets/farm_value_pos2_7.42a.json",
+        "assets/farm_planner_weights_7.42a.json",
+        "tools/farm_model/artifacts/parity_vectors_zeroskew_7.42a.json"
+      ],
+      "consumers": [
+        "crates/rosh-core/src/farm_value_model.rs",
+        "crates/rosh-core/src/farm_planner.rs",
+        "tools/replay_audit/src/ci_gate.rs",
+        "tools/replay_audit/src/farm_eval.rs"
+      ],
+      "verify": [
+        "cargo test -p rosh-core farm_value_model",
+        "cargo test -p rosh-core farm_planner",
+        "cargo run --release --locked -p rosh-replay-audit -- ci-gate benchmarks/golden_7.42a.json.gz benchmarks/baseline_7.42a.json"
+      ]
+    },
+    {
+      "id": "minimap_onnx_tensors",
+      "name": "Minimap ONNX Detector ([1,6,256,256]) & Siamese Encoder ([1,3,32,32]) Contract",
+      "severity": "HIGH",
+      "retrain_risk": "Changing input resolution, channel order, normalization, backdrop diffing, or heatmap decoding between Python and Rust tract-onnx silently degrades live minimap hero detection.",
+      "producers": [
+        "tools/minimap_ml/models.py",
+        "tools/minimap_ml/synth.py",
+        "tools/minimap_ml/train.py",
+        "tools/minimap_ml/finetune_real.py",
+        "tools/minimap_ml/eval_and_export.py"
+      ],
+      "artifacts": [
+        "assets/models/minimap_detector.onnx",
+        "assets/models/icon_encoder.onnx"
+      ],
+      "consumers": [
+        "src/minimap_nn.rs",
+        "src/minimap_tracker.rs",
+        "tools/minimap_ml/benchmark_real.py",
+        "tools/minimap_ml/audit_real_ab.py"
+      ],
+      "verify": [
+        "cargo test --bin dota2-rosh-assistant minimap_nn",
+        "cargo test --bin dota2-rosh-assistant minimap_tracker"
+      ]
+    },
+    {
+      "id": "webview_json_ipc",
+      "name": "WebView2 Untyped JSON IPC & HUD State Contract",
+      "severity": "MEDIUM",
+      "retrain_risk": "Renaming IpcKind variants or HudStatePayload JSON fields compiles cleanly in Rust but silently breaks buttons or rendering in assets/hud.html & assets/calibration.html.",
+      "producers": [
+        "src/main.rs",
+        "src/ipc_handlers.rs",
+        "src/config.rs",
+        "src/builds.rs",
+        "src/meta_snapshot.rs"
+      ],
+      "artifacts": [
+        "assets/hud.html",
+        "assets/calibration.html"
+      ],
+      "consumers": [
+        "assets/hud.html",
+        "assets/calibration.html",
+        "src/ipc_handlers.rs",
+        "src/main.rs"
+      ],
+      "verify": [
+        "python tools/arch_map.py check",
+        "cargo test --bin dota2-rosh-assistant ipc_handlers"
+      ]
+    },
+    {
+      "id": "local_vpk_map_cache",
+      "name": "Local VPK & %LOCALAPPDATA% Extracted 7.42a Map/Icon Cache Contract",
+      "severity": "HIGH",
+      "retrain_risk": "Changing MapGeometry742a schema, overview bounds, camp/tower extraction, or minimap icon naming affects both live runtime AND all offline Python/Rust audit pipelines reading %LOCALAPPDATA%/.../cache/map_geometry_7.42a.json.",
+      "producers": [
+        "src/vpk.rs",
+        "src/map_data.rs",
+        "crates/rosh-core/src/map_data.rs"
+      ],
+      "artifacts": [
+        "assets/tactical_priors_7.42a.json"
+      ],
+      "consumers": [
+        "src/minimap_tracker.rs",
+        "src/tactical_overlay.rs",
+        "src/tactical_runtime.rs",
+        "tools/replay_audit/src/core_replay_eval.rs",
+        "tools/replay_audit/src/ci_gate.rs",
+        "tools/replay_audit/src/farm_eval.rs",
+        "tools/fog_model/train_fog_gbdt.py",
+        "tools/farm_model/common.py",
+        "tools/minimap_ml/synth.py",
+        "tools/minimap_ml/benchmark_real.py"
+      ],
+      "verify": [
+        "cargo test -p rosh-core map_data",
+        "cargo test --bin dota2-rosh-assistant map_data"
+      ]
+    },
+    {
+      "id": "meta_snapshot_and_pos_rates",
+      "name": "7.42a Meta Snapshot & Default Position Rates Cross-Domain Contract",
+      "severity": "MEDIUM",
+      "retrain_risk": "Besides draft/builds UI, meta_snapshot_7.42a.json (patch_start_ts) is read by fog replay downloader and default_pos_rates.json is read by farm_model dataset extractor.",
+      "producers": [
+        "tools/meta_snapshot/build_snapshot.py"
+      ],
+      "artifacts": [
+        "assets/meta_snapshot_7.42a.json",
+        "assets/default_pos_rates.json"
+      ],
+      "consumers": [
+        "src/meta_snapshot.rs",
+        "src/builds.rs",
+        "src/heroes.rs",
+        "src/solver.rs",
+        "tools/fog_model/download_742a_replays.py",
+        "tools/farm_model/common.py",
+        "tools/farm_model/extract_farm_dataset.py"
+      ],
+      "verify": [
+        "cargo test --bin dota2-rosh-assistant meta_snapshot",
+        "python -m unittest tools/meta_snapshot/test_build_snapshot.py"
+      ]
+    }
+  ],
+  "known_prod_sccs": [
+    [
+      "crates/rosh-core/src/farm_graph.rs",
+      "crates/rosh-core/src/farm_planner.rs",
+      "crates/rosh-core/src/farm_value_model.rs",
+      "crates/rosh-core/src/fog_model.rs",
+      "crates/rosh-core/src/hero_farm_profile.rs",
+      "crates/rosh-core/src/tactical_engine.rs",
+      "crates/rosh-core/src/threat_tracker.rs"
+    ],
+    [
+      "src/builds.rs",
+      "src/config.rs",
+      "src/diagnostics.rs",
+      "src/heroes.rs",
+      "src/meta_snapshot.rs"
+    ],
+    [
+      "src/ipc_handlers.rs",
+      "src/main.rs"
+    ]
+  ],
+  "held_out_match_id_sources": [
+    "tools/replay_audit/src/ci_gate.rs",
+    "tools/replay_audit/src/farm_eval.rs",
+    "tools/farm_model/common.py",
+    "tools/fog_model/train_fog_gbdt.py",
+    "tools/fog_model/diagnose_fog_gbdt.py"
+  ],
+  "pinned_held_out_match_ids": [
+    9162386948,
+    9162672550,
+    9162722117,
+    9163277319,
+    9163358442,
+    9163360440,
+    9163524088,
+    9163567813,
+    9163663819,
+    9163695501
+  ]
+}

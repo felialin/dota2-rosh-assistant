@@ -17,6 +17,7 @@ mod intent_eval;
 mod resource_eval;
 mod route_eval;
 mod visibility_eval;
+mod visual_diff;
 
 const SCHEMA_VERSION: u32 = 4;
 const MIN_742A_GAME_BUILD: u32 = 7045;
@@ -544,6 +545,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|arg| arg == "ci-gate") {
         return ci_gate::run_ci_gate(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "visual-snapshot") {
+        return visual_diff::run_visual_snapshot(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "visual-diff") {
+        return visual_diff::run_visual_diff(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "compress-dir") {
         return run_compress_dir(&args[1..]);
     }
@@ -696,7 +703,10 @@ fn run_compress_dir(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::erro
         let gz_path = PathBuf::from(format!("{}.gz", p.display()));
         let tmp_path = PathBuf::from(format!("{}.gz.part", p.display()));
         {
-            let mut enc = GzEncoder::new(BufWriter::new(File::create(&tmp_path)?), Compression::fast());
+            let mut enc = GzEncoder::new(
+                BufWriter::new(File::create(&tmp_path)?),
+                Compression::fast(),
+            );
             enc.write_all(&raw)?;
             enc.finish()?.flush()?;
         }

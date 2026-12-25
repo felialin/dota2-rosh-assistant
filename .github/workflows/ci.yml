@@ -41,6 +41,9 @@ jobs:
       - name: Run Replay-in-the-Loop 7.42a CI Gate (rosh-core)
         run: cargo run --release --locked -p rosh-replay-audit -- ci-gate benchmarks/golden_7.42a.json.gz benchmarks/baseline_7.42a.json
 
+      - name: Check architecture contracts, cycle baseline & IPC alignment
+        run: python tools/arch_map.py check
+
       - name: Check embedded HUD & Calibration script syntax
         shell: pwsh
         run: |

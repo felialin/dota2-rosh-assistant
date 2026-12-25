@@ -17,6 +17,7 @@ tools/fog_model/.cache/
 tools/farm_model/.venv/
 tools/farm_model/__pycache__/
 tools/farm_model/data/
+tools/farm_model/artifacts/archive/
 tools/farm_model/artifacts/farm_value_*.json
 tools/farm_model/artifacts/pro_eval_c2c3_raw_7.42a.json
 tools/farm_model/artifacts/ltr_report_7.42a.json

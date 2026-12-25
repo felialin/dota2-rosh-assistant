@@ -24,6 +24,7 @@ mod minimap_nn;
 #[allow(dead_code)]
 mod minimap_tracker;
 mod ocr;
+mod preview_lab;
 mod solver;
 mod storage;
 pub use rosh_core::tactical_engine;
@@ -2677,6 +2678,18 @@ fn maybe_auto_sleep(
 }
 
 fn main() {
+    let cli_args: Vec<String> = std::env::args().collect();
+    if cli_args.get(1).map(String::as_str) == Some("--preview-lab") {
+        let code = match preview_lab::run(&cli_args[2..]) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("preview-lab error: {err}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
     capture::init_dpi_awareness();
     diagnostics::info("启动基线", format!("Dota 2 {}", config::TARGET_DOTA_PATCH));
 

@@ -18,14 +18,14 @@
 - Read-only external assistant only: **never** inject into the Dota 2 process, **never** read game memory, and **never** automate player inputs.
 - Only use official Valve GSI, static read-only VPK/file parsing, screen region capture (`WDA_EXCLUDEFROMCAPTURE` for overlays), and visual HUD guidance.
 
-## Low-Token Navigation & Blast-Radius Protocol
+## Low-Token 3-Step Workflow & Blast-Radius Protocol (Mandatory)
 
-Before searching broadly or editing a large file (>1,000 lines):
-1. **Check blast radius first:** `python tools/arch_map.py impact <file>` (or `--git-diff`) to see exact Rust downstream modules, silent cross-language contracts, and required test commands.
-2. **Jump by line range, don't read monoliths whole:** Check `docs/ARCHITECTURE.md` (Large-File Section Index) or run `python tools/arch_map.py outline <file>`, then use ranged reads (`StartLine`/`EndLine`).
-3. **Externalized unit tests:** Large test suites live in sibling `*_tests.rs` files (`tactical_engine_tests.rs`, `farm_planner_tests.rs`, `minimap_tracker_tests.rs`, `tactical_overlay_tests.rs`, `tactical_runtime_tests.rs`) mounted via `#[cfg(test)] #[path = "..."]`. Keep production edits out of `*_tests.rs` unless updating tests.
-4. **Active assets only:** Production runtime artifacts live exclusively under `assets/`. Ignore `tools/farm_model/artifacts/archive/` and `tools/minimap_ml/runs/` unless explicitly doing ML history analysis.
-5. **Architecture guard:** Run `python tools/arch_map.py check` after adding modules, changing IPC types, or editing contracts (and `generate-doc` when module structure changes).
+Follow this 3-step loop on every non-trivial feature or tuning task:
+1. **Before editing (Locate & Scope):** Run `python tools/arch_map.py impact <file>` (or `--git-diff`) to see exact downstream blast radius & silent contracts, then check `docs/ARCHITECTURE.md` or run `python tools/arch_map.py outline <file>` and use ranged `read_file(StartLine, EndLine)` — never read whole >1,000-line monoliths.
+2. **While editing (Stay Single-Layer & Low-Noise):** Keep edits scoped to one architectural layer per session (if a task spans unrelated domains, propose splitting into separate sessions). Keep production edits out of sibling `*_tests.rs` files unless updating tests; treat `assets/` as active production truth and ignore `tools/farm_model/artifacts/archive/` and `tools/minimap_ml/runs/`.
+3. **After editing (Visual Diff + Guard Verification):**
+   - For Overlay UI, Decision/Farm, Minimap CV, or Draft changes, run the matching **Visual Lab microscope** (Before vs After → `data/visual_lab/*_diff.html`) and surface the clickable HTML report alongside unit tests / `ci-gate`.
+   - Run `python tools/arch_map.py check` after adding modules, editing IPC, or changing contracts (when module structure changes, run `cargo fmt --all` **before** `python tools/arch_map.py generate-doc`, then verify `check --strict-doc`).
 
 ## Task-to-Module Routing Table
 
@@ -33,14 +33,14 @@ Before searching broadly or editing a large file (>1,000 lines):
 | :--- | :--- | :--- | :--- |
 | **Overlay UI (Direct2D)** | `src/tactical_overlay.rs`, `src/preview_lab.rs` | Consumes `TacticalSnapshotPayload` (0 impact on core/CV) | `cargo test --bin dota2-rosh-assistant tactical_overlay` & `--preview-lab render` |
 | **HUD / Calibration WebView** | `assets/hud.html`, `assets/calibration.html`, `src/ipc_handlers.rs` | `IpcKind` (snake_case) & `HudStatePayload` | `python tools/arch_map.py check` & `cargo test --bin dota2-rosh-assistant ipc_handlers` |
-| **Draft Solver & Item Builds** | `src/solver.rs`, `src/builds.rs`, `src/meta_snapshot.rs` | `assets/meta_snapshot_7.42a.json`, `assets/default_pos_rates.json` | `cargo test --bin dota2-rosh-assistant` |
+| **Draft Solver & Item Builds** | `src/solver.rs`, `src/builds.rs`, `src/meta_snapshot.rs`, `src/draft_lab.rs` | `assets/meta_snapshot_7.42a.json`, `assets/default_pos_rates.json` | `cargo test --bin dota2-rosh-assistant` & `--draft-lab` |
 | **Draft Capture / OCR / Grid** | `src/capture.rs`, `src/ocr.rs`, `src/matcher.rs`, `src/grid_scanner.rs` | `AppConfig` ROIs & `%LOCALAPPDATA%` templates | `cargo test --bin dota2-rosh-assistant` |
-| **Minimap CV (ONNX / ZNCC)** | `src/minimap_nn.rs`, `src/minimap_tracker.rs` | Outputs `MinimapFrameResult`; ONNX `[1,6,256,256]` / `[1,3,32,32]` | `cargo test --bin dota2-rosh-assistant minimap` |
-| **Fog GBDT & Threat Engine** | `crates/rosh-core/src/fog_model.rs`, `tactical_engine.rs`, `threat_tracker.rs` | 68-dim features ↔ `assets/fog_gbdt_7.42a.json` & `ci-gate` | `cargo test -p rosh-core` & `ci-gate` |
+| **Minimap CV (ONNX / ZNCC)** | `src/minimap_nn.rs`, `src/minimap_tracker.rs` | Outputs `MinimapFrameResult`; ONNX `[1,6,256,256]` / `[1,3,32,32]` | `cargo test --bin dota2-rosh-assistant minimap` & `visual_diff.py` |
+| **Fog GBDT & Threat Engine** | `crates/rosh-core/src/contracts.rs`, `fog_model.rs`, `tactical_engine.rs`, `threat_tracker.rs` | 68-dim features ↔ `assets/fog_gbdt_7.42a.json` & `ci-gate` | `cargo test -p rosh-core` & `ci-gate` |
 | **Farm Route & Value GBDT** | `crates/rosh-core/src/farm_planner.rs`, `farm_value_model.rs`, `farm_graph.rs` | 58-dim features ↔ `assets/farm_value_pos{1,2}_7.42a.json` + weights | `cargo test -p rosh-core farm` & `ci-gate` |
 | **Map / Camp / Lane Foundation** | `crates/rosh-core/src/map_data.rs`, `lane_forecast.rs`, `farm_state.rs`, `src/map_data.rs` | **Highest blast radius:** feeds CV, Fog 68d, Farm 58d, & local cache | `cargo test --workspace --locked` & `ci-gate` |
-| **Live Orchestration & Entry** | `src/tactical_runtime.rs`, `src/main.rs`, `src/gsi.rs` | Wires `MinimapTracker` → `rosh-core` → `TacticalOverlayWindow` | `cargo test --workspace --locked` |
-| **Offline Replay Audit / CI Gate** | `tools/replay_audit/src/ci_gate.rs`, `core_replay_eval.rs`, `farm_eval.rs`, `visual_diff.rs` | 10 pinned held-out matches (`9162386948..9163695501`) | `ci-gate` & `visual-snapshot` / `visual-diff` |
+| **Live Orchestration & Entry** | `src/tactical_runtime.rs`, `src/main.rs`, `src/gsi.rs` | Wires `MinimapTracker` → `DecisionCore::step()` → `TacticalOverlayWindow` | `cargo test --workspace --locked` |
+| **Offline Replay Audit / CI Gate** | `tools/replay_audit/src/ci_gate.rs`, `core_replay_eval.rs`, `farm_eval.rs`, `visual_diff.rs` | 10 pinned held-out matches in `benchmarks/splits_7.42a.json` | `ci-gate` & `visual-snapshot` / `visual-diff` |
 
 ## 6 Silent Non-Compiler Contracts (Always Check `arch_map.py impact`)
 

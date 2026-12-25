@@ -418,7 +418,12 @@ impl PerspectiveStabilityState {
             count_sym_ring_pos_jumps(&self.prev_disc_fog_uvs, &cur_fog_uvs, JUMP_UV_THRESH);
         let mut next_fog_age: HashMap<TacticalZoneId, f32> = HashMap::new();
         for &zid in &cur_fog_zones {
-            let age = self.disc_fog_zone_age_secs.get(&zid).copied().unwrap_or(0.0) + dt;
+            let age = self
+                .disc_fog_zone_age_secs
+                .get(&zid)
+                .copied()
+                .unwrap_or(0.0)
+                + dt;
             next_fog_age.insert(zid, age);
         }
         for (zid, age) in &self.disc_fog_zone_age_secs {
@@ -453,7 +458,11 @@ impl PerspectiveStabilityState {
         let mut next_track_age: HashMap<u32, f32> = HashMap::new();
         let mut next_track_ttl: HashMap<u32, f32> = HashMap::new();
         for tr in &active_tracks {
-            let prev_age = self.track_active_age_secs.get(&tr.track_id).copied().unwrap_or(0.0);
+            let prev_age = self
+                .track_active_age_secs
+                .get(&tr.track_id)
+                .copied()
+                .unwrap_or(0.0);
             // Exclude fade-out coasting frames (where missing_ttl_secs dropped below previous TTL)
             // so coasting TTL cannot artificially inflate episode duration past FLASH_MAX_SECS.
             let is_coasting = self
@@ -517,7 +526,13 @@ impl DangerStabilityAccum {
         } else {
             100.0
         };
-        let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { 100.0 * n as f64 / d as f64 };
+        let pct = |n: usize, d: usize| {
+            if d == 0 {
+                0.0
+            } else {
+                100.0 * n as f64 / d as f64
+            }
+        };
         DangerStabilityReport {
             eval_minutes: mins,
             discrete_pos_jumps_per_min: disc_jpm,
@@ -1355,12 +1370,13 @@ fn print_eval_report(title: &str, r: &FullCoreEvalResult) {
         );
     }
     let st = &r.stability;
-    println!("\n--- 连续回放危险框稳定性指标 (Project A · 公平对称口径 · {:.1} min) ---", st.eval_minutes);
+    println!(
+        "\n--- 连续回放危险框稳定性指标 (Project A · 公平对称口径 · {:.1} min) ---",
+        st.eval_minutes
+    );
     println!(
         "  离散 Top-2 (全源):   位置跳变={:.2}/min | 集合翻转率={:.1}% | 短时闪现占比={:.1}%",
-        st.discrete_pos_jumps_per_min,
-        st.discrete_slot_flip_rate_pct,
-        st.discrete_flash_ratio_pct,
+        st.discrete_pos_jumps_per_min, st.discrete_slot_flip_rate_pct, st.discrete_flash_ratio_pct,
     );
     println!(
         "  离散 Top-2 (纯迷雾): 位置跳变={:.2}/min | 集合翻转率={:.1}% | 短时闪现占比={:.1}%",

@@ -366,9 +366,9 @@ impl PersistentThreatTracker {
                 tr.confirm_secs += dt + smoke_boost;
                 if tr.confirm_secs >= THREAT_CONFIRM_SECS {
                     tr.confirmed = true;
-                    let fade_in =
-                        ((tr.confirm_secs - THREAT_CONFIRM_SECS) / THREAT_FADE_IN_SECS + 0.25)
-                            .clamp(0.0, 1.0);
+                    let fade_in = ((tr.confirm_secs - THREAT_CONFIRM_SECS) / THREAT_FADE_IN_SECS
+                        + 0.25)
+                        .clamp(0.0, 1.0);
                     tr.opacity = tr.opacity.max(fade_in).min(1.0);
                 }
                 kept_tracks.push(tr);
@@ -431,7 +431,12 @@ impl PersistentThreatTracker {
                 };
             let id = self.next_track_id;
             self.next_track_id = self.next_track_id.wrapping_add(1).max(1);
-            kept_tracks.push(InternalTrack::from_peak(id, pk, init_confirm, smoke_boosted));
+            kept_tracks.push(InternalTrack::from_peak(
+                id,
+                pk,
+                init_confirm,
+                smoke_boosted,
+            ));
         }
 
         self.tracks = kept_tracks;
@@ -594,10 +599,7 @@ fn extract_fog_peaks_nms(
             }
         };
 
-        let radius_uv = zs
-            .map(|z| z.radius_uv)
-            .unwrap_or(0.085)
-            .clamp(0.055, 0.125);
+        let radius_uv = zs.map(|z| z.radius_uv).unwrap_or(0.085).clamp(0.055, 0.125);
 
         selected.push(CandidatePeak {
             uv,
@@ -665,7 +667,15 @@ fn solve_min_cost_assignment(cost: &[Vec<f32>], max_cost: f32) -> Vec<(usize, us
             }
         }
         // Option 2: leave `row` unmatched
-        dfs(row + 1, cost, max_cost, used_cols, cur_pairs, cur_cost, best);
+        dfs(
+            row + 1,
+            cost,
+            max_cost,
+            used_cols,
+            cur_pairs,
+            cur_cost,
+            best,
+        );
     }
 
     let mut used_cols = vec![false; n_cols];
@@ -675,7 +685,15 @@ fn solve_min_cost_assignment(cost: &[Vec<f32>], max_cost: f32) -> Vec<(usize, us
         total_cost: f32::INFINITY,
         pairs: Vec::new(),
     };
-    dfs(0, cost, max_cost, &mut used_cols, &mut cur_pairs, 0.0, &mut best);
+    dfs(
+        0,
+        cost,
+        max_cost,
+        &mut used_cols,
+        &mut cur_pairs,
+        0.0,
+        &mut best,
+    );
     best.pairs
 }
 
@@ -701,7 +719,11 @@ mod tests {
         for _ in 0..8 {
             cur = f.filter([0.70, 0.50], 0.5);
         }
-        assert!(cur[0] > 0.65, "filter failed to track sustained move: {}", cur[0]);
+        assert!(
+            cur[0] > 0.65,
+            "filter failed to track sustained move: {}",
+            cur[0]
+        );
     }
 
     #[test]

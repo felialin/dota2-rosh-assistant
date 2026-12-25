@@ -407,7 +407,10 @@ impl FogGbdtModel {
     }
 
     /// Evaluates calibrated Zone-Level Pre-Gank probability `[0..1]` for one zone.
-    pub fn predict_zone_pre_gank_prob(&self, z_feats: &[f32; ZONE_DANGER_FEATURE_DIM]) -> Option<f32> {
+    pub fn predict_zone_pre_gank_prob(
+        &self,
+        z_feats: &[f32; ZONE_DANGER_FEATURE_DIM],
+    ) -> Option<f32> {
         if self.zone_danger_trees.is_empty() {
             return None;
         }
@@ -422,7 +425,10 @@ impl FogGbdtModel {
 
     /// Evaluates victim-unbiased counterfactual enemy-ambush probability `[0..1]` for one zone
     /// (structurally blind to `ally_core_exposure` so empty dark ambush zones still fire cleanly).
-    pub fn predict_zone_ambush_prob(&self, z_feats: &[f32; ZONE_DANGER_FEATURE_DIM]) -> Option<f32> {
+    pub fn predict_zone_ambush_prob(
+        &self,
+        z_feats: &[f32; ZONE_DANGER_FEATURE_DIM],
+    ) -> Option<f32> {
         if self.zone_ambush_trees.is_empty() {
             return None;
         }
@@ -467,8 +473,7 @@ impl FogGbdtModel {
         } else {
             *vision_cov
         };
-        let all_feats =
-            extract_all_zone_features(geom, ctx, query, reach_gate, &eff_vis_arr);
+        let all_feats = extract_all_zone_features(geom, ctx, query, reach_gate, &eff_vis_arr);
 
         let mut logits = [f32::NEG_INFINITY; TacticalZoneId::COUNT];
         let mut max_logit = f32::NEG_INFINITY;
@@ -495,7 +500,11 @@ impl FogGbdtModel {
             }
         }
 
-        let probs = softmax_reachable(&logits, max_logit, query.last_seen_zone.unwrap_or(ctx.enemy_base).index());
+        let probs = softmax_reachable(
+            &logits,
+            max_logit,
+            query.last_seen_zone.unwrap_or(ctx.enemy_base).index(),
+        );
         (probs, logits)
     }
 
@@ -552,7 +561,11 @@ impl FogGbdtModel {
             return *stage1_probs;
         }
         let missing_norm = (query.missing_secs.clamp(0.0, 60.0)) / 30.0;
-        let role_is_carry = if query.assigned_pos == Position::Safe { 1.0 } else { 0.0 };
+        let role_is_carry = if query.assigned_pos == Position::Safe {
+            1.0
+        } else {
+            0.0
+        };
         let role_is_support = if matches!(
             query.assigned_pos,
             Position::SoftSupport | Position::HardSupport
@@ -589,7 +602,11 @@ impl FogGbdtModel {
                 role_is_carry,
                 role_is_support,
                 ctx.ally_core_exposure[zi].clamp(0.0, 2.0),
-                if z.id.owner_side() == Some(ctx.enemy_side) { 1.0 } else { 0.0 },
+                if z.id.owner_side() == Some(ctx.enemy_side) {
+                    1.0
+                } else {
+                    0.0
+                },
                 (ctx.farm_zone_attr[zi] / 3.0).clamp(0.0, 1.5),
                 missing_enemies_norm,
             ];
@@ -1062,7 +1079,11 @@ impl FogFeatureContext {
         let mut lane_wave_pressure = [0.0f32; TacticalZoneId::COUNT];
         let mut future_wave_pressure = [0.0f32; TacticalZoneId::COUNT];
         let mut creep_worlds = Vec::with_capacity(3);
-        let push_dir_to_enemy = if enemy_side == Side::Dire { 1.0f32 } else { -1.0f32 };
+        let push_dir_to_enemy = if enemy_side == Side::Dire {
+            1.0f32
+        } else {
+            -1.0f32
+        };
 
         for cf in &mm.creep_fronts {
             if let Some(w) = cf.world_pos {
@@ -1313,9 +1334,21 @@ pub fn extract_all_zone_features(
     let missing_norm = (query.missing_secs.clamp(0.0, 60.0)) / 30.0;
     let speed = query.eff_move_speed.clamp(260.0, 580.0);
 
-    let role_is_carry = if query.assigned_pos == Position::Safe { 1.0 } else { 0.0 };
-    let role_is_mid = if query.assigned_pos == Position::Mid { 1.0 } else { 0.0 };
-    let role_is_offlane = if query.assigned_pos == Position::Off { 1.0 } else { 0.0 };
+    let role_is_carry = if query.assigned_pos == Position::Safe {
+        1.0
+    } else {
+        0.0
+    };
+    let role_is_mid = if query.assigned_pos == Position::Mid {
+        1.0
+    } else {
+        0.0
+    };
+    let role_is_offlane = if query.assigned_pos == Position::Off {
+        1.0
+    } else {
+        0.0
+    };
     let role_is_support = if matches!(
         query.assigned_pos,
         Position::SoftSupport | Position::HardSupport
@@ -1329,7 +1362,11 @@ pub fn extract_all_zone_features(
     let is_laning_phase = if ctx.clock < 480 { 1.0 } else { 0.0 };
     let missing_enemies_norm = (ctx.missing_enemies.min(5) as f32) / 5.0;
 
-    let axis_sign = if ctx.enemy_side == Side::Radiant { 1.0f32 } else { -1.0f32 };
+    let axis_sign = if ctx.enemy_side == Side::Radiant {
+        1.0f32
+    } else {
+        -1.0f32
+    };
     let origin = query
         .last_seen_world
         .unwrap_or(geom.zones[last_zi].center_world);
@@ -1380,10 +1417,9 @@ pub fn extract_all_zone_features(
         _ if query.base_move_speed >= 315.0 => 0.3,
         _ => 0.0,
     };
-    let map_tower_balance = ((ctx.enemy_outer_towers_alive as f32
-        - ctx.ally_outer_towers_alive as f32)
-        / 6.0)
-        .clamp(-1.0, 1.0);
+    let map_tower_balance =
+        ((ctx.enemy_outer_towers_alive as f32 - ctx.ally_outer_towers_alive as f32) / 6.0)
+            .clamp(-1.0, 1.0);
 
     let mut out = [[0.0f32; FOG_FEATURE_DIM]; TacticalZoneId::COUNT];
 
@@ -1450,13 +1486,25 @@ pub fn extract_all_zone_features(
             0.0
         };
 
-        let z_is_enemy_side = if z.id.owner_side() == Some(ctx.enemy_side) { 1.0 } else { 0.0 };
-        let z_is_ally_side = if z.id.owner_side() == Some(ctx.ally_side) { 1.0 } else { 0.0 };
+        let z_is_enemy_side = if z.id.owner_side() == Some(ctx.enemy_side) {
+            1.0
+        } else {
+            0.0
+        };
+        let z_is_ally_side = if z.id.owner_side() == Some(ctx.ally_side) {
+            1.0
+        } else {
+            0.0
+        };
         let z_is_enemy_base = if z.id == ctx.enemy_base { 1.0 } else { 0.0 };
         let z_is_ally_base = if z.id == ctx.ally_base { 1.0 } else { 0.0 };
         let z_farm_attr_norm = (ctx.farm_zone_attr[zi] / 3.0).clamp(0.0, 1.5);
         let z_lane_wave_pressure = ctx.lane_wave_pressure[zi].clamp(0.0, 2.0);
-        let z_enemy_tower_alive = if ctx.enemy_tower_in_zone[zi] { 1.0 } else { 0.0 };
+        let z_enemy_tower_alive = if ctx.enemy_tower_in_zone[zi] {
+            1.0
+        } else {
+            0.0
+        };
         let z_enemy_tower_under_threat = if ctx.enemy_tower_in_zone[zi]
             && (ctx.ally_core_exposure[zi] > 0.25 || z_lane_wave_pressure > 0.5)
         {
@@ -1711,8 +1759,16 @@ pub fn extract_zone_danger_features(
         ctx.adj_ally_core_exposure[zi].clamp(0.0, 2.0),
         vision_cov_z.clamp(0.0, 1.0),
         if ctx.ally_tower_in_zone[zi] { 1.0 } else { 0.0 },
-        if ctx.enemy_tower_in_zone[zi] { 1.0 } else { 0.0 },
-        if z.id.owner_side() == Some(ctx.enemy_side) { 1.0 } else { 0.0 },
+        if ctx.enemy_tower_in_zone[zi] {
+            1.0
+        } else {
+            0.0
+        },
+        if z.id.owner_side() == Some(ctx.enemy_side) {
+            1.0
+        } else {
+            0.0
+        },
         (ctx.missing_enemies.min(5) as f32) / 5.0,
         (ctx.clock.clamp(0, 3600) as f32) / 1800.0,
     ]

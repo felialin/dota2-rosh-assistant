@@ -183,7 +183,10 @@ fn extract_match_telemetry(ds: &ReplayDataset, geom: &MapGeometry742a) -> MatchT
         {
             if let (Some(at), Some(lh), Some(nw)) = (ev.attacker_team, ev.last_hits, ev.networth) {
                 if at == 2 || at == 3 {
-                    deaths_by_tick.entry(ev.tick).or_default().push((at, lh, nw));
+                    deaths_by_tick
+                        .entry(ev.tick)
+                        .or_default()
+                        .push((at, lh, nw));
                 }
             }
         }
@@ -522,7 +525,9 @@ pub fn run_export_farm_experts(args: &[std::ffi::OsString]) -> Result<(), Box<dy
     match_ids.sort_unstable();
     for &mid in &match_ids {
         if is_heldout(mid) {
-            return Err(format!("CRITICAL LEAKAGE: pinned held-out match {mid} in targets!").into());
+            return Err(
+                format!("CRITICAL LEAKAGE: pinned held-out match {mid} in targets!").into(),
+            );
         }
     }
 
@@ -1090,7 +1095,9 @@ pub fn run_export_farm_ltr(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Er
                                     .camps
                                     .iter()
                                     .enumerate()
-                                    .map(|(ci, camp)| (ci, dist2d(pos, [camp.world_x, camp.world_y])))
+                                    .map(|(ci, camp)| {
+                                        (ci, dist2d(pos, [camp.world_x, camp.world_y]))
+                                    })
                                     .min_by(|a, b| a.1.total_cmp(&b.1))
                                 {
                                     if d <= 680.0 && dist2d([hs.x, hs.y], pos) >= 350.0 {
@@ -1602,9 +1609,7 @@ pub fn run_eval_farm_pro(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Erro
                             continue;
                         }
                         let Some(ch) = f.heroes.iter().find(|h| {
-                            h.team == ally_team
-                                && replay_hero_id(&h.hero) == re.hero_id
-                                && h.alive
+                            h.team == ally_team && replay_hero_id(&h.hero) == re.hero_id && h.alive
                         }) else {
                             continue;
                         };
@@ -1708,9 +1713,11 @@ pub fn run_eval_farm_pro(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Erro
                             &mut tracked,
                             &mut was_enemy_alive,
                         );
-                        let Some(hs) = frame.heroes.iter().find(|h| {
-                            h.team == ally_team && replay_hero_id(&h.hero) == re.hero_id
-                        }) else {
+                        let Some(hs) = frame
+                            .heroes
+                            .iter()
+                            .find(|h| h.team == ally_team && replay_hero_id(&h.hero) == re.hero_id)
+                        else {
                             continue;
                         };
                         let self_hero =
@@ -2094,36 +2101,67 @@ pub fn run_sweep_farm_val(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Err
 
                 for re in target_roles {
                     let ally_team = re.team;
-                    let ally_side = if ally_team == 2 { Side::Radiant } else { Side::Dire };
+                    let ally_side = if ally_team == 2 {
+                        Side::Radiant
+                    } else {
+                        Side::Dire
+                    };
                     let enemy_team = if ally_team == 2 { 3 } else { 2 };
                     let enemy_base = match ally_side.opposite() {
                         Side::Radiant => TacticalZoneId::RadiantBase,
                         Side::Dire => TacticalZoneId::DireBase,
                     };
-                    let Some((ally_ids, enemy_ids)) = discover_rosters(&ds, ally_team, enemy_team) else { continue; };
+                    let Some((ally_ids, enemy_ids)) = discover_rosters(&ds, ally_team, enemy_team)
+                    else {
+                        continue;
+                    };
                     let ally_roster = assign_team_positions(&ally_ids, &pos_rates);
                     let enemy_roster = assign_team_positions(&enemy_ids, &pos_rates);
-                    let ally_core_ids: HashSet<u32> = ally_roster.iter().filter(|(_, p)| matches!(p, Position::Safe | Position::Mid | Position::Off)).map(|&(hid, _)| hid).collect();
+                    let ally_core_ids: HashSet<u32> = ally_roster
+                        .iter()
+                        .filter(|(_, p)| {
+                            matches!(p, Position::Safe | Position::Mid | Position::Off)
+                        })
+                        .map(|&(hid, _)| hid)
+                        .collect();
                     let cl_sightings = index_combat_log_sightings(&ds.visibility_events, ally_team);
                     let mut camp_visits: Vec<(i32, usize, TacticalZoneId)> = Vec::new();
                     let mut zone_timeline: Vec<(i32, TacticalZoneId)> = Vec::new();
                     let mut cur_camp: Option<(usize, i32, usize)> = None;
                     for f in &ds.samples {
-                        if f.paused || f.clock_secs < 300 { continue; }
-                        let Some(ch) = f.heroes.iter().find(|h| h.team == ally_team && replay_hero_id(&h.hero) == re.hero_id && h.alive) else { continue; };
+                        if f.paused || f.clock_secs < 300 {
+                            continue;
+                        }
+                        let Some(ch) = f.heroes.iter().find(|h| {
+                            h.team == ally_team && replay_hero_id(&h.hero) == re.hero_id && h.alive
+                        }) else {
+                            continue;
+                        };
                         zone_timeline.push((f.clock_secs, geom.locate_zone(ch.x, ch.y)));
-                        let near = geom.camps.iter().enumerate().map(|(ci, c)| (ci, dist2d([ch.x, ch.y], [c.world_x, c.world_y]))).filter(|&(_, d)| d <= 680.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(ci, _)| ci);
+                        let near = geom
+                            .camps
+                            .iter()
+                            .enumerate()
+                            .map(|(ci, c)| (ci, dist2d([ch.x, ch.y], [c.world_x, c.world_y])))
+                            .filter(|&(_, d)| d <= 680.0)
+                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                            .map(|(ci, _)| ci);
                         match (cur_camp, near) {
-                            (Some((ci, sc, cnt)), Some(nci)) if ci == nci => cur_camp = Some((ci, sc, cnt + 1)),
+                            (Some((ci, sc, cnt)), Some(nci)) if ci == nci => {
+                                cur_camp = Some((ci, sc, cnt + 1))
+                            }
                             (Some((ci, sc, cnt)), other) => {
-                                if cnt >= 2 { camp_visits.push((sc, ci, geom.camps[ci].zone_id)); }
+                                if cnt >= 2 {
+                                    camp_visits.push((sc, ci, geom.camps[ci].zone_id));
+                                }
                                 cur_camp = other.map(|nci| (nci, f.clock_secs, 1));
                             }
                             (None, Some(nci)) => cur_camp = Some((nci, f.clock_secs, 1)),
                             (None, None) => {}
                         }
                     }
-                    let mut engine = TacticalEngine::new(ally_side, &enemy_roster, &geom, priors.clone());
+                    let mut engine =
+                        TacticalEngine::new(ally_side, &enemy_roster, &geom, priors.clone());
                     let item_store = EnemyItemStore::new(&priors.key_items);
                     let mut camp_tracker = CampStateTracker::new(geom.camps.len(), 0);
                     let mut lane_forecaster = LaneWaveForecaster::new(&geom);
@@ -2131,80 +2169,243 @@ pub fn run_sweep_farm_val(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Err
                     planner.set_use_value_models(use_c2);
                     planner.set_weights(weights);
                     let hero_rates = pos_rates.get(&re.hero_id).copied();
-                    let mut tracked: HashMap<u32, TrackedEnemyMotion> = enemy_roster.iter().map(|&(hid, _)| (hid, TrackedEnemyMotion::new(hid))).collect();
-                    let mut was_enemy_alive: HashMap<u32, bool> = enemy_roster.iter().map(|&(hid, _)| (hid, true)).collect();
-                    let clears = tel.ally_camp_clears.get(&ally_team).map(Vec::as_slice).unwrap_or(&[]);
-                    let anc = tel.anchors.get(&(ally_team, re.hero_id)).map(Vec::as_slice).unwrap_or(&[]);
-                    let cg = tel.creep_gold.get(&(ally_team, re.hero_id)).map(Vec::as_slice).unwrap_or(&[]);
+                    let mut tracked: HashMap<u32, TrackedEnemyMotion> = enemy_roster
+                        .iter()
+                        .map(|&(hid, _)| (hid, TrackedEnemyMotion::new(hid)))
+                        .collect();
+                    let mut was_enemy_alive: HashMap<u32, bool> =
+                        enemy_roster.iter().map(|&(hid, _)| (hid, true)).collect();
+                    let clears = tel
+                        .ally_camp_clears
+                        .get(&ally_team)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let anc = tel
+                        .anchors
+                        .get(&(ally_team, re.hero_id))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let cg = tel
+                        .creep_gold
+                        .get(&(ally_team, re.hero_id))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
                     let mut clear_cursor = 0usize;
                     let mut visit_cursor = 0usize;
                     let mut last_gold_eval = -999i32;
                     let mut prev_clock: Option<i32> = None;
 
                     for frame in &ds.samples {
-                        if frame.paused || frame.clock_secs < 0 { continue; }
-                        if frame.clock_secs > 1800 { break; }
-                        let dt = prev_clock.map(|pc| (frame.clock_secs - pc).clamp(1, 5) as f32).unwrap_or(1.0);
-                        prev_clock = Some(frame.clock_secs);
-                        let (mm, map_clock) = reconstruct_minimap_and_clock(frame, &geom, &lane_samplers, ally_team, &ally_core_ids);
-                        update_enemy_tracks(frame, &geom, ally_team, enemy_team, enemy_base, dt, &cl_sightings, &mut tracked, &mut was_enemy_alive);
-                        let Some(hs) = frame.heroes.iter().find(|h| h.team == ally_team && replay_hero_id(&h.hero) == re.hero_id) else { continue; };
-                        let self_hero = make_self_hero_causal(re.hero_id, hs, anc, frame.clock_secs);
-                        if frame.clock_secs < 360 {
-                            planner.update_role_style(&geom, ally_side, frame.clock_secs, [hs.x, hs.y], hero_rates.as_ref(), dt);
+                        if frame.paused || frame.clock_secs < 0 {
                             continue;
                         }
-                        if !hs.alive { continue; }
-                        let snap = engine.evaluate_tick(&geom, &map_clock, &self_hero, &mm, &tracked, &item_store, &hero_names, TacticalHudMode::Farm, true);
-                        let newly_cleared = camp_tracker.update(&geom, frame.clock_secs, false, &self_hero, None);
-                        while clear_cursor < clears.len() && clears[clear_cursor].0 <= frame.clock_secs {
-                            if clears[clear_cursor].0 / 60 == frame.clock_secs / 60 { camp_tracker.set_camp_status(clears[clear_cursor].1, CampStatus::Cleared); }
+                        if frame.clock_secs > 1800 {
+                            break;
+                        }
+                        let dt = prev_clock
+                            .map(|pc| (frame.clock_secs - pc).clamp(1, 5) as f32)
+                            .unwrap_or(1.0);
+                        prev_clock = Some(frame.clock_secs);
+                        let (mm, map_clock) = reconstruct_minimap_and_clock(
+                            frame,
+                            &geom,
+                            &lane_samplers,
+                            ally_team,
+                            &ally_core_ids,
+                        );
+                        update_enemy_tracks(
+                            frame,
+                            &geom,
+                            ally_team,
+                            enemy_team,
+                            enemy_base,
+                            dt,
+                            &cl_sightings,
+                            &mut tracked,
+                            &mut was_enemy_alive,
+                        );
+                        let Some(hs) = frame
+                            .heroes
+                            .iter()
+                            .find(|h| h.team == ally_team && replay_hero_id(&h.hero) == re.hero_id)
+                        else {
+                            continue;
+                        };
+                        let self_hero =
+                            make_self_hero_causal(re.hero_id, hs, anc, frame.clock_secs);
+                        if frame.clock_secs < 360 {
+                            planner.update_role_style(
+                                &geom,
+                                ally_side,
+                                frame.clock_secs,
+                                [hs.x, hs.y],
+                                hero_rates.as_ref(),
+                                dt,
+                            );
+                            continue;
+                        }
+                        if !hs.alive {
+                            continue;
+                        }
+                        let snap = engine.evaluate_tick(
+                            &geom,
+                            &map_clock,
+                            &self_hero,
+                            &mm,
+                            &tracked,
+                            &item_store,
+                            &hero_names,
+                            TacticalHudMode::Farm,
+                            true,
+                        );
+                        let newly_cleared =
+                            camp_tracker.update(&geom, frame.clock_secs, false, &self_hero, None);
+                        while clear_cursor < clears.len()
+                            && clears[clear_cursor].0 <= frame.clock_secs
+                        {
+                            if clears[clear_cursor].0 / 60 == frame.clock_secs / 60 {
+                                camp_tracker
+                                    .set_camp_status(clears[clear_cursor].1, CampStatus::Cleared);
+                            }
                             clear_cursor += 1;
                         }
-                        let tower_alive: HashMap<String, bool> = map_clock.building_hp.iter().map(|(k, &(hp, _))| (k.clone(), hp > 0)).collect();
-                        lane_forecaster.update(&geom, frame.clock_secs, false, &mm.creep_fronts, &tower_alive, &self_hero);
-                        let waves = lane_forecaster.forecast_farmable_waves(&geom, ally_side, frame.clock_secs, 60.0, &tower_alive);
-                        let ally_others: Vec<[f32; 2]> = mm.ally_core_positions.iter().filter(|&&(hid, _)| hid != re.hero_id).map(|&(_, w)| w).collect();
-                        let profile = HeroFarmProfile::build(Some(re.hero_id), &geom, &self_hero, camp_tracker.recent_observations());
-                        let Some(plan) = planner.update_with_context(&geom, ally_side, frame.clock_secs, false, &self_hero, &profile, &camp_tracker, &newly_cleared, &waves, &snap.zones, snap.smoke_risk, &tower_alive, &ally_others, hero_rates.as_ref()) else { continue; };
+                        let tower_alive: HashMap<String, bool> = map_clock
+                            .building_hp
+                            .iter()
+                            .map(|(k, &(hp, _))| (k.clone(), hp > 0))
+                            .collect();
+                        lane_forecaster.update(
+                            &geom,
+                            frame.clock_secs,
+                            false,
+                            &mm.creep_fronts,
+                            &tower_alive,
+                            &self_hero,
+                        );
+                        let waves = lane_forecaster.forecast_farmable_waves(
+                            &geom,
+                            ally_side,
+                            frame.clock_secs,
+                            60.0,
+                            &tower_alive,
+                        );
+                        let ally_others: Vec<[f32; 2]> = mm
+                            .ally_core_positions
+                            .iter()
+                            .filter(|&&(hid, _)| hid != re.hero_id)
+                            .map(|&(_, w)| w)
+                            .collect();
+                        let profile = HeroFarmProfile::build(
+                            Some(re.hero_id),
+                            &geom,
+                            &self_hero,
+                            camp_tracker.recent_observations(),
+                        );
+                        let Some(plan) = planner.update_with_context(
+                            &geom,
+                            ally_side,
+                            frame.clock_secs,
+                            false,
+                            &self_hero,
+                            &profile,
+                            &camp_tracker,
+                            &newly_cleared,
+                            &waves,
+                            &snap.zones,
+                            snap.smoke_risk,
+                            &tower_alive,
+                            &ally_others,
+                            hero_rates.as_ref(),
+                        ) else {
+                            continue;
+                        };
                         acc.ticks += 1;
-                        if plan.planned_at_clock == frame.clock_secs && !plan.replan_reason.contains("暂无安全新路线") {
+                        if plan.planned_at_clock == frame.clock_secs
+                            && !plan.replan_reason.contains("暂无安全新路线")
+                        {
                             for st in &plan.steps {
-                                if snap.zones.get(st.zone_id.index()).is_some_and(|zs| zs.danger_score >= 0.72) { acc.danger_viol += 1; }
+                                if snap
+                                    .zones
+                                    .get(st.zone_id.index())
+                                    .is_some_and(|zs| zs.danger_score >= 0.72)
+                                {
+                                    acc.danger_viol += 1;
+                                }
                             }
                         }
-                        while visit_cursor < camp_visits.len() && camp_visits[visit_cursor].0 < frame.clock_secs + 2 { visit_cursor += 1; }
+                        while visit_cursor < camp_visits.len()
+                            && camp_visits[visit_cursor].0 < frame.clock_secs + 2
+                        {
+                            visit_cursor += 1;
+                        }
                         if let Some(&(next_c, next_ci, next_z)) = camp_visits.get(visit_cursor) {
-                            if (3..=12).contains(&(next_c - frame.clock_secs)) && !plan.steps.is_empty() {
+                            if (3..=12).contains(&(next_c - frame.clock_secs))
+                                && !plan.steps.is_empty()
+                            {
                                 let nk = format!("camp:{next_ci}");
                                 let nkm = format!("camp_next:{next_ci}");
                                 acc.transitions += 1;
-                                if plan.steps[0].zone_id == next_z { acc.step1_z += 1; }
-                                if plan.steps.iter().filter(|s| !s.is_next_minute).take(2).any(|s| s.zone_id == next_z) { acc.top2_z += 1; }
-                                if plan.steps.iter().any(|s| s.zone_id == next_z) { acc.sh_z += 1; }
-                                if plan.steps[0].node_key == nk || plan.steps[0].node_key == nkm { acc.step1_c += 1; }
-                                if plan.steps.iter().any(|s| s.node_key == nk || s.node_key == nkm) { acc.sh_c += 1; }
+                                if plan.steps[0].zone_id == next_z {
+                                    acc.step1_z += 1;
+                                }
+                                if plan
+                                    .steps
+                                    .iter()
+                                    .filter(|s| !s.is_next_minute)
+                                    .take(2)
+                                    .any(|s| s.zone_id == next_z)
+                                {
+                                    acc.top2_z += 1;
+                                }
+                                if plan.steps.iter().any(|s| s.zone_id == next_z) {
+                                    acc.sh_z += 1;
+                                }
+                                if plan.steps[0].node_key == nk || plan.steps[0].node_key == nkm {
+                                    acc.step1_c += 1;
+                                }
+                                if plan
+                                    .steps
+                                    .iter()
+                                    .any(|s| s.node_key == nk || s.node_key == nkm)
+                                {
+                                    acc.sh_c += 1;
+                                }
                                 visit_cursor += 1;
                             }
                         }
-                        if !cg.is_empty() && !plan.steps.is_empty() && frame.clock_secs <= 1740 && frame.clock_secs - last_gold_eval >= 10 {
+                        if !cg.is_empty()
+                            && !plan.steps.is_empty()
+                            && frame.clock_secs <= 1740
+                            && frame.clock_secs - last_gold_eval >= 10
+                        {
                             last_gold_eval = frame.clock_secs;
                             let ts = frame.clock_secs;
                             let g0 = cg.partition_point(|&(c, _)| c < ts);
                             let g1 = cg.partition_point(|&(c, _)| c <= ts + 30);
-                            let gpm = (cg[g0..g1].iter().map(|&(_, v)| v).sum::<u32>() as f64) * 2.0;
+                            let gpm =
+                                (cg[g0..g1].iter().map(|&(_, v)| v).sum::<u32>() as f64) * 2.0;
                             let z0 = zone_timeline.partition_point(|&(c, _)| c < ts + 2);
                             let z1 = zone_timeline.partition_point(|&(c, _)| c <= ts + 16);
-                            let followed = zone_timeline[z0..z1].iter().any(|&(_, z)| plan.steps.iter().any(|s| s.zone_id == z));
+                            let followed = zone_timeline[z0..z1]
+                                .iter()
+                                .any(|&(_, z)| plan.steps.iter().any(|s| s.zone_id == z));
                             acc.gold_w += 1;
-                            if followed { acc.aligned_w += 1; acc.aligned_gpm_sum += gpm; } else { acc.diverged_w += 1; acc.diverged_gpm_sum += gpm; }
+                            if followed {
+                                acc.aligned_w += 1;
+                                acc.aligned_gpm_sum += gpm;
+                            } else {
+                                acc.diverged_w += 1;
+                                acc.diverged_gpm_sum += gpm;
+                            }
                         }
                     }
                 }
                 Some(acc)
             });
             let mut tot = ModeAccum::default();
-            for l in locals { tot.merge(&l); }
+            for l in locals {
+                tot.merge(&l);
+            }
             let m = tot.finish();
             println!(
                 "  {cname:<22} | n={:4} | T1={:4.1}% T2={:4.1}% SH={:4.1}% | Camp S1={:4.1}% SH={:4.1}% | GPM al={:.0} dv={:.0} ({:+.1}%) | viol={}",

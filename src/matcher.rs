@@ -458,7 +458,14 @@ impl PortraitMatcher {
         threshold: f32,
         margin_req: f32,
     ) -> MatchOutcome {
-        self.match_slot_internal(raw_crop, slant_dir, inner_crop_ratio, threshold, margin_req, false)
+        self.match_slot_internal(
+            raw_crop,
+            slant_dir,
+            inner_crop_ratio,
+            threshold,
+            margin_req,
+            false,
+        )
     }
 
     /// Specialized matcher for Dota 2 in-game top-bar portraits (`dota_hud_top_bar`):

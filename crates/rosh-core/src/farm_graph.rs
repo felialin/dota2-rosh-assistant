@@ -73,8 +73,7 @@ impl DecodedGridNav {
             GridNavData742a::unpack_u32_le(&gn.walk_corridor_zones_b64, n * n)?;
 
         // Build 32x32 nearest-3 anchor lookup table (~0.1ms once per match)
-        let mut spatial_buckets =
-            vec![[u16::MAX; 3]; Self::BUCKET_DIM * Self::BUCKET_DIM];
+        let mut spatial_buckets = vec![[u16::MAX; 3]; Self::BUCKET_DIM * Self::BUCKET_DIM];
         for by in 0..Self::BUCKET_DIM {
             let v = (by as f32 + 0.5) / Self::BUCKET_DIM as f32;
             for bx in 0..Self::BUCKET_DIM {
@@ -95,8 +94,7 @@ impl DecodedGridNav {
                         }
                     }
                 }
-                spatial_buckets[by * Self::BUCKET_DIM + bx] =
-                    [top[0].1, top[1].1, top[2].1];
+                spatial_buckets[by * Self::BUCKET_DIM + bx] = [top[0].1, top[1].1, top[2].1];
             }
         }
 
@@ -150,8 +148,7 @@ impl DecodedGridNav {
     #[inline]
     fn is_cell_passable(&self, state: u8, can_cross_terrain: bool) -> bool {
         state == GRIDNAV_CELL_WALKABLE
-            || (can_cross_terrain
-                && (state == GRIDNAV_CELL_TREE || state == GRIDNAV_CELL_CLIFF))
+            || (can_cross_terrain && (state == GRIDNAV_CELL_TREE || state == GRIDNAV_CELL_CLIFF))
     }
 
     /// Extended line-of-sight check used for B3 waypoint simplification / string pulling.

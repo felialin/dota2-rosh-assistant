@@ -405,7 +405,13 @@ impl HeroFarmProfile {
                 "wind_waker",
             ]);
         let has_dispel = self_hero.has_dispel
-            || has_any(&["manta", "lotus_orb", "satanic", "disperser", "guardian_greaves"]);
+            || has_any(&[
+                "manta",
+                "lotus_orb",
+                "satanic",
+                "disperser",
+                "guardian_greaves",
+            ]);
         let tp_ready = self_hero.tp_ready;
 
         let mut survival_risk_mult = 1.0f32;
@@ -431,14 +437,11 @@ impl HeroFarmProfile {
         let estimated_gpm = if self_hero.gpm >= 120 {
             (self_hero.gpm as f32).clamp(250.0, 1200.0)
         } else {
-            (280.0
-                + 24.0
-                    * (level_u8 as f32)
-                    * clear_speed_factor.sqrt().clamp(0.75, 1.45))
-            .clamp(300.0, 880.0)
+            (280.0 + 24.0 * (level_u8 as f32) * clear_speed_factor.sqrt().clamp(0.75, 1.45))
+                .clamp(300.0, 880.0)
         };
-        let est_net_worth = (900.0 + 750.0 * (level_u8 as f32))
-            * (estimated_gpm / 500.0).clamp(0.75, 1.50);
+        let est_net_worth =
+            (900.0 + 750.0 * (level_u8 as f32)) * (estimated_gpm / 500.0).clamp(0.75, 1.50);
         let death_gold_loss = (est_net_worth / 40.0).clamp(45.0, 650.0);
         let xp_gold_weight = xp_gold_weight_for_level(level_u8);
         let has_aoe_clear = has_aoe_farm_item || hero_arch_mult >= 1.18 || farm_skill_bonus >= 1.14;

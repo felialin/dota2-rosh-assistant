@@ -2614,7 +2614,9 @@ fn build_29_zones_from_742a_anchors(
 
     let mut rad_off_outer_pts: Vec<[f32; 2]> = camps
         .iter()
-        .filter(|c| matches!(c.origin, CampOrigin::RadiantHome) && c.world_x < rad_top_t2[0] - 800.0)
+        .filter(|c| {
+            matches!(c.origin, CampOrigin::RadiantHome) && c.world_x < rad_top_t2[0] - 800.0
+        })
         .map(|c| [c.world_x, c.world_y])
         .collect();
     rad_off_outer_pts.push(rad_wisdom);
@@ -2886,12 +2888,12 @@ fn build_29_zones_from_742a_anchors(
         (TacticalZoneId::DireOffLane, TacticalZoneId::BotRiverRoshan),
         (TacticalZoneId::DireOffLane, TacticalZoneId::RiverFloodedBot),
         (TacticalZoneId::DireOffLane, TacticalZoneId::BotLaneMidpoint),
-        (TacticalZoneId::DireTormentor, TacticalZoneId::TopLaneMidpoint),
-        // Neutral river & flooded stream spine
         (
-            TacticalZoneId::TopRiverRoshan,
-            TacticalZoneId::TopPowerRune,
+            TacticalZoneId::DireTormentor,
+            TacticalZoneId::TopLaneMidpoint,
         ),
+        // Neutral river & flooded stream spine
+        (TacticalZoneId::TopRiverRoshan, TacticalZoneId::TopPowerRune),
         (
             TacticalZoneId::TopRiverRoshan,
             TacticalZoneId::RiverFloodedMid,
@@ -2902,10 +2904,7 @@ fn build_29_zones_from_742a_anchors(
         ),
         (TacticalZoneId::TopPowerRune, TacticalZoneId::MidRiver),
         (TacticalZoneId::MidRiver, TacticalZoneId::BotPowerRune),
-        (
-            TacticalZoneId::BotPowerRune,
-            TacticalZoneId::BotRiverRoshan,
-        ),
+        (TacticalZoneId::BotPowerRune, TacticalZoneId::BotRiverRoshan),
         (
             TacticalZoneId::BotRiverRoshan,
             TacticalZoneId::RiverFloodedBot,
@@ -3292,7 +3291,10 @@ dota
             .expect("7.42a MapGeometry742a must populate real GridNavData742a");
         assert_eq!(gn.patch, TARGET_DOTA_PATCH);
         assert!(gn.width >= 256 && gn.height >= 256);
-        assert!(gn.tree_count >= 1500, "expected >=1500 trees from maps/dota.trm");
+        assert!(
+            gn.tree_count >= 1500,
+            "expected >=1500 trees from maps/dota.trm"
+        );
         assert!(gn.anchors_world.len() >= geom.camps.len());
         let n = gn.anchors_world.len();
         let walk = GridNavData742a::unpack_u16_le(&gn.walk_dist_b64, n * n).unwrap();

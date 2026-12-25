@@ -154,7 +154,10 @@ pub fn is_terrain_mobility_hero(hero_id: u32) -> bool {
 
 #[inline]
 pub fn is_tempo_mid_hero(hero_id: u32) -> bool {
-    matches!(hero_id, 15 | 19 | 23 | 25 | 47 | 52 | 59 | 74 | 76 | 120 | 128)
+    matches!(
+        hero_id,
+        15 | 19 | 23 | 25 | 47 | 52 | 59 | 74 | 76 | 120 | 128
+    )
 }
 
 #[inline]
@@ -508,7 +511,8 @@ impl PlannerWeights {
         if all.iter().any(|v| !v.is_finite()) {
             return Err("规划器物理权重包含 NaN/Inf".to_string());
         }
-        if !(0.0..=1.5).contains(&self.alpha_c2_pos1) || !(0.0..=1.5).contains(&self.alpha_c2_pos2) {
+        if !(0.0..=1.5).contains(&self.alpha_c2_pos1) || !(0.0..=1.5).contains(&self.alpha_c2_pos2)
+        {
             return Err("alpha_c2 必须位于 [0.0, 1.5]".to_string());
         }
         if !(-40.0..=80.0).contains(&self.lane_wave_bonus_pos1)
@@ -749,10 +753,7 @@ impl<'a> FarmValueTickCache<'a> {
         let mut enemy_towers_alive = 0u8;
         let mut ally_tower_positions = Vec::with_capacity(11);
         for t in &geom.towers {
-            let alive = tower_alive
-                .get(&t.entity_name)
-                .copied()
-                .unwrap_or(true);
+            let alive = tower_alive.get(&t.entity_name).copied().unwrap_or(true);
             if !alive {
                 continue;
             }
@@ -817,9 +818,17 @@ impl<'a> FarmValueTickCache<'a> {
             hero_hp_frac: hp_frac,
             hero_base_ms_norm: ((base_ms - 270.0) / 80.0).clamp(0.0, 1.5),
             hero_arch_mult: hero_farm_arch_mult(hid),
-            hero_can_cross: if is_innate_mobility_hero(hid) { 1.0 } else { 0.0 },
+            hero_can_cross: if is_innate_mobility_hero(hid) {
+                1.0
+            } else {
+                0.0
+            },
             hero_is_anc: if is_ancient_stack_hero(hid) { 1.0 } else { 0.0 },
-            hero_is_mob: if is_terrain_mobility_hero(hid) { 1.0 } else { 0.0 },
+            hero_is_mob: if is_terrain_mobility_hero(hid) {
+                1.0
+            } else {
+                0.0
+            },
             hero_is_tmid: if is_tempo_mid_hero(hid) { 1.0 } else { 0.0 },
             hero_lh_per_min_norm,
             hero_nw_per_min_norm,
@@ -911,7 +920,8 @@ impl<'a> FarmValueTickCache<'a> {
                 if dc <= 2400.0 {
                     let zd = self.zone_danger[c.zone_idx as usize];
                     if zd < self.max_allowed_danger {
-                        heur_pot += (1.0 - dc / 2400.0) * heur_tier_weight(c.base_tier) * (1.0 - zd);
+                        heur_pot +=
+                            (1.0 - dc / 2400.0) * heur_tier_weight(c.base_tier) * (1.0 - zd);
                     }
                 }
             }
@@ -1170,7 +1180,8 @@ mod tests {
             patch: String,
             roles: ParityRoles,
         }
-        let raw = include_str!("../../../tools/farm_model/artifacts/parity_vectors_zeroskew_7.42a.json");
+        let raw =
+            include_str!("../../../tools/farm_model/artifacts/parity_vectors_zeroskew_7.42a.json");
         let fx: ParityFixture = serde_json::from_str(raw).expect("parse parity fixture");
         assert_eq!(fx.patch, TARGET_DOTA_PATCH);
         let models = FarmValueModels::global();

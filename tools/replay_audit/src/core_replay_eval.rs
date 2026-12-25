@@ -841,7 +841,8 @@ pub fn run_export_features(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Er
                                     tr.last_seen_world = Some(cur_w);
                                     tr.last_seen_uv =
                                         Some(geom_ref.overview.world_to_uv(cur_w[0], cur_w[1]));
-                                    tr.last_seen_zone = Some(geom_ref.locate_zone(cur_w[0], cur_w[1]));
+                                    tr.last_seen_zone =
+                                        Some(geom_ref.locate_zone(cur_w[0], cur_w[1]));
                                     tr.last_seen_clock = Some(frame.clock_secs);
                                     tr.last_facing_world = Some([rad.cos(), rad.sin()]);
                                     tr.last_facing_confidence = 0.85;
@@ -1017,9 +1018,9 @@ pub fn run_export_features(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Er
                         }
                     }
                     let done = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let g_tot =
-                        groups_ref.fetch_add(m_groups, std::sync::atomic::Ordering::Relaxed)
-                            + m_groups;
+                    let g_tot = groups_ref
+                        .fetch_add(m_groups, std::sync::atomic::Ordering::Relaxed)
+                        + m_groups;
                     rows_ref.fetch_add(m_rows, std::sync::atomic::Ordering::Relaxed);
                     if done.is_multiple_of(50) {
                         println!(
@@ -1310,7 +1311,9 @@ pub fn run_export_zone_danger(args: &[std::ffi::OsString]) -> Result<(), Box<dyn
                             let self_hero = frame
                                 .heroes
                                 .iter()
-                                .find(|h| h.team == ally_team && replay_hero_id(&h.hero) == carry_hid)
+                                .find(|h| {
+                                    h.team == ally_team && replay_hero_id(&h.hero) == carry_hid
+                                })
                                 .map(|cs| {
                                     let hp_pct = if cs.max_health > 0 {
                                         ((cs.health.max(0) as f32 / cs.max_health as f32) * 100.0)

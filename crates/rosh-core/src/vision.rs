@@ -380,11 +380,8 @@ mod tests {
         threat_corridors[TacticalZoneId::MidRiver.index()] = true;
 
         let cov = vg.zone_coverage(&geom, TacticalZoneId::RadiantMainJungle);
-        let barrier = vg.zone_corridor_barrier(
-            &geom,
-            TacticalZoneId::RadiantMainJungle,
-            &threat_corridors,
-        );
+        let barrier =
+            vg.zone_corridor_barrier(&geom, TacticalZoneId::RadiantMainJungle, &threat_corridors);
         assert!(
             cov < 0.25,
             "zone center should still be mostly dark, got cov={cov:.3}"

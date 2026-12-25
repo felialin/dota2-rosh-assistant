@@ -631,9 +631,22 @@ pub use rosh_core::vision::*;
 // Main MinimapTracker Stateful Engine
 // ============================================================================
 
+/// Maximum age (seconds) for a 2-frame spatial confirmation candidate before expiring.
+const PENDING_CONFIRM_TTL_SECS: f32 = 3.5;
+
 #[derive(Debug, Clone, Copy)]
 struct PendingEnemyConfirm {
     world: [f32; 2],
+    seen_at: Instant,
+}
+
+impl PendingEnemyConfirm {
+    #[inline]
+    fn matches(&self, world: [f32; 2], now: Instant, max_dist_world: f32) -> bool {
+        now.duration_since(self.seen_at).as_secs_f32() <= PENDING_CONFIRM_TTL_SECS
+            && ((self.world[0] - world[0]).powi(2) + (self.world[1] - world[1]).powi(2)).sqrt()
+                <= max_dist_world
+    }
 }
 
 struct CachedBackdrop {
@@ -1527,6 +1540,11 @@ impl MinimapTracker {
                                 }
                             }
                         }
+                    } else {
+                        // Prune stale 2-frame confirmation candidates when the minimap is static
+                        self.pending_confirm.retain(|_, p| {
+                            now.duration_since(p.seen_at).as_secs_f32() <= PENDING_CONFIRM_TTL_SECS
+                        });
                     }
                     self.prev_minimap = Some(minimap.clone());
                     return changed;
@@ -2447,6 +2465,7 @@ impl MinimapTracker {
         let Some(engine) = self.neural_engine.as_ref().cloned() else {
             return (Vec::new(), Vec::new());
         };
+        let now = Instant::now();
         let w = minimap.width() as f32;
         let h = minimap.height() as f32;
         if w < 32.0 || h < 32.0 {
@@ -2523,9 +2542,9 @@ impl MinimapTracker {
         // 5-6px off center, or semi-transparent invisible hero shifted by nearby ward/creep):
         // snap ±6px first, re-encode once, and accept on clear cosine (>=0.60) & joint (>=0.48).
         for cand in &matches.snap_candidates {
-            let snap_px = self
+            let base_snap_px = self
                 .icon_px_override
-                .unwrap_or_else(|| cand.icon_px.clamp(ref_icon_px * 0.78, ref_icon_px * 1.06));
+                .unwrap_or_else(|| cand.icon_px.clamp(ref_icon_px * 0.72, ref_icon_px * 1.06));
             let mut coarse_cx = cand.cx;
             let mut coarse_cy = cand.cy;
             let mut best_snap = f32::NEG_INFINITY;
@@ -2533,7 +2552,7 @@ impl MinimapTracker {
                 let fy = (cand.cy + dy as f32).clamp(6.0, h - 6.0);
                 for dx in [-6, -4, -2, 0, 2, 4, 6] {
                     let fx = (cand.cx + dx as f32).clamp(6.0, w - 6.0);
-                    sample_patch_f32_bilinear(minimap, fx, fy, snap_px, &mut snap_patch);
+                    sample_patch_f32_bilinear(minimap, fx, fy, base_snap_px, &mut snap_patch);
                     let sc = self.matcher.score_patch_for_hero(&snap_patch, cand.hero_id);
                     if sc > best_snap {
                         best_snap = sc;
@@ -2542,19 +2561,59 @@ impl MinimapTracker {
                     }
                 }
             }
+            let mut refined_cx = coarse_cx;
+            let mut refined_cy = coarse_cy;
+            let mut best_snap_px = base_snap_px;
+            let alt_small_px = (ref_icon_px * 0.75).max(16.0);
+            let snap_scales: &[f32] = if self.icon_px_override.is_none()
+                && (base_snap_px - alt_small_px).abs() >= 1.2
+            {
+                &[base_snap_px, alt_small_px]
+            } else {
+                &[base_snap_px]
+            };
+            for &spx in snap_scales {
+                for dy in -2i32..=2 {
+                    let fy = (coarse_cy + dy as f32).clamp(6.0, h - 6.0);
+                    for dx in -2i32..=2 {
+                        let fx = (coarse_cx + dx as f32).clamp(6.0, w - 6.0);
+                        sample_patch_f32_bilinear(minimap, fx, fy, spx, &mut snap_patch);
+                        let sc = self
+                            .matcher
+                            .score_patch_for_hero_robust(&snap_patch, cand.hero_id);
+                        if sc > best_snap {
+                            best_snap = sc;
+                            refined_cx = fx;
+                            refined_cy = fy;
+                            best_snap_px = spx;
+                        }
+                    }
+                }
+            }
             if best_snap < 0.56 {
                 continue;
             }
-            if let Ok(emb) = engine.encode_minimap_crop(minimap, coarse_cx, coarse_cy, snap_px) {
+            if let Ok(emb) =
+                engine.encode_minimap_crop(minimap, refined_cx, refined_cy, best_snap_px)
+            {
                 let new_cos = self
                     .neural_enemy_gallery
                     .max_sim_for_hero(cand.hero_id, &emb);
                 let new_joint = 0.35 * cand.det_score + 0.65 * new_cos;
-                if new_cos >= 0.60 && new_joint >= 0.48 {
+                // Accept either strong neural re-ID (`cos >= 0.60, joint >= 0.48`) or
+                // strong outlier-robust face ZNCC recovery (`best_snap >= 0.78 && new_cos >= 0.52`,
+                // e.g. white camera viewport line cutting directly through a smaller enemy face
+                // while the hard-negative-suppressed detector lowers `det_score`).
+                let strong_occluded_snap = best_snap >= 0.78 && new_cos >= 0.52;
+                if (new_cos >= 0.60 && new_joint >= 0.48) || strong_occluded_snap {
                     let mut recovered = cand.clone();
-                    recovered.cx = coarse_cx;
-                    recovered.cy = coarse_cy;
+                    recovered.cx = refined_cx;
+                    recovered.cy = refined_cy;
+                    recovered.icon_px = best_snap_px;
                     recovered.cos_sim = new_cos;
+                    if strong_occluded_snap && new_joint < 0.48 {
+                        recovered.det_score = recovered.det_score.max(0.35);
+                    }
                     candidate_hits.push(recovered);
                 }
             }
@@ -2596,7 +2655,9 @@ impl MinimapTracker {
                 for dx in -2i32..=2 {
                     let fx = (coarse_cx + dx as f32).clamp(6.0, w - 6.0);
                     sample_patch_f32_bilinear(minimap, fx, fy, snap_px, &mut snap_patch);
-                    let sc = self.matcher.score_patch_for_hero(&snap_patch, hit.hero_id);
+                    let sc = self
+                        .matcher
+                        .score_patch_for_hero_robust(&snap_patch, hit.hero_id);
                     if sc > best_snap {
                         best_snap = sc;
                         refined_cx = fx;
@@ -2640,27 +2701,47 @@ impl MinimapTracker {
             let [u_ov, v_ov] = self.img_to_ov_uv(cx / w, cy / h);
             let world = geom.overview.uv_to_world(u_ov, v_ov);
 
-            // 2-frame confirmation guard against single-frame cross-map teleports/blips
-            // while an enemy is already visibly tracked at another map location
-            if let Some(st) = self.enemies.get(&hit.hero_id) {
-                if st.visible_now {
-                    if let Some(prev_uv) = st.last_seen_uv {
-                        let uv_jump =
-                            ((u_ov - prev_uv[0]).powi(2) + (v_ov - prev_uv[1]).powi(2)).sqrt();
-                        if uv_jump > 0.16 {
-                            let confirmed_2nd =
-                                self.pending_confirm.get(&hit.hero_id).is_some_and(|p| {
-                                    ((p.world[0] - world[0]).powi(2)
-                                        + (p.world[1] - world[1]).powi(2))
-                                    .sqrt()
-                                        <= 1350.0
-                                });
-                            if !confirmed_2nd {
-                                next_pending.insert(hit.hero_id, PendingEnemyConfirm { world });
-                                continue;
-                            }
-                        }
+            // ByteTrack-style 2-frame confirmation guard (with 1.2s TTL):
+            // 1. Active visible tracks: low/mid-confidence hits may continue the local track,
+            //    while sudden cross-map jumps (`uv_jump > 0.16`) require 2-frame confirmation.
+            // 2. Reappearing from fog (`!visible_now`, including initial fog): high-confidence
+            //    detections (`joint_conf >= 0.60 || cos_sim >= 0.72 || best_snap >= 0.65`) open a
+            //    track immediately; weaker marginal detections (`joint_conf < 0.60 && cos_sim < 0.72
+            //    && best_snap < 0.65`) MUST pass 2-frame spatial+temporal confirmation so
+            //    single-frame spell VFX / ward / courier blips never collapse fog belief.
+            let confirmed_2nd = self
+                .pending_confirm
+                .get(&hit.hero_id)
+                .is_some_and(|p| p.matches(world, now, 1350.0));
+            let st_opt = self.enemies.get(&hit.hero_id);
+            let is_currently_visible = st_opt.is_some_and(|st| st.visible_now);
+            if is_currently_visible {
+                if let Some(prev_uv) = st_opt.and_then(|st| st.last_seen_uv) {
+                    let uv_jump =
+                        ((u_ov - prev_uv[0]).powi(2) + (v_ov - prev_uv[1]).powi(2)).sqrt();
+                    if uv_jump > 0.16 && !confirmed_2nd {
+                        next_pending.insert(
+                            hit.hero_id,
+                            PendingEnemyConfirm {
+                                world,
+                                seen_at: now,
+                            },
+                        );
+                        continue;
                     }
+                }
+            } else {
+                let high_conf_reappear =
+                    joint_conf >= 0.60 || hit.cos_sim >= 0.72 || best_snap >= 0.65;
+                if !high_conf_reappear && !confirmed_2nd {
+                    next_pending.insert(
+                        hit.hero_id,
+                        PendingEnemyConfirm {
+                            world,
+                            seen_at: now,
+                        },
+                    );
+                    continue;
                 }
             }
 
@@ -3617,13 +3698,14 @@ impl MinimapTracker {
                     min_thresh = (min_thresh - 0.03).max(0.60);
                 }
 
-                // Protect active fog ghosts from single-frame static/persistent borderline FPs:
-                // if this enemy is currently missing with a recorded last-seen ghost AND the
-                // candidate match is only borderline (`< 0.78`) far from their last-seen spot,
-                // route through 2-frame `pending_confirm` UNLESS it is a genuine fresh transient
-                // flash that just appeared out of fog (`is_fresh_flash`) with solid margin!
+                // ByteTrack-style fog reappearance protection:
+                // Protect fog beliefs (both active ghosts and initial fog) from single-frame
+                // borderline FPs: require 2-frame confirmation when `!visible_now` and the match is
+                // borderline (`< 0.78`) either without an enemy halo or far from last-seen spot,
+                // unless it is a genuine fresh transient flash out of fog (`is_fresh_flash`) with
+                // solid margin.
                 let needs_reappear_confirm = self.enemies.get(&hid).is_some_and(|st| {
-                    if st.visible_now || st.last_seen_clock.is_none() {
+                    if st.visible_now {
                         return false;
                     }
                     let far_from_last = st
@@ -3633,7 +3715,12 @@ impl MinimapTracker {
                                 > 1800.0
                         })
                         .unwrap_or(false);
-                    far_from_last
+                    let borderline_trigger = if st.last_seen_clock.is_some() {
+                        far_from_last || !has_enemy_halo
+                    } else {
+                        !has_enemy_halo
+                    };
+                    borderline_trigger
                         && raw_score < 0.78
                         && !(is_fresh_flash && margin >= 0.05 && ally_best < raw_score - 0.08)
                 });
@@ -3675,12 +3762,11 @@ impl MinimapTracker {
                         && !near_static_red_obj
                         && ally_best < raw_score - 0.08)
                 {
-                    // 2-frame temporal confirmation for sudden cross-map jumps & occluded heroes
-                    let matches_prev = self.pending_confirm.get(&hid).is_some_and(|prev| {
-                        ((world[0] - prev.world[0]).powi(2) + (world[1] - prev.world[1]).powi(2))
-                            .sqrt()
-                            <= 1500.0
-                    });
+                    // 2-frame temporal confirmation (<= 1.2s TTL) for sudden cross-map jumps & occluded heroes
+                    let matches_prev = self
+                        .pending_confirm
+                        .get(&hid)
+                        .is_some_and(|prev| prev.matches(world, now, 1500.0));
                     if matches_prev {
                         if best_confirmed
                             .as_ref()
@@ -3702,7 +3788,13 @@ impl MinimapTracker {
             if let Some(cand) = best_local_confirmed.or(best_confirmed) {
                 confirmed_out.push(cand);
             } else if let Some((_, _, world)) = best_pending {
-                next_pending.insert(hid, PendingEnemyConfirm { world });
+                next_pending.insert(
+                    hid,
+                    PendingEnemyConfirm {
+                        world,
+                        seen_at: now,
+                    },
+                );
             }
         }
     }
@@ -5626,6 +5718,7 @@ mod tests {
             lane_splines: [Vec::new(), vec![rad_mid_t1_w, dire_mid_t1_w], Vec::new()],
             zones,
             hero_move_speeds: HashMap::new(),
+            grid_nav: None,
         }
     }
 

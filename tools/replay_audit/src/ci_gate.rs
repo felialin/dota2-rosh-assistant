@@ -18,7 +18,7 @@ use rosh_core::hero_farm_profile::HeroFarmProfile;
 use rosh_core::lane_forecast::{LaneSplineSampler, LaneWaveForecaster};
 use rosh_core::map_data::{MapGeometry742a, TacticalZoneId};
 use rosh_core::tactical_engine::{
-    RiskLevel, TacticalEngine, TacticalPriorsCatalog, ZoneDecisionState,
+    RiskLevel, TacticalEngine, TacticalPriorsCatalog, ZoneDecisionState, ZoneThreatSource,
 };
 use rosh_core::types::{
     FallbackHeroNames, Position, SelfLiveHeroState, Side, TacticalHudMode, TARGET_DOTA_PATCH,
@@ -224,6 +224,323 @@ pub struct PlannerMetricsReport {
     pub diverged_window_actual_gpm: f64,
 }
 
+/// Symmetrical minimum-cost bipartite matching between previous-frame and current-frame
+/// rendered alert rings (`len <= 3`). Counts how many optimally matched pairs moved farther
+/// than `thresh` UV in a single frame. Identical function is used for discrete Top-2 and
+/// `ThreatTrack` so rank swaps (`[A,B] -> [B,A]`) and brand-new 0->1 spawns are treated identically.
+fn count_sym_ring_pos_jumps(prev: &[[f32; 2]], cur: &[[f32; 2]], thresh: f32) -> usize {
+    let n = prev.len();
+    let m = cur.len();
+    let k = n.min(m);
+    if k == 0 {
+        return 0;
+    }
+    let dist = |a: [f32; 2], b: [f32; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+    // Exact optimal k-pair matching for small ring sets (n, m <= 3)
+    struct MatchCtx<'a> {
+        prev: &'a [[f32; 2]],
+        cur: &'a [[f32; 2]],
+        k: usize,
+        used: Vec<bool>,
+        chosen: Vec<(usize, usize)>,
+        best_cost: f32,
+        best_pairs: Vec<(usize, usize)>,
+    }
+    fn dfs(i: usize, cost: f32, ctx: &mut MatchCtx<'_>) {
+        if ctx.chosen.len() == ctx.k {
+            if cost < ctx.best_cost {
+                ctx.best_cost = cost;
+                ctx.best_pairs = ctx.chosen.clone();
+            }
+            return;
+        }
+        if i == ctx.prev.len() || ctx.chosen.len() + (ctx.prev.len() - i) < ctx.k {
+            return;
+        }
+        for j in 0..ctx.cur.len() {
+            if !ctx.used[j] {
+                ctx.used[j] = true;
+                ctx.chosen.push((i, j));
+                let a = ctx.prev[i];
+                let b = ctx.cur[j];
+                let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+                dfs(i + 1, cost + d, ctx);
+                ctx.chosen.pop();
+                ctx.used[j] = false;
+            }
+        }
+        // Skip prev[i] if we still have enough remaining rows to match k pairs
+        dfs(i + 1, cost, ctx);
+    }
+    let mut ctx = MatchCtx {
+        prev,
+        cur,
+        k,
+        used: vec![false; m],
+        chosen: Vec::with_capacity(k),
+        best_cost: f32::INFINITY,
+        best_pairs: Vec::new(),
+    };
+    dfs(0, 0.0, &mut ctx);
+    ctx.best_pairs
+        .into_iter()
+        .filter(|&(i, j)| dist(prev[i], cur[j]) > thresh)
+        .count()
+}
+
+/// Continuous replay stability metrics comparing discrete Top-2 danger boxes (both legacy
+/// all-source and apples-to-apples fog-only) vs. persistent Hungarian + One-Euro `ThreatTrack`s.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct DangerStabilityReport {
+    pub eval_minutes: f64,
+    pub discrete_pos_jumps_per_min: f64,
+    pub discrete_fog_pos_jumps_per_min: f64,
+    pub track_pos_jumps_per_min: f64,
+    pub jump_reduction_pct: f64,
+    pub fog_jump_reduction_pct: f64,
+    pub discrete_slot_flip_rate_pct: f64,
+    pub discrete_fog_slot_flip_rate_pct: f64,
+    pub track_slot_flip_rate_pct: f64,
+    pub discrete_flash_ratio_pct: f64,
+    pub discrete_fog_flash_ratio_pct: f64,
+    pub track_flash_ratio_pct: f64,
+}
+
+#[derive(Debug, Default)]
+struct DangerStabilityAccum {
+    eval_secs: f64,
+    disc_pos_jumps: usize,
+    disc_active_frames: usize,
+    disc_slot_flips: usize,
+    disc_total_episodes: usize,
+    disc_flash_episodes: usize,
+    disc_fog_pos_jumps: usize,
+    disc_fog_active_frames: usize,
+    disc_fog_slot_flips: usize,
+    disc_fog_total_episodes: usize,
+    disc_fog_flash_episodes: usize,
+    track_pos_jumps: usize,
+    track_active_frames: usize,
+    track_slot_flips: usize,
+    track_total_episodes: usize,
+    track_flash_episodes: usize,
+}
+
+#[derive(Debug, Default)]
+struct PerspectiveStabilityState {
+    prev_disc_zones: Vec<TacticalZoneId>,
+    prev_disc_uvs: Vec<[f32; 2]>,
+    disc_zone_age_secs: HashMap<TacticalZoneId, f32>,
+    prev_disc_fog_zones: Vec<TacticalZoneId>,
+    prev_disc_fog_uvs: Vec<[f32; 2]>,
+    disc_fog_zone_age_secs: HashMap<TacticalZoneId, f32>,
+    prev_track_ids: Vec<u32>,
+    prev_track_uvs: Vec<[f32; 2]>,
+    prev_track_ttl: HashMap<u32, f32>,
+    track_active_age_secs: HashMap<u32, f32>,
+}
+
+impl PerspectiveStabilityState {
+    fn observe(
+        &mut self,
+        snap: &rosh_core::tactical_engine::TacticalSnapshotPayload,
+        dt: f32,
+        acc: &mut DangerStabilityAccum,
+    ) {
+        const JUMP_UV_THRESH: f32 = 0.10;
+        const FLASH_MAX_SECS: f32 = 3.0;
+        acc.eval_secs += dt as f64;
+
+        // 1. Legacy all-source discrete Top-2 danger zones (order-invariant set & symmetrical matching)
+        let mut cur_disc_zones: Vec<TacticalZoneId> =
+            snap.top_danger_zones.iter().take(2).copied().collect();
+        let cur_disc_uvs: Vec<[f32; 2]> = cur_disc_zones
+            .iter()
+            .map(|zid| {
+                let z = &snap.zones[zid.index()];
+                z.anchor_uv.unwrap_or(z.center_uv)
+            })
+            .collect();
+        cur_disc_zones.sort_by_key(|z| z.index());
+        if !cur_disc_zones.is_empty() || !self.prev_disc_zones.is_empty() {
+            acc.disc_active_frames += 1;
+            if cur_disc_zones != self.prev_disc_zones {
+                acc.disc_slot_flips += 1;
+            }
+        }
+        acc.disc_pos_jumps +=
+            count_sym_ring_pos_jumps(&self.prev_disc_uvs, &cur_disc_uvs, JUMP_UV_THRESH);
+        let mut next_disc_age: HashMap<TacticalZoneId, f32> = HashMap::new();
+        for &zid in &cur_disc_zones {
+            let age = self.disc_zone_age_secs.get(&zid).copied().unwrap_or(0.0) + dt;
+            next_disc_age.insert(zid, age);
+        }
+        for (zid, age) in &self.disc_zone_age_secs {
+            if !next_disc_age.contains_key(zid) {
+                acc.disc_total_episodes += 1;
+                if *age < FLASH_MAX_SECS {
+                    acc.disc_flash_episodes += 1;
+                }
+            }
+        }
+        self.disc_zone_age_secs = next_disc_age;
+        self.prev_disc_zones = cur_disc_zones;
+        self.prev_disc_uvs = cur_disc_uvs;
+
+        // 2. Apples-to-apples Fog-Only discrete Top-2 subset
+        let mut cur_fog_zones: Vec<TacticalZoneId> = snap
+            .top_danger_zones
+            .iter()
+            .take(2)
+            .copied()
+            .filter(|zid| {
+                matches!(
+                    snap.zones[zid.index()].threat_source,
+                    ZoneThreatSource::FogAmbush | ZoneThreatSource::SmokeFog
+                )
+            })
+            .collect();
+        let cur_fog_uvs: Vec<[f32; 2]> = cur_fog_zones
+            .iter()
+            .map(|zid| {
+                let z = &snap.zones[zid.index()];
+                z.anchor_uv.unwrap_or(z.center_uv)
+            })
+            .collect();
+        cur_fog_zones.sort_by_key(|z| z.index());
+        if !cur_fog_zones.is_empty() || !self.prev_disc_fog_zones.is_empty() {
+            acc.disc_fog_active_frames += 1;
+            if cur_fog_zones != self.prev_disc_fog_zones {
+                acc.disc_fog_slot_flips += 1;
+            }
+        }
+        acc.disc_fog_pos_jumps +=
+            count_sym_ring_pos_jumps(&self.prev_disc_fog_uvs, &cur_fog_uvs, JUMP_UV_THRESH);
+        let mut next_fog_age: HashMap<TacticalZoneId, f32> = HashMap::new();
+        for &zid in &cur_fog_zones {
+            let age = self.disc_fog_zone_age_secs.get(&zid).copied().unwrap_or(0.0) + dt;
+            next_fog_age.insert(zid, age);
+        }
+        for (zid, age) in &self.disc_fog_zone_age_secs {
+            if !next_fog_age.contains_key(zid) {
+                acc.disc_fog_total_episodes += 1;
+                if *age < FLASH_MAX_SECS {
+                    acc.disc_fog_flash_episodes += 1;
+                }
+            }
+        }
+        self.disc_fog_zone_age_secs = next_fog_age;
+        self.prev_disc_fog_zones = cur_fog_zones;
+        self.prev_disc_fog_uvs = cur_fog_uvs;
+
+        // 3. Persistent ThreatTracks (exact same symmetrical matching & active-only episode age)
+        let active_tracks: Vec<&rosh_core::tactical_engine::ThreatTrack> = snap
+            .threat_tracks
+            .iter()
+            .filter(|t| t.confirmed && t.opacity > 0.02)
+            .collect();
+        let mut cur_track_ids: Vec<u32> = active_tracks.iter().map(|t| t.track_id).collect();
+        cur_track_ids.sort_unstable();
+        let cur_track_uvs: Vec<[f32; 2]> = active_tracks.iter().map(|t| t.uv).collect();
+        if !cur_track_ids.is_empty() || !self.prev_track_ids.is_empty() {
+            acc.track_active_frames += 1;
+            if cur_track_ids != self.prev_track_ids {
+                acc.track_slot_flips += 1;
+            }
+        }
+        acc.track_pos_jumps +=
+            count_sym_ring_pos_jumps(&self.prev_track_uvs, &cur_track_uvs, JUMP_UV_THRESH);
+        let mut next_track_age: HashMap<u32, f32> = HashMap::new();
+        let mut next_track_ttl: HashMap<u32, f32> = HashMap::new();
+        for tr in &active_tracks {
+            let prev_age = self.track_active_age_secs.get(&tr.track_id).copied().unwrap_or(0.0);
+            // Exclude fade-out coasting frames (where missing_ttl_secs dropped below previous TTL)
+            // so coasting TTL cannot artificially inflate episode duration past FLASH_MAX_SECS.
+            let is_coasting = self
+                .prev_track_ttl
+                .get(&tr.track_id)
+                .is_some_and(|&prev_ttl| tr.missing_ttl_secs + 0.05 < prev_ttl);
+            let age = if is_coasting { prev_age } else { prev_age + dt };
+            next_track_age.insert(tr.track_id, age);
+            next_track_ttl.insert(tr.track_id, tr.missing_ttl_secs);
+        }
+        for (tid, age) in &self.track_active_age_secs {
+            if !next_track_age.contains_key(tid) {
+                acc.track_total_episodes += 1;
+                if *age < FLASH_MAX_SECS {
+                    acc.track_flash_episodes += 1;
+                }
+            }
+        }
+        self.prev_track_ids = cur_track_ids;
+        self.prev_track_uvs = cur_track_uvs;
+        self.prev_track_ttl = next_track_ttl;
+        self.track_active_age_secs = next_track_age;
+    }
+
+    fn finish(self, acc: &mut DangerStabilityAccum) {
+        const FLASH_MAX_SECS: f32 = 3.0;
+        for (_, age) in self.disc_zone_age_secs {
+            acc.disc_total_episodes += 1;
+            if age < FLASH_MAX_SECS {
+                acc.disc_flash_episodes += 1;
+            }
+        }
+        for (_, age) in self.disc_fog_zone_age_secs {
+            acc.disc_fog_total_episodes += 1;
+            if age < FLASH_MAX_SECS {
+                acc.disc_fog_flash_episodes += 1;
+            }
+        }
+        for (_, age) in self.track_active_age_secs {
+            acc.track_total_episodes += 1;
+            if age < FLASH_MAX_SECS {
+                acc.track_flash_episodes += 1;
+            }
+        }
+    }
+}
+
+impl DangerStabilityAccum {
+    fn summary(&self) -> DangerStabilityReport {
+        let mins = (self.eval_secs / 60.0).max(1e-6);
+        let disc_jpm = self.disc_pos_jumps as f64 / mins;
+        let disc_fog_jpm = self.disc_fog_pos_jumps as f64 / mins;
+        let track_jpm = self.track_pos_jumps as f64 / mins;
+        let jump_red = if disc_jpm > 1e-6 {
+            (1.0 - track_jpm / disc_jpm) * 100.0
+        } else {
+            100.0
+        };
+        let fog_jump_red = if disc_fog_jpm > 1e-6 {
+            (1.0 - track_jpm / disc_fog_jpm) * 100.0
+        } else {
+            100.0
+        };
+        let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { 100.0 * n as f64 / d as f64 };
+        DangerStabilityReport {
+            eval_minutes: mins,
+            discrete_pos_jumps_per_min: disc_jpm,
+            discrete_fog_pos_jumps_per_min: disc_fog_jpm,
+            track_pos_jumps_per_min: track_jpm,
+            jump_reduction_pct: jump_red,
+            fog_jump_reduction_pct: fog_jump_red,
+            discrete_slot_flip_rate_pct: pct(self.disc_slot_flips, self.disc_active_frames),
+            discrete_fog_slot_flip_rate_pct: pct(
+                self.disc_fog_slot_flips,
+                self.disc_fog_active_frames,
+            ),
+            track_slot_flip_rate_pct: pct(self.track_slot_flips, self.track_active_frames),
+            discrete_flash_ratio_pct: pct(self.disc_flash_episodes, self.disc_total_episodes),
+            discrete_fog_flash_ratio_pct: pct(
+                self.disc_fog_flash_episodes,
+                self.disc_fog_total_episodes,
+            ),
+            track_flash_ratio_pct: pct(self.track_flash_episodes, self.track_total_episodes),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoldenFixture742a {
     pub patch: String,
@@ -259,6 +576,9 @@ pub struct CiBaseline742a {
     pub max_avg_solve_us: f64,
     #[serde(default)]
     pub min_aligned_gpm_lift_pct: f64,
+    /// Minimum required jump-rate reduction (%) of persistent ThreatTracks vs discrete Top-2
+    #[serde(default)]
+    pub min_danger_jump_reduction_pct: f64,
 }
 
 #[inline]
@@ -277,6 +597,7 @@ pub struct FullCoreEvalResult {
     pub legacy_hmm: FogMetricsReport,
     pub gbdt_core: FogMetricsReport,
     pub planner: PlannerMetricsReport,
+    pub stability: DangerStabilityReport,
 }
 
 pub fn evaluate_datasets_with_rosh_core(
@@ -296,6 +617,7 @@ pub fn evaluate_datasets_with_rosh_core(
     let mut hold_acc = FogEvalAccum::default();
     let mut legacy_acc = FogEvalAccum::default();
     let mut gbdt_acc = FogEvalAccum::default();
+    let mut stability_acc = DangerStabilityAccum::default();
 
     // Short-horizon planner accumulators (evaluated on Pos 1 & Pos 2 cores)
     let mut planner_ticks = 0usize;
@@ -501,6 +823,7 @@ pub fn evaluate_datasets_with_rosh_core(
                 VecDeque::with_capacity(16);
 
             let mut prev_clock: Option<i32> = None;
+            let mut stab_state = PerspectiveStabilityState::default();
 
             for frame in &dataset.samples {
                 if frame.paused || frame.clock_secs < 0 {
@@ -643,6 +966,10 @@ pub fn evaluate_datasets_with_rosh_core(
                     TacticalHudMode::Farm,
                     true,
                 );
+
+                if frame.clock_secs >= 180 {
+                    stab_state.observe(&snap_gbdt, dt, &mut stability_acc);
+                }
 
                 // Score Hold, Legacy-54-HMM, and GBDT-Calibrated on missing enemies
                 let mut hold_zone_mass = [0.0f32; TacticalZoneId::COUNT];
@@ -896,6 +1223,7 @@ pub fn evaluate_datasets_with_rosh_core(
                 }
             }
 
+            stab_state.finish(&mut stability_acc);
             if let Some(t_start) = first_farm_clock {
                 planner_farm_mins += ((last_farm_clock - t_start).max(60) as f64) / 60.0;
             }
@@ -956,6 +1284,7 @@ pub fn evaluate_datasets_with_rosh_core(
         legacy_hmm: legacy_acc.summary(),
         gbdt_core: gbdt_acc.summary(),
         planner: planner_report,
+        stability: stability_acc.summary(),
     })
 }
 
@@ -1025,6 +1354,28 @@ fn print_eval_report(title: &str, r: &FullCoreEvalResult) {
             p.diverged_window_actual_gpm,
         );
     }
+    let st = &r.stability;
+    println!("\n--- 连续回放危险框稳定性指标 (Project A · 公平对称口径 · {:.1} min) ---", st.eval_minutes);
+    println!(
+        "  离散 Top-2 (全源):   位置跳变={:.2}/min | 集合翻转率={:.1}% | 短时闪现占比={:.1}%",
+        st.discrete_pos_jumps_per_min,
+        st.discrete_slot_flip_rate_pct,
+        st.discrete_flash_ratio_pct,
+    );
+    println!(
+        "  离散 Top-2 (纯迷雾): 位置跳变={:.2}/min | 集合翻转率={:.1}% | 短时闪现占比={:.1}%",
+        st.discrete_fog_pos_jumps_per_min,
+        st.discrete_fog_slot_flip_rate_pct,
+        st.discrete_fog_flash_ratio_pct,
+    );
+    println!(
+        "  持久化 ThreatTrack:  位置跳变={:.2}/min (较全源降 {:.1}% / 较纯迷雾降 {:.1}%) | 集合翻转率={:.1}% | 实效闪现占比={:.1}%",
+        st.track_pos_jumps_per_min,
+        st.jump_reduction_pct,
+        st.fog_jump_reduction_pct,
+        st.track_slot_flip_rate_pct,
+        st.track_flash_ratio_pct,
+    );
 }
 
 // ============================================================================
@@ -1046,22 +1397,15 @@ pub fn run_eval_core(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> 
         .unwrap_or_else(|| "heldout".to_string());
 
     let geom = MapGeometry742a::load_from_file(&geom_path)?;
-    let mut files = Vec::new();
-    if input.is_dir() {
-        for ent in fs::read_dir(&input)? {
-            let p = ent?.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("json") {
-                files.push(p);
-            }
-        }
-        files.sort();
+    let files = if input.is_dir() {
+        crate::list_replay_dataset_files(&input)?
     } else {
-        files.push(input);
-    }
+        vec![input]
+    };
 
     let mut datasets = Vec::new();
     for p in &files {
-        let ds: ReplayDataset = serde_json::from_slice(&fs::read(p)?)?;
+        let ds = crate::load_replay_dataset(p)?;
         if ds.game_build < 7045 || ds.schema_version < 4 {
             continue;
         }
@@ -1104,11 +1448,16 @@ pub fn run_build_golden(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error
     let mut slices = Vec::new();
 
     for &mid in &HELD_OUT_TEST_MATCH_IDS {
-        let p = replay_dir.join(format!("{mid}.json"));
-        if !p.exists() {
+        let p_gz = replay_dir.join(format!("{mid}.json.gz"));
+        let p_plain = replay_dir.join(format!("{mid}.json"));
+        let p = if p_gz.exists() {
+            p_gz
+        } else if p_plain.exists() {
+            p_plain
+        } else {
             continue;
-        }
-        let ds: ReplayDataset = serde_json::from_slice(&fs::read(&p)?)?;
+        };
+        let ds = crate::load_replay_dataset(&p)?;
         if ds.game_build < 7045 {
             continue;
         }
@@ -1467,6 +1816,33 @@ pub fn run_ci_gate(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
                 p.diverged_window_actual_gpm
             ));
         }
+    }
+
+    // 4. Continuous replay danger-box stability gate (Project A · symmetrical & apples-to-apples)
+    let st = &res.stability;
+    if baseline.min_danger_jump_reduction_pct > 0.0
+        && st.discrete_pos_jumps_per_min > 0.1
+        && st.jump_reduction_pct < baseline.min_danger_jump_reduction_pct
+    {
+        failures.push(format!(
+            "Danger box jump reduction (all-source) {:.1}% < {:.1}% (discrete={:.2}/min vs track={:.2}/min)",
+            st.jump_reduction_pct,
+            baseline.min_danger_jump_reduction_pct,
+            st.discrete_pos_jumps_per_min,
+            st.track_pos_jumps_per_min
+        ));
+    }
+    if baseline.min_danger_jump_reduction_pct > 0.0
+        && st.discrete_fog_pos_jumps_per_min > 0.1
+        && st.fog_jump_reduction_pct < baseline.min_danger_jump_reduction_pct
+    {
+        failures.push(format!(
+            "Danger box jump reduction (fog-only apples-to-apples) {:.1}% < {:.1}% (discrete_fog={:.2}/min vs track={:.2}/min)",
+            st.fog_jump_reduction_pct,
+            baseline.min_danger_jump_reduction_pct,
+            st.discrete_fog_pos_jumps_per_min,
+            st.track_pos_jumps_per_min
+        ));
     }
 
     if failures.is_empty() {

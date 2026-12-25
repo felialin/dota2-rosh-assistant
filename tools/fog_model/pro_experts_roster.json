@@ -1,0 +1,45 @@
+{
+  "patch": "7.42a",
+  "description": "Curated verified OpenDota proPlayers (is_pro=true) Pos 1 Carry & Pos 2 Mid experts for 7.42a farming-route value and ranking supervision.",
+  "roles": {
+    "pos1": [
+      { "account_id": 321580662, "name": "Yatoro", "tier": 1, "weight": 3.0 },
+      { "account_id": 898754153, "name": "Ame", "tier": 1, "weight": 3.0 },
+      { "account_id": 1044002267, "name": "Satanic", "tier": 1, "weight": 3.0 },
+      { "account_id": 100058342, "name": "skiter", "tier": 1, "weight": 3.0 },
+      { "account_id": 331855530, "name": "Pure", "tier": 1, "weight": 3.0 },
+      { "account_id": 124801257, "name": "Nightfall", "tier": 1, "weight": 3.0 },
+      { "account_id": 152962063, "name": "m1CKe", "tier": 1, "weight": 3.0 },
+      { "account_id": 320252024, "name": "shiro", "tier": 1, "weight": 3.0 },
+      { "account_id": 171262902, "name": "watson", "tier": 1, "weight": 3.0 },
+      { "account_id": 116934015, "name": "dyrachyo", "tier": 1, "weight": 3.0 },
+      { "account_id": 375507918, "name": "23savage", "tier": 2, "weight": 2.0 },
+      { "account_id": 127617979, "name": "Crystallis", "tier": 2, "weight": 2.0 },
+      { "account_id": 148215639, "name": "Monet", "tier": 2, "weight": 2.0 },
+      { "account_id": 185908355, "name": "Lou", "tier": 2, "weight": 2.0 },
+      { "account_id": 172099728, "name": "Kiritych~", "tier": 2, "weight": 2.0 }
+    ],
+    "pos2": [
+      { "account_id": 898455820, "name": "Malr1ne", "tier": 1, "weight": 3.0 },
+      { "account_id": 201358612, "name": "Nisha", "tier": 1, "weight": 3.0 },
+      { "account_id": 93618577, "name": "bzm", "tier": 1, "weight": 3.0 },
+      { "account_id": 221666230, "name": "Quinn", "tier": 1, "weight": 3.0 },
+      { "account_id": 480412663, "name": "gpk~", "tier": 1, "weight": 3.0 },
+      { "account_id": 106305042, "name": "Larl", "tier": 1, "weight": 3.0 },
+      { "account_id": 137129583, "name": "Xm", "tier": 1, "weight": 3.0 },
+      { "account_id": 173978074, "name": "NothingToSay", "tier": 1, "weight": 3.0 },
+      { "account_id": 106573901, "name": "No[o]ne-", "tier": 1, "weight": 3.0 },
+      { "account_id": 301750126, "name": "Mikoto", "tier": 1, "weight": 3.0 },
+      { "account_id": 858106446, "name": "kiyotaka", "tier": 2, "weight": 2.0 },
+      { "account_id": 111620041, "name": "SumaiL-", "tier": 2, "weight": 2.0 },
+      { "account_id": 154715080, "name": "Abed", "tier": 2, "weight": 2.0 },
+      { "account_id": 94054712, "name": "Topson", "tier": 2, "weight": 2.0 }
+    ]
+  },
+  "hero_archetypes": {
+    "ancient_stack": [18, 46, 48, 72, 73, 94, 11],
+    "terrain_mobility": [1, 10, 13, 17, 39, 41, 44, 53, 63, 93, 106, 114, 126, 145],
+    "illusion_multi": [12, 61, 82, 89, 109, 113],
+    "tempo_mid": [15, 19, 23, 25, 47, 52, 59, 74, 76, 120, 128]
+  }
+}

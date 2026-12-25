@@ -482,18 +482,11 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
     let dist_mat = build_shortest_time_matrix(&zones);
     let role_lookup = load_static_role_lookup();
 
-    let mut replay_files = Vec::new();
-    if input_path.is_dir() {
-        for ent in fs::read_dir(&input_path)? {
-            let p = ent?.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("json") {
-                replay_files.push(p);
-            }
-        }
-        replay_files.sort();
+    let replay_files = if input_path.is_dir() {
+        crate::list_replay_dataset_files(&input_path)?
     } else {
-        replay_files.push(input_path);
-    }
+        vec![input_path]
+    };
 
     let sides: Vec<u32> = match side_arg.as_str() {
         "2" | "radiant" => vec![2],
@@ -508,7 +501,7 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
     let mut valid_match_idx = 0usize;
 
     for replay_path in &replay_files {
-        let replay: Value = serde_json::from_slice(&fs::read(replay_path)?)?;
+        let replay: Value = serde_json::from_slice(&crate::read_replay_bytes(replay_path)?)?;
         let mut match_had_sightings = false;
         let is_held_out = valid_match_idx >= 3;
         for &team in &sides {

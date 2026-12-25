@@ -1,7 +1,6 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::fs;
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -24,7 +23,7 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
         std::process::exit(2);
     }
     let replay_path = PathBuf::from(&args[0]);
-    let replay: Value = serde_json::from_slice(&fs::read(&replay_path)?)?;
+    let replay: Value = serde_json::from_slice(&crate::read_replay_bytes(&replay_path)?)?;
     let heroes = replay
         .get("roster")
         .and_then(Value::as_array)

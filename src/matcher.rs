@@ -458,6 +458,34 @@ impl PortraitMatcher {
         threshold: f32,
         margin_req: f32,
     ) -> MatchOutcome {
+        self.match_slot_internal(raw_crop, slant_dir, inner_crop_ratio, threshold, margin_req, false)
+    }
+
+    /// Specialized matcher for Dota 2 in-game top-bar portraits (`dota_hud_top_bar`):
+    /// - Inner portrait artwork is straight (`slant_dir = 0.0`, Valve counter-skews `.TopBarHeroImage`).
+    /// - Evaluates both raw and top-color-bar-trimmed crops in Stage 1 so legacy `y=0.0` configs
+    ///   and exact `y=0.0046` crops both score cleanly.
+    /// - Disables Draft-screen empty-rank-flag rejection so dark heroes (Bane, PA, Shadow Demon)
+    ///   are never dropped as `Empty`.
+    pub fn match_ingame_topbar_slot(
+        &self,
+        raw_crop: &RgbaImage,
+        inner_crop_ratio: f32,
+        threshold: f32,
+        margin_req: f32,
+    ) -> MatchOutcome {
+        self.match_slot_internal(raw_crop, 0.0, inner_crop_ratio, threshold, margin_req, true)
+    }
+
+    fn match_slot_internal(
+        &self,
+        raw_crop: &RgbaImage,
+        slant_dir: f32,
+        inner_crop_ratio: f32,
+        threshold: f32,
+        margin_req: f32,
+        is_ingame_topbar: bool,
+    ) -> MatchOutcome {
         if self.templates.is_empty() {
             return MatchOutcome::Empty;
         }
@@ -465,15 +493,35 @@ impl PortraitMatcher {
         if mean_l < 0.055 || std_l < 0.045 {
             return MatchOutcome::Empty;
         }
-        let looks_like_empty_card = Self::is_empty_rank_flag_card(raw_crop);
+        let looks_like_empty_card = !is_ingame_topbar && Self::is_empty_rank_flag_card(raw_crop);
 
         // Hovered (pre-selected) ally portrait is dimmed/low-contrast (std ~0.06 vs locked >=0.11).
-        let is_low_contrast_hover = std_l < 0.085 && mean_l >= 0.16 && mean_sat < 0.35;
+        let is_low_contrast_hover =
+            !is_ingame_topbar && std_l < 0.085 && mean_l >= 0.16 && mean_sat < 0.35;
 
         let rectified = Self::rectify_slant(raw_crop, slant_dir);
         let Some(base_masked) = FeatureVec::from_image(&rectified, true) else {
             return MatchOutcome::Empty;
         };
+        let mut stage1_feats: Vec<FeatureVec> = Vec::with_capacity(4);
+        stage1_feats.push(base_masked);
+        if slant_dir.abs() > 1e-3 {
+            if let Some(raw_f) = FeatureVec::from_image(raw_crop, true) {
+                stage1_feats.push(raw_f);
+            }
+        }
+        if is_ingame_topbar {
+            // Absorb top player color bar (~12% on y=0.0 configs) and slanted outer bevel corners
+            // right inside Stage 1 so the true hero never falls out of Stage-1 Top-10!
+            let trim_top = crop_rect_rel(raw_crop, 0.06, 0.12, 0.88, 0.86);
+            if let Some(f) = FeatureVec::from_image(&trim_top, true) {
+                stage1_feats.push(f);
+            }
+            let trim_sides = crop_rect_rel(raw_crop, 0.07, 0.04, 0.86, 0.92);
+            if let Some(f) = FeatureVec::from_image(&trim_sides, true) {
+                stage1_feats.push(f);
+            }
+        }
         let has_custom = self.templates.iter().any(|t| t.is_custom);
         let base_full = if has_custom {
             FeatureVec::from_image(&rectified, false)
@@ -484,7 +532,13 @@ impl PortraitMatcher {
         // Stage 1: coarse score per distinct hero_id using clutter-masked ZNCC (plus raw if custom).
         let mut best_by_hero: HashMap<u32, f32> = HashMap::with_capacity(140);
         for tpl in &self.templates {
-            let mut s = tpl.masked.score(&base_masked);
+            let mut s = f32::NEG_INFINITY;
+            for sf in &stage1_feats {
+                let v = tpl.masked.score(sf);
+                if v > s {
+                    s = v;
+                }
+            }
             if tpl.is_custom {
                 if let (Some(bf), Some(tf)) = (&base_full, &tpl.full) {
                     s = s.max(tf.score(bf)) + 0.06;
@@ -500,15 +554,15 @@ impl PortraitMatcher {
 
         let mut ranked: Vec<(u32, f32)> = best_by_hero.into_iter().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        ranked.truncate(10);
+        ranked.truncate(if is_ingame_topbar { 14 } else { 10 });
 
         if ranked.is_empty() {
             return MatchOutcome::Empty;
         }
 
-        // Stage 2: fine shift/scale refinement on top 10 candidate heroes.
+        // Stage 2: fine shift/scale refinement on top candidate heroes.
         // Generous vertical shift absorbs fullscreen vs windowed/taskbar top-bar offsets (±4-6px).
-        let mut fine_feats: Vec<FeatureVec> = Vec::with_capacity(18);
+        let mut fine_feats: Vec<FeatureVec> = Vec::with_capacity(24);
         for dy in [-4i32, -2, 0, 2, 4] {
             for dx in [-3i32, 0, 3] {
                 if dx == 0 && dy == 0 {
@@ -528,6 +582,19 @@ impl PortraitMatcher {
         let shifted_up = crop_rect_rel(&rectified, 0.02, 0.0, 0.96, 0.92);
         if let Some(f) = FeatureVec::from_image(&shifted_up, true) {
             fine_feats.push(f);
+        }
+        if is_ingame_topbar {
+            for (rx, ry, rw, rh) in [
+                (0.08, 0.14, 0.84, 0.84),
+                (0.04, 0.14, 0.92, 0.84),
+                (0.10, 0.10, 0.80, 0.86),
+                (0.08, 0.0, 0.84, 0.92),
+            ] {
+                let sub = crop_rect_rel(raw_crop, rx, ry, rw, rh);
+                if let Some(f) = FeatureVec::from_image(&sub, true) {
+                    fine_feats.push(f);
+                }
+            }
         }
         // Also test un-rectified crop in case user calibrated tightly without slant
         if slant_dir.abs() > 1e-3 {
@@ -576,9 +643,10 @@ impl PortraitMatcher {
             return MatchOutcome::Empty;
         }
 
-        // Reject empty rank-flag cards (e.g. bright flag "55" or "3"/"8"/"21" on flat dark bg)
-        // unless portrait matches a real hero with high confidence & clear margin (dark-bg heroes like PA/Clinkz).
-        if (looks_like_empty_card || (mean_l < 0.24 && std_l < 0.12))
+        // Reject empty rank-flag cards on the Draft screen (never active on in-game topbar where
+        // all 5 slots hold heroes and dark portraits like Bane/PA have low mean luminance).
+        if !is_ingame_topbar
+            && (looks_like_empty_card || (mean_l < 0.24 && std_l < 0.12))
             && !(best.score >= 0.60 && margin >= 0.12)
         {
             return MatchOutcome::Empty;

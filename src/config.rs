@@ -274,14 +274,15 @@ pub fn default_16x9_minimap_rect(on_right: bool) -> NormRect {
 
 /// Default 16:9 Dota 2 `7.42a` in-game top-bar hero portrait slots.
 /// Derived from Valve `dota_hud_top_bar.vcss_c` (`width:66px`, `margin:-4px` -> `step:62px`)
-/// and live-verified 10/10 (`0.908..1.000` ZNCC) on 16:9 4K Dota 2 `7.42a`.
+/// and pixel-verified on live 16:9 4K Dota 2 `7.42a` (`y=10..78px`, right below the 10px top
+/// player color strip and above the green HP bar).
 pub fn default_16x9_ingame_topbar_rois() -> ([NormRect; 5], [NormRect; 5]) {
-    let slot_w = 64.0 / 1920.0;
+    let slot_w = 62.0 / 1920.0;
     let slot_step = 62.0 / 1920.0;
-    let y = 0.0;
+    let y = 5.0 / 1080.0;
     let h = 34.0 / 1080.0;
-    let rad_start_x = 0.2810;
-    let dire_start_x = 0.5520;
+    let rad_start_x = 0.2850;
+    let dire_start_x = 0.5535;
 
     let mut rad = [NormRect::new(0.0, y, slot_w, h); 5];
     let mut dire = [NormRect::new(0.0, y, slot_w, h); 5];

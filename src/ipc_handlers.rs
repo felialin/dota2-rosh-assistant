@@ -657,7 +657,7 @@ pub(crate) fn handle_cal_ipc(
                 for i in 0..5 {
                     let cr =
                         capture::crop_norm(img, state.config.tactical.ingame_radiant_topbar[i]);
-                    let mr = matcher.match_slot(
+                    let mr = matcher.match_ingame_topbar_slot(
                         &cr,
                         state.config.inner_crop_ratio,
                         state.config.match_threshold,
@@ -671,7 +671,7 @@ pub(crate) fn handle_cal_ipc(
                     ingame_rad_res.push(format_match(&mr, &state.hero_db));
 
                     let cd = capture::crop_norm(img, state.config.tactical.ingame_dire_topbar[i]);
-                    let md = matcher.match_slot(
+                    let md = matcher.match_ingame_topbar_slot(
                         &cd,
                         state.config.inner_crop_ratio,
                         state.config.match_threshold,

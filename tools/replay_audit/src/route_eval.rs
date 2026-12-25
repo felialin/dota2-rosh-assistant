@@ -50,7 +50,7 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
     let replay_path = PathBuf::from(&args[0]);
     let geom_path = PathBuf::from(&args[1]);
     let hero_query = args[2].to_string_lossy().to_lowercase();
-    let replay: Value = serde_json::from_slice(&fs::read(&replay_path)?)?;
+    let replay: Value = serde_json::from_slice(&crate::read_replay_bytes(&replay_path)?)?;
     let geometry: Value = serde_json::from_slice(&fs::read(&geom_path)?)?;
     if !matches!(
         replay.get("schema_version").and_then(Value::as_u64),

@@ -13,7 +13,8 @@
 use crate::config::{AppConfig, Side, TARGET_DOTA_PATCH};
 use crate::storage;
 use crate::vpk::{self, VpkArchive};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1669,7 +1670,7 @@ fn extract_map_geometry_742a(
     }
 
     let lane_splines = build_lane_splines(&path_corners)?;
-    let mut zones = build_18_zones_from_742a_anchors(
+    let mut zones = build_29_zones_from_742a_anchors(
         &overview,
         &towers,
         &camps,
@@ -1694,6 +1695,15 @@ fn extract_map_geometry_742a(
         o.zone_id = nearest_zone_id(&zones, o.world_x, o.world_y);
     }
 
+    let grid_nav = build_grid_nav_742a(
+        &map_vpk,
+        &camps,
+        &objectives,
+        &towers,
+        &lane_splines,
+        &zones,
+    )?;
+
     Ok(MapGeometry742a {
         patch: TARGET_DOTA_PATCH.to_string(),
         schema_version: MAP_GEOMETRY_SCHEMA_VERSION,
@@ -1706,6 +1716,472 @@ fn extract_map_geometry_742a(
         lane_splines,
         zones,
         hero_move_speeds,
+        grid_nav: Some(grid_nav),
+    })
+}
+
+// ============================================================================
+// Native 7.42a GridNav (`maps/dota.gnv`) + TreeMap (`maps/dota.trm`) Extractor
+// ============================================================================
+// Binary schema verified directly against ValveResourceFormat (`GridNavFile.cs`,
+// magic `0xFADEBEAD`) and local 7.42a `maps/dota.vpk`.
+
+const DOTA_GNV_MAGIC: u32 = 0xFADE_BEAD;
+const GNV_FLAG_TRAVERSABLE: u8 = 0x01;
+const GNV_FLAG_BLOCKED: u8 = 0x02;
+const GNV_FLAG_HERO_BLOCKING: u8 = 0x04;
+
+#[derive(Debug, Clone)]
+struct RawGridNavFile {
+    edge_size: f32,
+    offset_x: f32,
+    offset_y: f32,
+    width: usize,
+    height: usize,
+    min_x: i32,
+    min_y: i32,
+    flags: Vec<u8>,
+}
+
+fn parse_dota_gnv(raw: &[u8]) -> Result<RawGridNavFile, String> {
+    if raw.len() < 32 {
+        return Err("maps/dota.gnv 文件过短".to_string());
+    }
+    let magic = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    if magic != DOTA_GNV_MAGIC {
+        return Err(format!(
+            "maps/dota.gnv magic 无效: 期望 0x{:08X}, 实际 0x{:08X}",
+            DOTA_GNV_MAGIC, magic
+        ));
+    }
+    let edge_size = f32::from_le_bytes(raw[4..8].try_into().unwrap());
+    let offset_x = f32::from_le_bytes(raw[8..12].try_into().unwrap());
+    let offset_y = f32::from_le_bytes(raw[12..16].try_into().unwrap());
+    let width = i32::from_le_bytes(raw[16..20].try_into().unwrap());
+    let height = i32::from_le_bytes(raw[20..24].try_into().unwrap());
+    let min_x = i32::from_le_bytes(raw[24..28].try_into().unwrap());
+    let min_y = i32::from_le_bytes(raw[28..32].try_into().unwrap());
+
+    if edge_size <= 0.0 || width <= 0 || height <= 0 || width > 2048 || height > 2048 {
+        return Err(format!(
+            "maps/dota.gnv 网格参数异常: edge={edge_size}, dim={width}x{height}"
+        ));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected = 32usize.saturating_add(w.saturating_mul(h));
+    if raw.len() < expected {
+        return Err(format!(
+            "maps/dota.gnv 数据截断: 期望至少 {expected} 字节, 实际 {}",
+            raw.len()
+        ));
+    }
+    Ok(RawGridNavFile {
+        edge_size,
+        offset_x,
+        offset_y,
+        width: w,
+        height: h,
+        min_x,
+        min_y,
+        flags: raw[32..32 + w * h].to_vec(),
+    })
+}
+
+/// Parses Valve Source 2 `maps/dota.trm` (`trmp` v1) static tree coordinate table.
+fn parse_dota_trm(raw: &[u8]) -> Result<Vec<[i32; 2]>, String> {
+    if raw.len() < 20 || &raw[0..4] != b"trmp" {
+        return Err("maps/dota.trm 文件头无效".to_string());
+    }
+    let header_size = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let layer_count = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+    let tree_count = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+    if header_size < 20 || header_size > raw.len() || layer_count > 64 || tree_count > 50_000 {
+        return Err(format!(
+            "maps/dota.trm 头部参数异常: hdr={header_size}, layers={layer_count}, trees={tree_count}"
+        ));
+    }
+    let mut pos = header_size;
+    for _ in 0..layer_count {
+        let Some(rel_nul) = raw[pos..].iter().position(|&b| b == 0) else {
+            return Err("maps/dota.trm 图层名称缺少终止符".to_string());
+        };
+        pos += rel_nul + 1;
+    }
+    let needed = pos.saturating_add(tree_count.saturating_mul(12));
+    if raw.len() < needed {
+        return Err(format!(
+            "maps/dota.trm 树木记录截断: 需要 {needed} 字节, 实际 {}",
+            raw.len()
+        ));
+    }
+    let mut trees = Vec::with_capacity(tree_count);
+    for i in 0..tree_count {
+        let off = pos + i * 12;
+        let tx = i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        let ty = i32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+        trees.push([tx, ty]);
+    }
+    Ok(trees)
+}
+
+fn build_grid_nav_742a(
+    map_vpk: &VpkArchive,
+    camps: &[NeutralCampAnchor],
+    objectives: &[ObjectiveAnchor],
+    towers: &[TowerAnchor],
+    lane_splines: &[Vec<[f32; 2]>; 3],
+    zones: &[TacticalZone],
+) -> Result<GridNavData742a, String> {
+    let gnv_entry = map_vpk
+        .find_entry("gnv", "maps", "dota")
+        .ok_or_else(|| "maps/dota.vpk 中缺少 maps/dota.gnv".to_string())?;
+    let gnv_raw = map_vpk.read_entry_bytes(gnv_entry)?;
+    let gnv = parse_dota_gnv(&gnv_raw)?;
+
+    let trees = match map_vpk.find_entry("trm", "maps", "dota") {
+        Some(trm_entry) => {
+            let trm_raw = map_vpk.read_entry_bytes(trm_entry)?;
+            parse_dota_trm(&trm_raw).unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+
+    build_grid_nav_from_parsed(&gnv, &trees, camps, objectives, towers, lane_splines, zones)
+}
+
+fn build_grid_nav_from_parsed(
+    gnv: &RawGridNavFile,
+    trees: &[[i32; 2]],
+    camps: &[NeutralCampAnchor],
+    objectives: &[ObjectiveAnchor],
+    towers: &[TowerAnchor],
+    lane_splines: &[Vec<[f32; 2]>; 3],
+    zones: &[TacticalZone],
+) -> Result<GridNavData742a, String> {
+    let w = gnv.width;
+    let h = gnv.height;
+    let total = w * h;
+    let edge = gnv.edge_size;
+    let ox = gnv.offset_x;
+    let oy = gnv.offset_y;
+    let mx = gnv.min_x;
+    let my = gnv.min_y;
+
+    let mut cells = vec![GRIDNAV_CELL_HARD_BLOCKED; total];
+    for (cell, &f) in cells.iter_mut().zip(gnv.flags.iter()) {
+        if (f & GNV_FLAG_TRAVERSABLE) != 0 && (f & (GNV_FLAG_BLOCKED | GNV_FLAG_HERO_BLOCKING)) == 0
+        {
+            *cell = GRIDNAV_CELL_WALKABLE;
+        } else if (f & (GNV_FLAG_BLOCKED | GNV_FLAG_HERO_BLOCKING)) != 0 {
+            *cell = GRIDNAV_CELL_HARD_BLOCKED;
+        } else {
+            *cell = GRIDNAV_CELL_CLIFF;
+        }
+    }
+
+    // Overlay 7.42a static tree collision footprints (128x128 = 2x2 cells centered at tree origin)
+    for &[tx, ty] in trees {
+        let txf = tx as f32;
+        let tyf = ty as f32;
+        let gx_f = (txf - ox) / edge - mx as f32;
+        let gy_f = (tyf - oy) / edge - my as f32;
+        let x0 = (gx_f.floor() as isize).clamp(0, (w - 1) as isize) as usize;
+        let x1 = (gx_f.ceil() as isize).clamp(0, (w - 1) as isize) as usize;
+        let y0 = (gy_f.floor() as isize).clamp(0, (h - 1) as isize) as usize;
+        let y1 = (gy_f.ceil() as isize).clamp(0, (h - 1) as isize) as usize;
+        for gy in y0..=y1 {
+            let wy = (gy as i32 + my) as f32 * edge + oy;
+            if (wy - tyf).abs() > edge * 0.65 {
+                continue;
+            }
+            for gx in x0..=x1 {
+                let wx = (gx as i32 + mx) as f32 * edge + ox;
+                if (wx - txf).abs() <= edge * 0.65 {
+                    let idx = gy * w + gx;
+                    if cells[idx] == GRIDNAV_CELL_WALKABLE {
+                        cells[idx] = GRIDNAV_CELL_TREE;
+                    }
+                }
+            }
+        }
+    }
+
+    let cell_to_world = |gx: usize, gy: usize| -> [f32; 2] {
+        [
+            (gx as i32 + mx) as f32 * edge + ox,
+            (gy as i32 + my) as f32 * edge + oy,
+        ]
+    };
+
+    let snap_walkable = |wx: f32, wy: f32| -> Option<(usize, usize)> {
+        let gx0 = ((wx - ox) / edge).round() as i32 - mx;
+        let gy0 = ((wy - oy) / edge).round() as i32 - my;
+        let mut best: Option<(i32, usize, usize)> = None;
+        for r in 0..=8i32 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dy.abs() != r {
+                        continue;
+                    }
+                    let gx = gx0 + dx;
+                    let gy = gy0 + dy;
+                    if gx >= 0 && gy >= 0 && (gx as usize) < w && (gy as usize) < h {
+                        let idx = (gy as usize) * w + (gx as usize);
+                        if cells[idx] == GRIDNAV_CELL_WALKABLE {
+                            let d2 = dx * dx + dy * dy;
+                            if best.map(|b| d2 < b.0).unwrap_or(true) {
+                                best = Some((d2, gx as usize, gy as usize));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, bx, by)) = best {
+                return Some((bx, by));
+            }
+        }
+        None
+    };
+
+    let mut anchors_world: Vec<[f32; 2]> = Vec::with_capacity(140);
+    let mut anchor_cells: Vec<usize> = Vec::with_capacity(140);
+    let mut push_anchor = |pt: [f32; 2], min_sep: f32| {
+        if anchors_world.len() >= 160 {
+            return;
+        }
+        let Some((gx, gy)) = snap_walkable(pt[0], pt[1]) else {
+            return;
+        };
+        let snapped = cell_to_world(gx, gy);
+        if min_sep > 0.0
+            && anchors_world.iter().any(|a| {
+                let dx = a[0] - snapped[0];
+                let dy = a[1] - snapped[1];
+                dx * dx + dy * dy < min_sep * min_sep
+            })
+        {
+            return;
+        }
+        let cidx = gy * w + gx;
+        if anchor_cells.contains(&cidx) {
+            return;
+        }
+        anchors_world.push(snapped);
+        anchor_cells.push(cidx);
+    };
+
+    // 1. Every neutral camp (never deduped away so camp queries hit an exact anchor)
+    for c in camps {
+        push_anchor([c.world_x, c.world_y], 0.0);
+    }
+    // 2. Every tactical objective (Twin Gates, Runes, Lotus, Wisdom, Outposts, Roshan, Tormentor)
+    for o in objectives {
+        push_anchor([o.world_x, o.world_y], 140.0);
+    }
+    // 3. Towers
+    for t in towers {
+        push_anchor([t.world_x, t.world_y], 220.0);
+    }
+    // 4. Evenly spaced samples along all 3 lane creep splines (~1250u step)
+    for spline in lane_splines {
+        let mut carry = 0.0f32;
+        for seg in spline.windows(2) {
+            let dx = seg[1][0] - seg[0][0];
+            let dy = seg[1][1] - seg[0][1];
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1.0 {
+                continue;
+            }
+            let mut s = carry;
+            while s <= len {
+                let t = s / len;
+                push_anchor([seg[0][0] + dx * t, seg[0][1] + dy * t], 520.0);
+                s += 1250.0;
+            }
+            carry = s - len;
+        }
+        if let Some(&last) = spline.last() {
+            push_anchor(last, 520.0);
+        }
+    }
+    // 5. All 29 tactical zone hubs
+    for z in zones {
+        push_anchor(z.center_world, 520.0);
+    }
+
+    let n = anchors_world.len();
+    let mut cell_zone = vec![0u8; total];
+    for gy in 0..h {
+        let wy = (gy as i32 + my) as f32 * edge + oy;
+        for gx in 0..w {
+            let idx = gy * w + gx;
+            if cells[idx] != GRIDNAV_CELL_HARD_BLOCKED {
+                let wx = (gx as i32 + mx) as f32 * edge + ox;
+                cell_zone[idx] = nearest_zone_id(zones, wx, wy).index() as u8;
+            }
+        }
+    }
+
+    let mut walk_dist_u16 = vec![u16::MAX; n * n];
+    let mut blink_dist_u16 = vec![u16::MAX; n * n];
+    let mut walk_corridor_zones = vec![0u32; n * n];
+
+    let orth_walk = (edge * 10.0).round() as u32;
+    let diag_walk = (edge * 14.142_136).round() as u32;
+    const DIRS: [(isize, isize, bool); 8] = [
+        (-1, 0, false),
+        (1, 0, false),
+        (0, -1, false),
+        (0, 1, false),
+        (-1, -1, true),
+        (1, -1, true),
+        (-1, 1, true),
+        (1, 1, true),
+    ];
+
+    let mut dist = vec![u32::MAX; total];
+    let mut parent = vec![u32::MAX; total];
+    let mut heap: BinaryHeap<(Reverse<u32>, u32)> = BinaryHeap::with_capacity(4096);
+
+    for s in 0..n {
+        let src = anchor_cells[s];
+
+        // --- Pass A: Exact 7.42a Walking Shortest Path (cliffs + trees blocked, no corner-cutting) ---
+        dist.fill(u32::MAX);
+        parent.fill(u32::MAX);
+        heap.clear();
+        dist[src] = 0;
+        heap.push((Reverse(0), src as u32));
+
+        while let Some((Reverse(d), u_u32)) = heap.pop() {
+            let u = u_u32 as usize;
+            if d > dist[u] {
+                continue;
+            }
+            let ux = (u % w) as isize;
+            let uy = (u / w) as isize;
+            for &(dx, dy, is_diag) in &DIRS {
+                let nx = ux + dx;
+                let ny = uy + dy;
+                if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                    continue;
+                }
+                let v = (ny as usize) * w + (nx as usize);
+                if cells[v] != GRIDNAV_CELL_WALKABLE {
+                    continue;
+                }
+                if is_diag {
+                    let c1 = (uy as usize) * w + (nx as usize);
+                    let c2 = (ny as usize) * w + (ux as usize);
+                    if cells[c1] != GRIDNAV_CELL_WALKABLE || cells[c2] != GRIDNAV_CELL_WALKABLE {
+                        continue;
+                    }
+                }
+                let step = if is_diag { diag_walk } else { orth_walk };
+                let nd = d.saturating_add(step);
+                if nd < dist[v] {
+                    dist[v] = nd;
+                    parent[v] = u as u32;
+                    heap.push((Reverse(nd), v as u32));
+                }
+            }
+        }
+
+        for t in 0..n {
+            let dst = anchor_cells[t];
+            let d_tenths = dist[dst];
+            if d_tenths < u32::MAX {
+                let world_u = ((d_tenths + 5) / 10).min((u16::MAX - 1) as u32) as u16;
+                walk_dist_u16[s * n + t] = world_u;
+                // Trace real walking shortest-path zone corridor bitmask
+                let mut mask = 0u32;
+                let mut cur = dst;
+                let mut guard = 0usize;
+                while cur != src && guard < 4096 {
+                    let zi = cell_zone[cur] as usize;
+                    if zi < TacticalZoneId::COUNT {
+                        mask |= 1u32 << zi;
+                    }
+                    let p = parent[cur];
+                    if p == u32::MAX {
+                        break;
+                    }
+                    cur = p as usize;
+                    guard += 1;
+                }
+                let src_zi = cell_zone[src] as usize;
+                if src_zi < TacticalZoneId::COUNT {
+                    mask |= 1u32 << src_zi;
+                }
+                walk_corridor_zones[s * n + t] = mask;
+            }
+        }
+
+        // --- Pass B: Terrain-Crossing / Blink Shortest Path (allows cliff/tree hops, blocks border void) ---
+        dist.fill(u32::MAX);
+        heap.clear();
+        dist[src] = 0;
+        heap.push((Reverse(0), src as u32));
+
+        while let Some((Reverse(d), u_u32)) = heap.pop() {
+            let u = u_u32 as usize;
+            if d > dist[u] {
+                continue;
+            }
+            let ux = (u % w) as isize;
+            let uy = (u / w) as isize;
+            for &(dx, dy, is_diag) in &DIRS {
+                let nx = ux + dx;
+                let ny = uy + dy;
+                if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                    continue;
+                }
+                let v = (ny as usize) * w + (nx as usize);
+                let mult = match cells[v] {
+                    GRIDNAV_CELL_WALKABLE => 10u32,
+                    GRIDNAV_CELL_TREE => 20u32,
+                    GRIDNAV_CELL_CLIFF => 23u32,
+                    _ => continue, // HardBlocked outer map border remains impassable
+                };
+                let base_step = if is_diag { diag_walk } else { orth_walk };
+                let step = (base_step * mult) / 10;
+                let nd = d.saturating_add(step);
+                if nd < dist[v] {
+                    dist[v] = nd;
+                    heap.push((Reverse(nd), v as u32));
+                }
+            }
+        }
+
+        for t in 0..n {
+            let dst = anchor_cells[t];
+            let d_tenths = dist[dst];
+            let walk_u = walk_dist_u16[s * n + t];
+            if d_tenths < u32::MAX {
+                let blink_u = ((d_tenths + 5) / 10).min((u16::MAX - 1) as u32) as u16;
+                blink_dist_u16[s * n + t] = blink_u.min(walk_u);
+            } else {
+                blink_dist_u16[s * n + t] = walk_u;
+            }
+        }
+    }
+
+    Ok(GridNavData742a {
+        patch: TARGET_DOTA_PATCH.to_string(),
+        edge_size: edge,
+        offset_x: ox,
+        offset_y: oy,
+        width: w as u32,
+        height: h as u32,
+        min_x: mx,
+        min_y: my,
+        tree_count: trees.len() as u32,
+        cells_2bit_b64: GridNavData742a::pack_cells_2bit(&cells),
+        anchors_world,
+        walk_dist_b64: GridNavData742a::pack_u16_le(&walk_dist_u16),
+        blink_dist_b64: GridNavData742a::pack_u16_le(&blink_dist_u16),
+        walk_corridor_zones_b64: GridNavData742a::pack_u32_le(&walk_corridor_zones),
     })
 }
 
@@ -1871,9 +2347,10 @@ fn dist2d(a: [f32; 2], b: [f32; 2]) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Derives all 18 tactical zone centers, radii, and adjacency edges purely from the extracted
-/// 7.42a towers, camps, objectives, fountains, and lane splines (zero hardcoded legacy coords).
-fn build_18_zones_from_742a_anchors(
+/// Derives all 29 fine-grained tactical micro-zone centers, radii, and symmetric adjacency edges
+/// purely from extracted 7.42a towers, camps, objectives, fountains, and lane splines
+/// (zero hardcoded legacy coordinates).
+fn build_29_zones_from_742a_anchors(
     overview: &MapOverviewBounds,
     towers: &[TowerAnchor],
     camps: &[NeutralCampAnchor],
@@ -1892,27 +2369,50 @@ fn build_18_zones_from_742a_anchors(
     let mid_of =
         |a: [f32; 2], b: [f32; 2]| -> [f32; 2] { [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5] };
 
-    // Core references must come from actual 7.42a map entities. A default coordinate here
-    // would make every downstream position estimate look valid while being shifted on-map.
+    // Core references must come from actual 7.42a map entities.
     let rad_base = radiant_fountain.ok_or_else(|| "7.42a 地图缺少天辉泉水实体".to_string())?;
     let dire_base = dire_fountain.ok_or_else(|| "7.42a 地图缺少夜魇泉水实体".to_string())?;
     let rad_mid_t1 = find_tower(Side::Radiant, 1, 1)?;
+    let rad_mid_t2 = find_tower(Side::Radiant, 1, 2)?;
     let dire_mid_t1 = find_tower(Side::Dire, 1, 1)?;
+    let dire_mid_t2 = find_tower(Side::Dire, 1, 2)?;
     let rad_bot_t1 = find_tower(Side::Radiant, 2, 1)?;
-    let _rad_bot_t2 = find_tower(Side::Radiant, 2, 2)?;
+    let rad_bot_t2 = find_tower(Side::Radiant, 2, 2)?;
     let rad_top_t1 = find_tower(Side::Radiant, 0, 1)?;
     let rad_top_t2 = find_tower(Side::Radiant, 0, 2)?;
     let dire_top_t1 = find_tower(Side::Dire, 0, 1)?;
-    let _dire_top_t2 = find_tower(Side::Dire, 0, 2)?;
+    let dire_top_t2 = find_tower(Side::Dire, 0, 2)?;
     let dire_bot_t1 = find_tower(Side::Dire, 2, 1)?;
     let dire_bot_t2 = find_tower(Side::Dire, 2, 2)?;
 
     let mid_river = mid_of(rad_mid_t1, dire_mid_t1);
+    let rad_mid_lane = mid_of(rad_mid_t1, rad_mid_t2);
+    let dire_mid_lane = mid_of(dire_mid_t1, dire_mid_t2);
 
-    // Objective anchors (Roshan pits, Tormentors, Twin Gates, Power Runes)
+    // Objective anchors (Roshan pits, Power/Bounty Runes, Wisdom Shrines, Outposts, Tormentors, Twin Gates)
     let rosh_pts: Vec<[f32; 2]> = objectives
         .iter()
         .filter(|o| o.kind == "roshan_pit")
+        .map(|o| [o.world_x, o.world_y])
+        .collect();
+    let power_rune_pts: Vec<[f32; 2]> = objectives
+        .iter()
+        .filter(|o| o.kind == "power_rune")
+        .map(|o| [o.world_x, o.world_y])
+        .collect();
+    let bounty_pts: Vec<[f32; 2]> = objectives
+        .iter()
+        .filter(|o| o.kind == "bounty_rune")
+        .map(|o| [o.world_x, o.world_y])
+        .collect();
+    let wisdom_pts: Vec<[f32; 2]> = objectives
+        .iter()
+        .filter(|o| o.kind == "wisdom_shrine")
+        .map(|o| [o.world_x, o.world_y])
+        .collect();
+    let outpost_pts: Vec<[f32; 2]> = objectives
+        .iter()
+        .filter(|o| o.kind == "outpost")
         .map(|o| [o.world_x, o.world_y])
         .collect();
     let gate_pts: Vec<[f32; 2]> = objectives
@@ -1925,8 +2425,12 @@ fn build_18_zones_from_742a_anchors(
         .filter(|o| o.kind == "tormentor")
         .map(|o| [o.world_x, o.world_y])
         .collect();
-    // In 7.42a, Roshan pits sit in the upper-mid and lower-mid river, Twin Gates sit on the
-    // extreme north/south outer edges, and Tormentors/Lotus Pools occupy top-left & bottom-right corners.
+    let lotus_pts: Vec<[f32; 2]> = objectives
+        .iter()
+        .filter(|o| o.kind == "lotus_pool")
+        .map(|o| [o.world_x, o.world_y])
+        .collect();
+
     let top_rosh = rosh_pts
         .iter()
         .copied()
@@ -1938,11 +2442,50 @@ fn build_18_zones_from_742a_anchors(
         .find(|p| p[0] >= p[1])
         .ok_or_else(|| "7.42a 地图缺少下肉山坑实体".to_string())?;
 
-    let lotus_pts: Vec<[f32; 2]> = objectives
+    let top_power_rune = power_rune_pts
         .iter()
-        .filter(|o| o.kind == "lotus_pool")
-        .map(|o| [o.world_x, o.world_y])
-        .collect();
+        .copied()
+        .find(|p| p[1] > 0.0)
+        .ok_or_else(|| "7.42a 地图缺少上符点实体".to_string())?;
+    let bot_power_rune = power_rune_pts
+        .iter()
+        .copied()
+        .find(|p| p[1] < 0.0)
+        .ok_or_else(|| "7.42a 地图缺少下符点实体".to_string())?;
+
+    let rad_bounty = bounty_pts
+        .iter()
+        .copied()
+        .find(|p| p[1] < 0.0)
+        .ok_or_else(|| "7.42a 地图缺少天辉赏金符实体".to_string())?;
+    let dire_bounty = bounty_pts
+        .iter()
+        .copied()
+        .find(|p| p[1] > 0.0)
+        .ok_or_else(|| "7.42a 地图缺少夜魇赏金符实体".to_string())?;
+
+    let rad_wisdom = wisdom_pts
+        .iter()
+        .copied()
+        .find(|p| p[0] < 0.0)
+        .ok_or_else(|| "7.42a 地图缺少天辉智慧神龛实体".to_string())?;
+    let dire_wisdom = wisdom_pts
+        .iter()
+        .copied()
+        .find(|p| p[0] > 0.0)
+        .ok_or_else(|| "7.42a 地图缺少夜魇智慧神龛实体".to_string())?;
+
+    let north_gate = gate_pts
+        .iter()
+        .copied()
+        .find(|p| p[1] > 0.0)
+        .ok_or_else(|| "7.42a 地图缺少北侧 Twin Gate 实体".to_string())?;
+    let south_gate = gate_pts
+        .iter()
+        .copied()
+        .find(|p| p[1] < 0.0)
+        .ok_or_else(|| "7.42a 地图缺少南侧 Twin Gate 实体".to_string())?;
+
     let top_left_corner: Vec<[f32; 2]> = torm_pts
         .iter()
         .chain(lotus_pts.iter())
@@ -1955,34 +2498,35 @@ fn build_18_zones_from_742a_anchors(
         .copied()
         .filter(|p| p[0] > 0.0 && p[1] < 0.0)
         .collect();
-
     let dire_torm = avg_pts(&top_left_corner)
         .ok_or_else(|| "7.42a 地图缺少西北魔方 / 莲花池实体".to_string())?;
     let rad_torm = avg_pts(&bot_right_corner)
         .ok_or_else(|| "7.42a 地图缺少东南魔方 / 莲花池实体".to_string())?;
 
-    let top_river_rosh = top_rosh;
-    let bot_river_rosh = bot_rosh;
-
-    // Ancient camps cluster naturally into Radiant Triangle (west-mid) and Dire Triangle (east-mid)
-    let rad_ancients: Vec<[f32; 2]> = camps
+    // Ancient camps + Triangle Outposts anchor Radiant & Dire Triangles
+    let mut rad_tri_pts: Vec<[f32; 2]> = camps
         .iter()
         .filter(|c| c.base_tier == CampTier::Ancient && c.world_x < 0.0 && c.world_y < 1500.0)
         .map(|c| [c.world_x, c.world_y])
         .collect();
-    let dire_ancients: Vec<[f32; 2]> = camps
+    if let Some(&op) = outpost_pts.iter().find(|p| p[0] < 0.0) {
+        rad_tri_pts.push(op);
+    }
+    let mut dire_tri_pts: Vec<[f32; 2]> = camps
         .iter()
         .filter(|c| c.base_tier == CampTier::Ancient && c.world_x > 0.0 && c.world_y > -1500.0)
         .map(|c| [c.world_x, c.world_y])
         .collect();
-
+    if let Some(&op) = outpost_pts.iter().find(|p| p[0] > 0.0) {
+        dire_tri_pts.push(op);
+    }
     let rad_triangle =
-        avg_pts(&rad_ancients).ok_or_else(|| "7.42a 地图缺少天辉远古营地实体".to_string())?;
+        avg_pts(&rad_tri_pts).ok_or_else(|| "7.42a 地图缺少天辉远古营地实体".to_string())?;
     let dire_triangle =
-        avg_pts(&dire_ancients).ok_or_else(|| "7.42a 地图缺少夜魇远古营地实体".to_string())?;
+        avg_pts(&dire_tri_pts).ok_or_else(|| "7.42a 地图缺少夜魇远古营地实体".to_string())?;
 
-    // Main jungle centroids from Radiant/Dire Home camps between mid & safelane
-    let rad_main_pts: Vec<[f32; 2]> = camps
+    // Split Main Jungle into Inner (base-side) and Front (bounty-rune-side) micro-zones
+    let rad_main_all: Vec<[f32; 2]> = camps
         .iter()
         .filter(|c| {
             matches!(c.origin, CampOrigin::RadiantHome)
@@ -1992,7 +2536,19 @@ fn build_18_zones_from_742a_anchors(
         })
         .map(|c| [c.world_x, c.world_y])
         .collect();
-    let dire_main_pts: Vec<[f32; 2]> = camps
+    let rad_inner_pts: Vec<[f32; 2]> = rad_main_all
+        .iter()
+        .copied()
+        .filter(|p| p[0] < rad_bounty[0] - 800.0)
+        .collect();
+    let mut rad_front_pts: Vec<[f32; 2]> = rad_main_all
+        .iter()
+        .copied()
+        .filter(|p| p[0] >= rad_bounty[0] - 800.0)
+        .collect();
+    rad_front_pts.push(rad_bounty);
+
+    let dire_main_all: Vec<[f32; 2]> = camps
         .iter()
         .filter(|c| {
             matches!(c.origin, CampOrigin::DireHome)
@@ -2002,26 +2558,76 @@ fn build_18_zones_from_742a_anchors(
         })
         .map(|c| [c.world_x, c.world_y])
         .collect();
+    let dire_inner_pts: Vec<[f32; 2]> = dire_main_all
+        .iter()
+        .copied()
+        .filter(|p| p[0] > dire_bounty[0] + 800.0)
+        .collect();
+    let mut dire_front_pts: Vec<[f32; 2]> = dire_main_all
+        .iter()
+        .copied()
+        .filter(|p| p[0] <= dire_bounty[0] + 800.0)
+        .collect();
+    dire_front_pts.push(dire_bounty);
 
     let rad_main_jungle =
-        avg_pts(&rad_main_pts).ok_or_else(|| "7.42a 地图缺少天辉主野区营地实体".to_string())?;
+        avg_pts(&rad_inner_pts).ok_or_else(|| "7.42a 地图缺少天辉内野区营地实体".to_string())?;
+    let rad_main_front =
+        avg_pts(&rad_front_pts).ok_or_else(|| "7.42a 地图缺少天辉前野区营地实体".to_string())?;
     let dire_main_jungle =
-        avg_pts(&dire_main_pts).ok_or_else(|| "7.42a 地图缺少夜魇主野区营地实体".to_string())?;
+        avg_pts(&dire_inner_pts).ok_or_else(|| "7.42a 地图缺少夜魇内野区营地实体".to_string())?;
+    let dire_main_front =
+        avg_pts(&dire_front_pts).ok_or_else(|| "7.42a 地图缺少夜魇前野区营地实体".to_string())?;
 
-    let north_gate = gate_pts
+    // Safe-lane back jungle pockets behind Radiant Bot T2 & Dire Top T2
+    let mut rad_safe_back_pts: Vec<[f32; 2]> = camps
         .iter()
-        .copied()
-        .find(|p| p[1] > 0.0)
-        .ok_or_else(|| "7.42a 地图缺少北侧 Twin Gate 实体".to_string())?;
-    let south_gate = gate_pts
+        .filter(|c| {
+            matches!(c.origin, CampOrigin::RadiantHome)
+                && c.world_y < rad_bot_t2[1] - 400.0
+                && c.world_x < south_gate[0] - 1000.0
+        })
+        .map(|c| [c.world_x, c.world_y])
+        .collect();
+    rad_safe_back_pts.push(rad_bot_t2);
+    let mut dire_safe_back_pts: Vec<[f32; 2]> = camps
         .iter()
-        .copied()
-        .find(|p| p[1] < 0.0)
-        .ok_or_else(|| "7.42a 地图缺少南侧 Twin Gate 实体".to_string())?;
+        .filter(|c| {
+            matches!(c.origin, CampOrigin::DireHome)
+                && c.world_y > dire_top_t2[1] + 400.0
+                && c.world_x > north_gate[0] + 1000.0
+        })
+        .map(|c| [c.world_x, c.world_y])
+        .collect();
+    dire_safe_back_pts.push(dire_top_t2);
+    let rad_safe_back =
+        avg_pts(&rad_safe_back_pts).ok_or_else(|| "7.42a 地图缺少天辉下后野实体".to_string())?;
+    let dire_safe_back =
+        avg_pts(&dire_safe_back_pts).ok_or_else(|| "7.42a 地图缺少夜魇上后野实体".to_string())?;
+
     let rad_safe_outer = mid_of(south_gate, rad_bot_t1);
     let dire_safe_outer = mid_of(north_gate, dire_top_t1);
-    let rad_off_outer = mid_of(rad_top_t1, rad_top_t2);
-    let dire_off_outer = mid_of(dire_bot_t1, dire_bot_t2);
+
+    // Offlane corridor (T1-T2) vs far outer Wisdom-Shrine edge camps
+    let rad_off_lane = mid_of(rad_top_t1, rad_top_t2);
+    let dire_off_lane = mid_of(dire_bot_t1, dire_bot_t2);
+
+    let mut rad_off_outer_pts: Vec<[f32; 2]> = camps
+        .iter()
+        .filter(|c| matches!(c.origin, CampOrigin::RadiantHome) && c.world_x < rad_top_t2[0] - 800.0)
+        .map(|c| [c.world_x, c.world_y])
+        .collect();
+    rad_off_outer_pts.push(rad_wisdom);
+    let mut dire_off_outer_pts: Vec<[f32; 2]> = camps
+        .iter()
+        .filter(|c| matches!(c.origin, CampOrigin::DireHome) && c.world_x > dire_bot_t2[0] + 800.0)
+        .map(|c| [c.world_x, c.world_y])
+        .collect();
+    dire_off_outer_pts.push(dire_wisdom);
+    let rad_off_outer =
+        avg_pts(&rad_off_outer_pts).ok_or_else(|| "7.42a 地图缺少天辉西外野实体".to_string())?;
+    let dire_off_outer =
+        avg_pts(&dire_off_outer_pts).ok_or_else(|| "7.42a 地图缺少夜魇东外野实体".to_string())?;
 
     let top_lane_mid = lane_splines[0]
         .get(lane_splines[0].len() / 2)
@@ -2032,186 +2638,289 @@ fn build_18_zones_from_742a_anchors(
         .copied()
         .ok_or_else(|| "7.42a 下路 path_corner spline 缺少中心采样点".to_string())?;
 
-    // Upper-west flooded stream cluster (7.41+/7.42a amphibian camps)
+    // Upper-west & lower-east flooded stream clusters (7.41+/7.42a amphibian camps)
     let upper_flooded_pts: Vec<[f32; 2]> = camps
         .iter()
         .filter(|c| matches!(c.origin, CampOrigin::Flooded { .. }) && c.world_y > 0.0)
         .map(|c| [c.world_x, c.world_y])
         .collect();
+    let lower_flooded_pts: Vec<[f32; 2]> = camps
+        .iter()
+        .filter(|c| matches!(c.origin, CampOrigin::Flooded { .. }) && c.world_y < 0.0)
+        .map(|c| [c.world_x, c.world_y])
+        .collect();
     let river_flooded_mid =
-        avg_pts(&upper_flooded_pts).ok_or_else(|| "7.42a 地图缺少上游两栖营地实体".to_string())?;
+        avg_pts(&upper_flooded_pts).ok_or_else(|| "7.42a 地图缺少上河两栖营地实体".to_string())?;
+    let river_flooded_bot =
+        avg_pts(&lower_flooded_pts).ok_or_else(|| "7.42a 地图缺少下河两栖营地实体".to_string())?;
 
     let centers: [(TacticalZoneId, [f32; 2], f32, Option<Side>); TacticalZoneId::COUNT] = [
-        (TacticalZoneId::RadiantBase, rad_base, 2400.0, None),
+        (TacticalZoneId::RadiantBase, rad_base, 2100.0, None),
+        (TacticalZoneId::RadiantMidLane, rad_mid_lane, 1450.0, None),
         (
             TacticalZoneId::RadiantMainJungle,
             rad_main_jungle,
-            2100.0,
+            1550.0,
             None,
         ),
-        (TacticalZoneId::RadiantTriangle, rad_triangle, 1900.0, None),
+        (
+            TacticalZoneId::RadiantMainFront,
+            rad_main_front,
+            1550.0,
+            None,
+        ),
+        (TacticalZoneId::RadiantSafeBack, rad_safe_back, 1550.0, None),
         (
             TacticalZoneId::RadiantSafeOuter,
             rad_safe_outer,
-            2000.0,
+            1600.0,
             Some(Side::Radiant),
         ),
-        (TacticalZoneId::RadiantOffOuter, rad_off_outer, 1950.0, None),
-        (TacticalZoneId::RadiantTormentor, rad_torm, 1650.0, None),
-        (TacticalZoneId::DireBase, dire_base, 2400.0, None),
+        (TacticalZoneId::RadiantTriangle, rad_triangle, 1550.0, None),
+        (TacticalZoneId::RadiantOffLane, rad_off_lane, 1450.0, None),
+        (TacticalZoneId::RadiantOffOuter, rad_off_outer, 1550.0, None),
+        (TacticalZoneId::RadiantTormentor, rad_torm, 1500.0, None),
+        (TacticalZoneId::DireBase, dire_base, 2100.0, None),
+        (TacticalZoneId::DireMidLane, dire_mid_lane, 1450.0, None),
         (
             TacticalZoneId::DireMainJungle,
             dire_main_jungle,
-            2100.0,
+            1550.0,
             None,
         ),
-        (TacticalZoneId::DireTriangle, dire_triangle, 1900.0, None),
+        (TacticalZoneId::DireMainFront, dire_main_front, 1550.0, None),
+        (TacticalZoneId::DireSafeBack, dire_safe_back, 1550.0, None),
         (
             TacticalZoneId::DireSafeOuter,
             dire_safe_outer,
-            2000.0,
+            1600.0,
             Some(Side::Dire),
         ),
-        (TacticalZoneId::DireOffOuter, dire_off_outer, 1950.0, None),
-        (TacticalZoneId::DireTormentor, dire_torm, 1650.0, None),
-        (TacticalZoneId::TopRiverRoshan, top_river_rosh, 1900.0, None),
-        (TacticalZoneId::MidRiver, mid_river, 1850.0, None),
-        (TacticalZoneId::BotRiverRoshan, bot_river_rosh, 1900.0, None),
-        (TacticalZoneId::TopLaneMidpoint, top_lane_mid, 1800.0, None),
-        (TacticalZoneId::BotLaneMidpoint, bot_lane_mid, 1800.0, None),
+        (TacticalZoneId::DireTriangle, dire_triangle, 1550.0, None),
+        (TacticalZoneId::DireOffLane, dire_off_lane, 1450.0, None),
+        (TacticalZoneId::DireOffOuter, dire_off_outer, 1550.0, None),
+        (TacticalZoneId::DireTormentor, dire_torm, 1500.0, None),
+        (TacticalZoneId::TopRiverRoshan, top_rosh, 1450.0, None),
+        (TacticalZoneId::TopPowerRune, top_power_rune, 1350.0, None),
+        (TacticalZoneId::MidRiver, mid_river, 1350.0, None),
+        (TacticalZoneId::BotPowerRune, bot_power_rune, 1350.0, None),
+        (TacticalZoneId::BotRiverRoshan, bot_rosh, 1450.0, None),
+        (TacticalZoneId::TopLaneMidpoint, top_lane_mid, 1550.0, None),
+        (TacticalZoneId::BotLaneMidpoint, bot_lane_mid, 1550.0, None),
         (
             TacticalZoneId::RiverFloodedMid,
             river_flooded_mid,
-            1750.0,
+            1450.0,
+            None,
+        ),
+        (
+            TacticalZoneId::RiverFloodedBot,
+            river_flooded_bot,
+            1450.0,
             None,
         ),
     ];
 
-    // Strategic adjacency topology (symmetric walking corridors + Twin Gate 3.0s cross-map edge)
+    // Symmetric 29-zone walking corridors (+ Twin Gate 3.0s cross-map teleport edge)
     const WALK_PAIRS: &[(TacticalZoneId, TacticalZoneId)] = &[
-        (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantTriangle),
+        // Radiant internal & river entrances
+        (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantMidLane),
         (
             TacticalZoneId::RadiantBase,
             TacticalZoneId::RadiantMainJungle,
         ),
+        (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantSafeBack),
+        (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantTriangle),
+        (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantOffLane),
         (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantOffOuter),
         (
-            TacticalZoneId::RadiantBase,
-            TacticalZoneId::RadiantSafeOuter,
+            TacticalZoneId::RadiantMidLane,
+            TacticalZoneId::RadiantMainJungle,
         ),
         (
-            TacticalZoneId::RadiantBase,
-            TacticalZoneId::RadiantTormentor,
-        ),
-        (
+            TacticalZoneId::RadiantMidLane,
             TacticalZoneId::RadiantTriangle,
-            TacticalZoneId::RadiantOffOuter,
         ),
-        (TacticalZoneId::RadiantTriangle, TacticalZoneId::MidRiver),
+        (TacticalZoneId::RadiantMidLane, TacticalZoneId::TopPowerRune),
+        (TacticalZoneId::RadiantMidLane, TacticalZoneId::MidRiver),
+        (TacticalZoneId::RadiantMidLane, TacticalZoneId::BotPowerRune),
         (
-            TacticalZoneId::RadiantTriangle,
-            TacticalZoneId::TopLaneMidpoint,
-        ),
-        (
-            TacticalZoneId::RadiantTriangle,
-            TacticalZoneId::RiverFloodedMid,
+            TacticalZoneId::RadiantMainJungle,
+            TacticalZoneId::RadiantMainFront,
         ),
         (
             TacticalZoneId::RadiantMainJungle,
-            TacticalZoneId::RadiantSafeOuter,
-        ),
-        (TacticalZoneId::RadiantMainJungle, TacticalZoneId::MidRiver),
-        (
-            TacticalZoneId::RadiantMainJungle,
-            TacticalZoneId::BotLaneMidpoint,
+            TacticalZoneId::RadiantSafeBack,
         ),
         (
             TacticalZoneId::RadiantMainJungle,
-            TacticalZoneId::RiverFloodedMid,
+            TacticalZoneId::BotPowerRune,
         ),
         (
-            TacticalZoneId::RadiantSafeOuter,
-            TacticalZoneId::BotLaneMidpoint,
+            TacticalZoneId::RadiantMainFront,
+            TacticalZoneId::RadiantSafeBack,
         ),
         (
+            TacticalZoneId::RadiantMainFront,
             TacticalZoneId::RadiantSafeOuter,
+        ),
+        (
+            TacticalZoneId::RadiantMainFront,
+            TacticalZoneId::BotPowerRune,
+        ),
+        (
+            TacticalZoneId::RadiantMainFront,
             TacticalZoneId::BotRiverRoshan,
         ),
         (
+            TacticalZoneId::RadiantMainFront,
+            TacticalZoneId::RiverFloodedBot,
+        ),
+        (
+            TacticalZoneId::RadiantSafeBack,
+            TacticalZoneId::RadiantSafeOuter,
+        ),
+        (
+            TacticalZoneId::RadiantSafeOuter,
+            TacticalZoneId::BotLaneMidpoint,
+        ),
+        (
+            TacticalZoneId::RadiantSafeOuter,
+            TacticalZoneId::RiverFloodedBot,
+        ),
+        (
             TacticalZoneId::RadiantSafeOuter,
             TacticalZoneId::RadiantTormentor,
         ),
         (
-            TacticalZoneId::RadiantOffOuter,
-            TacticalZoneId::TopLaneMidpoint,
+            TacticalZoneId::RadiantTriangle,
+            TacticalZoneId::RadiantOffLane,
         ),
         (
-            TacticalZoneId::RadiantOffOuter,
+            TacticalZoneId::RadiantTriangle,
+            TacticalZoneId::TopPowerRune,
+        ),
+        (
+            TacticalZoneId::RadiantTriangle,
             TacticalZoneId::TopRiverRoshan,
         ),
         (
+            TacticalZoneId::RadiantOffLane,
             TacticalZoneId::RadiantOffOuter,
-            TacticalZoneId::RadiantTormentor,
         ),
-        (TacticalZoneId::DireBase, TacticalZoneId::DireTriangle),
-        (TacticalZoneId::DireBase, TacticalZoneId::DireMainJungle),
-        (TacticalZoneId::DireBase, TacticalZoneId::DireSafeOuter),
-        (TacticalZoneId::DireBase, TacticalZoneId::DireOffOuter),
-        (TacticalZoneId::DireBase, TacticalZoneId::DireTormentor),
-        (TacticalZoneId::DireTriangle, TacticalZoneId::DireOffOuter),
-        (TacticalZoneId::DireTriangle, TacticalZoneId::MidRiver),
         (
-            TacticalZoneId::DireTriangle,
+            TacticalZoneId::RadiantOffLane,
+            TacticalZoneId::TopRiverRoshan,
+        ),
+        (
+            TacticalZoneId::RadiantOffLane,
+            TacticalZoneId::RiverFloodedMid,
+        ),
+        (
+            TacticalZoneId::RadiantOffLane,
+            TacticalZoneId::TopLaneMidpoint,
+        ),
+        (
+            TacticalZoneId::RadiantOffLane,
+            TacticalZoneId::DireTormentor,
+        ),
+        (
+            TacticalZoneId::RadiantOffOuter,
+            TacticalZoneId::DireTormentor,
+        ),
+        (
+            TacticalZoneId::RadiantTormentor,
             TacticalZoneId::BotLaneMidpoint,
         ),
         (
-            TacticalZoneId::DireTriangle,
-            TacticalZoneId::RiverFloodedMid,
+            TacticalZoneId::RadiantTormentor,
+            TacticalZoneId::DireOffLane,
         ),
+        (
+            TacticalZoneId::RadiantTormentor,
+            TacticalZoneId::DireOffOuter,
+        ),
+        // Dire internal & river entrances (exact mirror)
+        (TacticalZoneId::DireBase, TacticalZoneId::DireMidLane),
+        (TacticalZoneId::DireBase, TacticalZoneId::DireMainJungle),
+        (TacticalZoneId::DireBase, TacticalZoneId::DireSafeBack),
+        (TacticalZoneId::DireBase, TacticalZoneId::DireTriangle),
+        (TacticalZoneId::DireBase, TacticalZoneId::DireOffLane),
+        (TacticalZoneId::DireBase, TacticalZoneId::DireOffOuter),
+        (TacticalZoneId::DireMidLane, TacticalZoneId::DireMainJungle),
+        (TacticalZoneId::DireMidLane, TacticalZoneId::DireTriangle),
+        (TacticalZoneId::DireMidLane, TacticalZoneId::TopPowerRune),
+        (TacticalZoneId::DireMidLane, TacticalZoneId::MidRiver),
+        (TacticalZoneId::DireMidLane, TacticalZoneId::BotPowerRune),
         (
             TacticalZoneId::DireMainJungle,
-            TacticalZoneId::DireSafeOuter,
+            TacticalZoneId::DireMainFront,
         ),
-        (TacticalZoneId::DireMainJungle, TacticalZoneId::MidRiver),
+        (TacticalZoneId::DireMainJungle, TacticalZoneId::DireSafeBack),
+        (TacticalZoneId::DireMainJungle, TacticalZoneId::TopPowerRune),
+        (TacticalZoneId::DireMainFront, TacticalZoneId::DireSafeBack),
+        (TacticalZoneId::DireMainFront, TacticalZoneId::DireSafeOuter),
+        (TacticalZoneId::DireMainFront, TacticalZoneId::TopPowerRune),
         (
-            TacticalZoneId::DireMainJungle,
-            TacticalZoneId::TopLaneMidpoint,
-        ),
-        (
-            TacticalZoneId::DireMainJungle,
-            TacticalZoneId::RiverFloodedMid,
-        ),
-        (
-            TacticalZoneId::DireSafeOuter,
-            TacticalZoneId::TopLaneMidpoint,
-        ),
-        (
-            TacticalZoneId::DireSafeOuter,
+            TacticalZoneId::DireMainFront,
             TacticalZoneId::TopRiverRoshan,
+        ),
+        (
+            TacticalZoneId::DireMainFront,
+            TacticalZoneId::RiverFloodedMid,
+        ),
+        (TacticalZoneId::DireSafeBack, TacticalZoneId::DireSafeOuter),
+        (
+            TacticalZoneId::DireSafeOuter,
+            TacticalZoneId::TopLaneMidpoint,
+        ),
+        (
+            TacticalZoneId::DireSafeOuter,
+            TacticalZoneId::RiverFloodedMid,
         ),
         (TacticalZoneId::DireSafeOuter, TacticalZoneId::DireTormentor),
+        (TacticalZoneId::DireTriangle, TacticalZoneId::DireOffLane),
+        (TacticalZoneId::DireTriangle, TacticalZoneId::BotPowerRune),
+        (TacticalZoneId::DireTriangle, TacticalZoneId::BotRiverRoshan),
+        (TacticalZoneId::DireOffLane, TacticalZoneId::DireOffOuter),
+        (TacticalZoneId::DireOffLane, TacticalZoneId::BotRiverRoshan),
+        (TacticalZoneId::DireOffLane, TacticalZoneId::RiverFloodedBot),
+        (TacticalZoneId::DireOffLane, TacticalZoneId::BotLaneMidpoint),
+        (TacticalZoneId::DireTormentor, TacticalZoneId::TopLaneMidpoint),
+        // Neutral river & flooded stream spine
         (
-            TacticalZoneId::DireOffOuter,
-            TacticalZoneId::BotLaneMidpoint,
+            TacticalZoneId::TopRiverRoshan,
+            TacticalZoneId::TopPowerRune,
         ),
-        (TacticalZoneId::DireOffOuter, TacticalZoneId::BotRiverRoshan),
-        (TacticalZoneId::DireOffOuter, TacticalZoneId::DireTormentor),
+        (
+            TacticalZoneId::TopRiverRoshan,
+            TacticalZoneId::RiverFloodedMid,
+        ),
         (
             TacticalZoneId::TopRiverRoshan,
             TacticalZoneId::TopLaneMidpoint,
+        ),
+        (TacticalZoneId::TopPowerRune, TacticalZoneId::MidRiver),
+        (TacticalZoneId::MidRiver, TacticalZoneId::BotPowerRune),
+        (
+            TacticalZoneId::BotPowerRune,
+            TacticalZoneId::BotRiverRoshan,
+        ),
+        (
+            TacticalZoneId::BotRiverRoshan,
+            TacticalZoneId::RiverFloodedBot,
         ),
         (
             TacticalZoneId::BotRiverRoshan,
             TacticalZoneId::BotLaneMidpoint,
         ),
-        (TacticalZoneId::MidRiver, TacticalZoneId::RiverFloodedMid),
         (
-            TacticalZoneId::TopLaneMidpoint,
             TacticalZoneId::RiverFloodedMid,
+            TacticalZoneId::TopLaneMidpoint,
         ),
         (
+            TacticalZoneId::RiverFloodedBot,
             TacticalZoneId::BotLaneMidpoint,
-            TacticalZoneId::RiverFloodedMid,
         ),
     ];
 
@@ -2457,5 +3166,143 @@ dota
             .get("npc_dota_neutral_odobenus_frostmage")
             .expect("odobenus");
         assert!((odo.xp - 62.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parses_source2_gnv_and_trm_and_computes_real_detour_apsp() {
+        // Synthetic 16x16 grid with a central cliff+tree barrier having a gap at y=14
+        let w = 16usize;
+        let h = 16usize;
+        let mut gnv_bytes = Vec::with_capacity(32 + w * h);
+        gnv_bytes.extend_from_slice(&DOTA_GNV_MAGIC.to_le_bytes());
+        gnv_bytes.extend_from_slice(&64.0f32.to_le_bytes());
+        gnv_bytes.extend_from_slice(&32.0f32.to_le_bytes());
+        gnv_bytes.extend_from_slice(&32.0f32.to_le_bytes());
+        gnv_bytes.extend_from_slice(&(w as i32).to_le_bytes());
+        gnv_bytes.extend_from_slice(&(h as i32).to_le_bytes());
+        gnv_bytes.extend_from_slice(&0i32.to_le_bytes());
+        gnv_bytes.extend_from_slice(&0i32.to_le_bytes());
+        for y in 0..h {
+            for x in 0..w {
+                let flag = if x == 8 && y < 13 {
+                    0x10u8 // WardBlocking cliff wall
+                } else {
+                    GNV_FLAG_TRAVERSABLE
+                };
+                gnv_bytes.push(flag);
+            }
+        }
+        let parsed_gnv = parse_dota_gnv(&gnv_bytes).expect("parse synthetic gnv");
+        assert_eq!(parsed_gnv.width, 16);
+        assert_eq!(parsed_gnv.height, 16);
+
+        // Build synthetic trmp v1 file with 1 tree at (x=512, y=832) -> blocks y=12..13 at x=7..8
+        let mut trm_bytes = Vec::new();
+        trm_bytes.extend_from_slice(b"trmp");
+        trm_bytes.extend_from_slice(&1u32.to_le_bytes());
+        trm_bytes.extend_from_slice(&20u32.to_le_bytes());
+        trm_bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 layer
+        trm_bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 tree
+        trm_bytes.push(0u8); // empty layer string ""
+        trm_bytes.extend_from_slice(&512i32.to_le_bytes());
+        trm_bytes.extend_from_slice(&832i32.to_le_bytes());
+        trm_bytes.extend_from_slice(&0u32.to_le_bytes());
+        let parsed_trees = parse_dota_trm(&trm_bytes).expect("parse synthetic trm");
+        assert_eq!(parsed_trees, vec![[512, 832]]);
+
+        let zones: Vec<TacticalZone> = TacticalZoneId::ALL
+            .iter()
+            .map(|&id| TacticalZone {
+                id,
+                zh_name: id.zh_name().to_string(),
+                owner_side: id.owner_side(),
+                center_world: [512.0, 512.0],
+                center_uv: [0.5, 0.5],
+                radius_world: 1000.0,
+                tower_names: Vec::new(),
+                camp_indices: Vec::new(),
+                is_dead_lane_for: None,
+                edges: Vec::new(),
+            })
+            .collect();
+        let camps = vec![
+            NeutralCampAnchor {
+                entity_name: "camp_left".to_string(),
+                world_x: 3.0 * 64.0 + 32.0,
+                world_y: 2.0 * 64.0 + 32.0,
+                uv: [0.2, 0.2],
+                base_tier: CampTier::Large,
+                origin: CampOrigin::RadiantHome,
+                zone_id: TacticalZoneId::RadiantMainJungle,
+                base_expected_gold: 90.0,
+                base_expected_xp: 120.0,
+                avg_creep_count: 3.0,
+                pull_second: 54,
+            },
+            NeutralCampAnchor {
+                entity_name: "camp_right".to_string(),
+                world_x: 12.0 * 64.0 + 32.0,
+                world_y: 2.0 * 64.0 + 32.0,
+                uv: [0.8, 0.2],
+                base_tier: CampTier::Ancient,
+                origin: CampOrigin::Ancient,
+                zone_id: TacticalZoneId::RadiantTriangle,
+                base_expected_gold: 160.0,
+                base_expected_xp: 220.0,
+                avg_creep_count: 3.0,
+                pull_second: 53,
+            },
+        ];
+        let gn = build_grid_nav_from_parsed(
+            &parsed_gnv,
+            &parsed_trees,
+            &camps,
+            &[],
+            &[],
+            &[Vec::new(), Vec::new(), Vec::new()],
+            &zones,
+        )
+        .expect("build synthetic gridnav");
+        let n = gn.anchors_world.len();
+        let walk = GridNavData742a::unpack_u16_le(&gn.walk_dist_b64, n * n).unwrap();
+        let blink = GridNavData742a::unpack_u16_le(&gn.blink_dist_b64, n * n).unwrap();
+        let w_01 = walk[1] as f32;
+        let b_01 = blink[1] as f32;
+        let euclid = 9.0 * 64.0;
+        assert!(
+            w_01 > euclid * 2.0,
+            "walking must detour around cliff+tree barrier: walk={w_01}, euclid={euclid}"
+        );
+        assert!(
+            b_01 < w_01 * 0.65,
+            "blink/terrain-crossing must hop cliff much faster than walking: blink={b_01}, walk={w_01}"
+        );
+    }
+
+    #[test]
+    fn local_742a_vpk_extracts_real_gridnav_if_installed() {
+        let Some(dota_dir) = vpk::find_dota_dir() else {
+            return;
+        };
+        let geom = load_or_extract_map_geometry_from_dir(&dota_dir, true)
+            .expect("extract real 7.42a map geometry with GridNav");
+        let gn = geom
+            .grid_nav
+            .as_ref()
+            .expect("7.42a MapGeometry742a must populate real GridNavData742a");
+        assert_eq!(gn.patch, TARGET_DOTA_PATCH);
+        assert!(gn.width >= 256 && gn.height >= 256);
+        assert!(gn.tree_count >= 1500, "expected >=1500 trees from maps/dota.trm");
+        assert!(gn.anchors_world.len() >= geom.camps.len());
+        let n = gn.anchors_world.len();
+        let walk = GridNavData742a::unpack_u16_le(&gn.walk_dist_b64, n * n).unwrap();
+        let reachable_camps = (1..geom.camps.len())
+            .filter(|&j| walk[j] < u16::MAX)
+            .count();
+        assert_eq!(
+            reachable_camps,
+            geom.camps.len() - 1,
+            "all 7.42a neutral camps must be mutually reachable on GridNav"
+        );
     }
 }

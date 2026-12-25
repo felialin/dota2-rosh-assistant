@@ -513,6 +513,7 @@ mod tests {
             lane_splines: [Vec::new(), Vec::new(), Vec::new()],
             zones,
             hero_move_speeds: HashMap::new(),
+            grid_nav: None,
         }
     }
 

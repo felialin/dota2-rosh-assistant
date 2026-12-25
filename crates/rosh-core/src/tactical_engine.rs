@@ -6,9 +6,15 @@ use crate::enemy_items::{
     ConsumableDeltaAlert, EnemyItemStore, InspectPromptReason, ItemIntelStatus, KeyItemCategory,
     KeyItemSpec,
 };
-use crate::fog_model::{EnemyFogQuery, FogFeatureContext, FogGbdtModel};
+use crate::fog_model::{
+    estimate_enemy_move_speed, extract_zone_danger_features, side_outpost_world, EnemyFogQuery,
+    EnemyTrajectoryMemory, FogFeatureContext, FogGbdtModel, ZONE_DANGER_FEATURE_DIM,
+};
+use crate::lane_forecast::LaneSplineSampler;
 use crate::hero_farm_profile::HeroFarmProfile;
 use crate::map_data::{lane_wave_expected_gold_742a, MapGeometry742a, TacticalZoneId};
+use crate::threat_tracker::PersistentThreatTracker;
+pub use crate::threat_tracker::{ThreatTrack, ThreatTrackKind};
 use crate::types::{
     HeroNameResolver, LiveMapClockState, Position, SelfLiveHeroState, Side, SpectatorGroundTruth,
     TacticalHudMode, TARGET_DOTA_PATCH,
@@ -16,6 +22,22 @@ use crate::types::{
 use crate::vision::{MinimapFrameResult, TrackedEnemyMotion};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+
+/// Continuous-time exponential smoothing factor `alpha = 1 - exp(-dt / tau)`.
+#[inline]
+fn exp_alpha(dt: f32, tau: f32) -> f32 {
+    if tau <= 1e-4 {
+        1.0
+    } else {
+        (1.0 - (-dt.max(0.0) / tau).exp()).clamp(0.0, 1.0)
+    }
+}
+
+/// Smooth logistic sigmoid in `(0, 1)` used to eliminate step discontinuities.
+#[inline]
+fn smooth_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
 
 const EMBEDDED_PRIORS_JSON: &str = include_str!("../../../assets/tactical_priors_7.42a.json");
 
@@ -138,13 +160,43 @@ impl TacticalPriorsCatalog {
 // Decision Outputs & Frontend Overlay Snapshot Payload
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Single-source-of-truth tactical zone risk thresholds shared across `TacticalEngine`,
+/// `FarmRoutePlanner`, and `TacticalOverlayWindow` so red danger rings and farming routes
+/// never contradict each other on the minimap.
+pub const ZONE_RISK_CAUTION_MIN: f32 = 0.38;
+pub const ZONE_RISK_DANGER_MIN: f32 = 0.56;
+pub const ZONE_RISK_CRITICAL_MIN: f32 = 0.72;
+/// Minimum `danger_score` for drawing even a soft amber caution indicator on the minimap.
+pub const OVERLAY_CAUTION_DISPLAY_MIN: f32 = 0.42;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskLevel {
+    #[default]
     Safe,
     Caution,
     Danger,
     Critical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneThreatSource {
+    #[default]
+    None,
+    Visible,
+    Adjacent,
+    FogAmbush,
+    SmokeFog,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HuntCounterGankZone {
+    pub zone_id: TacticalZoneId,
+    pub anchor_uv: [f32; 2],
+    pub risk_level: RiskLevel,
+    pub expected_backup: f32,
+    pub label_short: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +223,20 @@ pub struct ZoneDecisionState {
     pub has_ally_tower: bool,
     pub has_ally_vision: bool,
     pub reason_short: String,
+    #[serde(default)]
+    pub threat_source: ZoneThreatSource,
+    /// Dynamic threat centroid UV (shifted toward actual sightings / choke directions).
+    #[serde(default)]
+    pub anchor_uv: Option<[f32; 2]>,
+    /// Concise 2-4 char minimap tag distinguishing fog ambush vs smoke vs visible fight.
+    #[serde(default)]
+    pub map_tag_short: String,
+    /// Entry-corridor vision barrier `[0..1]` from likely enemy approaches (0 during smoke).
+    #[serde(default)]
+    pub barrier_vision: f32,
+    /// Nearby allied heroes/cores offering counter-initiation buffer in/around this zone.
+    #[serde(default)]
+    pub ally_backup_count: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +323,27 @@ pub struct TacticalSnapshotPayload {
     /// along lane splines (rendered on minimap in Farm mode and fed into route planning).
     #[serde(default)]
     pub simulated_enemy_waves: Vec<crate::lane_forecast::SimulatedEnemyWave>,
+    /// Egocentric immediate danger level for the local player's current position & escape state.
+    #[serde(default)]
+    pub self_danger_level: RiskLevel,
+    #[serde(default)]
+    pub self_danger_score: f32,
+    /// True when the local player is currently in high immediate danger / smoke ambush and should
+    /// fall back toward `evacuation_safe_zones`.
+    #[serde(default)]
+    pub evacuating: bool,
+    /// Reachable nearby safe pockets highlighted on the minimap during evacuation / smoke alerts.
+    #[serde(default)]
+    pub evacuation_safe_zones: Vec<TacticalZoneId>,
+    /// Quantized `[0..255]` continuous 32x32 overview-UV threat risk field (empty when map is safe).
+    #[serde(default)]
+    pub risk_field_32: Vec<u8>,
+    /// Persistent, One-Euro-filtered fog/smoke threat tracks (decoupled from visible enemies).
+    #[serde(default)]
+    pub threat_tracks: Vec<ThreatTrack>,
+    /// Counter-gank / enemy backup warning zones around top Hunt targets (rendered in Hunt mode).
+    #[serde(default)]
+    pub hunt_counter_gank_zones: Vec<HuntCounterGankZone>,
 }
 
 // ============================================================================
@@ -280,6 +367,14 @@ struct EnemyDiffusionSlot {
     seeded_mid_match_prior: bool,
     was_alive: bool,
     just_respawned: bool,
+    trajectory: EnemyTrajectoryMemory,
+    /// Last Stage-1 calibrated logits when running `CalibratedGbdt` (for Stage-2 joint refinement).
+    stage1_logits: Option<[f32; TacticalZoneId::COUNT]>,
+    /// Pre-sighting fog marginal preserved across low-confidence single-frame CV blips so
+    /// stateless `CalibratedGbdt` blends soft observations instead of 100% collapsing on frame T+1.
+    soft_prior_probs: Option<[f32; TacticalZoneId::COUNT]>,
+    /// Cumulative Bayesian credibility weight `[0.0..=1.0]` of the most recent sighting streak.
+    soft_obs_weight: f32,
 }
 
 impl EnemyDiffusionSlot {
@@ -487,6 +582,7 @@ pub fn compute_reachability_gates(
     north_gate: [f32; 2],
     south_gate: [f32; 2],
     alive_enemy_tower_worlds: &[[f32; 2]],
+    enemy_outpost_world: Option<[f32; 2]>,
     bot_creep_worlds: &[[f32; 2]],
     ally_base: TacticalZoneId,
 ) -> [f32; TacticalZoneId::COUNT] {
@@ -565,6 +661,15 @@ pub fn compute_reachability_gates(
                 }
             }
         }
+        // 3b) Permanent 7.42a enemy Triangle Outpost TP (6.0s channel + walk to zone edge)
+        if missing_secs >= 5.0 {
+            if let Some(op) = enemy_outpost_world {
+                let t_op = 6.0 + walk_secs_pt_to_zone_edge(op, z, max_speed);
+                if t_op < t_min {
+                    t_min = t_op;
+                }
+            }
+        }
 
         // 5) Global Teleport heroes (Nature's Prophet, Spectre, Dawnbreaker, Underlord, Io)
         if matches!(global_reach, Some(GlobalReachKind::GlobalTeleport))
@@ -617,20 +722,12 @@ fn initial_intent_on_sighting(
 ) -> [f32; INTENT_COUNT] {
     let mut p = role_base_intent_prior(pos, farm_vs_gank_bias);
     let is_enemy_jungle = zone.owner_side() == Some(enemy_side)
-        && matches!(
-            zone,
-            TacticalZoneId::RadiantMainJungle
-                | TacticalZoneId::RadiantTriangle
-                | TacticalZoneId::DireMainJungle
-                | TacticalZoneId::DireTriangle
-        );
-    let is_river = matches!(
-        zone,
-        TacticalZoneId::TopRiverRoshan
-            | TacticalZoneId::MidRiver
-            | TacticalZoneId::BotRiverRoshan
-            | TacticalZoneId::RiverFloodedMid
-    );
+        && (zone.is_main_jungle()
+            || matches!(
+                zone,
+                TacticalZoneId::RadiantTriangle | TacticalZoneId::DireTriangle
+            ));
+    let is_river = zone.is_contested_river() || zone.is_flooded_river();
     if is_enemy_jungle {
         p[INTENT_FARM] *= 1.45;
     } else if zone.owner_side() == Some(enemy_side.opposite()) {
@@ -693,6 +790,8 @@ pub struct TacticalEngine {
     enemies: Vec<EnemyDiffusionSlot>,
     zone_dist_secs: [[f32; TacticalZoneId::COUNT]; TacticalZoneId::COUNT],
     zone_walk_dist_units: [[f32; TacticalZoneId::COUNT]; TacticalZoneId::COUNT],
+    lane_samplers: [LaneSplineSampler; 3],
+    enemy_outpost_world: Option<[f32; 2]>,
     north_gate_world: [f32; 2],
     south_gate_world: [f32; 2],
     last_tick_clock: Option<i32>,
@@ -702,6 +801,33 @@ pub struct TacticalEngine {
     has_smoothed: bool,
     prev_safe_zones: Vec<TacticalZoneId>,
     prev_danger_zones: Vec<TacticalZoneId>,
+    prev_evac_zones: Vec<TacticalZoneId>,
+    /// Debounced global smoke risk state (stops 1-frame CV occlusion from flashing the map red).
+    active_smoke_risk: RiskLevel,
+    smoke_elevated_secs: f32,
+    smoke_clear_secs: f32,
+    /// Per-zone active dwell timer & locked short label for jitter-free danger rings.
+    danger_hold_secs: [f32; TacticalZoneId::COUNT],
+    danger_locked_tag: [Option<String>; TacticalZoneId::COUNT],
+    /// Schmitt-trigger state machine for egocentric `evacuating` alarm.
+    evac_active: bool,
+    evac_enter_secs: f32,
+    evac_exit_secs: f32,
+    /// Per-zone dwell timer for stable evacuation safe-pocket suggestions.
+    evac_zone_hold_secs: [f32; TacticalZoneId::COUNT],
+    /// EMA-smoothed dynamic threat anchor UVs per zone (P2 smooth tracking).
+    smoothed_anchor_uv: [Option<[f32; 2]>; TacticalZoneId::COUNT],
+    /// Temporally low-pass-filtered continuous 32x32 risk field (`[0.0..=1.0]`, visible + fog).
+    smoothed_risk_field_32: [f32; 32 * 32],
+    has_risk_field_smoothed: bool,
+    /// Temporally low-pass-filtered fog-only 32x32 risk field driving persistent `ThreatTrack`s.
+    smoothed_fog_risk_field_32: [f32; 32 * 32],
+    has_fog_risk_field_smoothed: bool,
+    /// Persistent Hungarian + One-Euro threat tracker for jitter-free fog/smoke dashed rings.
+    threat_tracker: PersistentThreatTracker,
+    /// Exact canonical 14-dim zone danger features from the latest `evaluate_tick` (also used by
+    /// offline `rosh-replay-audit export-zone-danger` for bit-for-bit zero train-serve skew).
+    last_zone_danger_features: [[f32; ZONE_DANGER_FEATURE_DIM]; TacticalZoneId::COUNT],
     /// Per-hero previous Hunt primary zone for `+0.12` probability hysteresis (stops 1s ping-pong).
     prev_hunt_zones: HashMap<u32, TacticalZoneId>,
     /// Previous top Hunt target hero IDs for `+0.18` ranking retention stability.
@@ -783,6 +909,10 @@ impl TacticalEngine {
                     seeded_mid_match_prior: false,
                     was_alive: true,
                     just_respawned: false,
+                    trajectory: EnemyTrajectoryMemory::default(),
+                    stage1_logits: None,
+                    soft_prior_probs: None,
+                    soft_obs_weight: 1.0,
                 }
             })
             .collect();
@@ -808,6 +938,12 @@ impl TacticalEngine {
             enemies,
             zone_dist_secs: build_zone_shortest_time_matrix(geom),
             zone_walk_dist_units: build_zone_walk_only_distance_matrix(geom),
+            lane_samplers: [
+                LaneSplineSampler::from_points(&geom.lane_splines[0]),
+                LaneSplineSampler::from_points(&geom.lane_splines[1]),
+                LaneSplineSampler::from_points(&geom.lane_splines[2]),
+            ],
+            enemy_outpost_world: side_outpost_world(geom, ally_side.opposite()),
             north_gate_world,
             south_gate_world,
             last_tick_clock: None,
@@ -816,6 +952,23 @@ impl TacticalEngine {
             has_smoothed: false,
             prev_safe_zones: Vec::new(),
             prev_danger_zones: Vec::new(),
+            prev_evac_zones: Vec::new(),
+            active_smoke_risk: RiskLevel::Safe,
+            smoke_elevated_secs: 0.0,
+            smoke_clear_secs: 0.0,
+            danger_hold_secs: [0.0; TacticalZoneId::COUNT],
+            danger_locked_tag: std::array::from_fn(|_| None),
+            evac_active: false,
+            evac_enter_secs: 0.0,
+            evac_exit_secs: 0.0,
+            evac_zone_hold_secs: [0.0; TacticalZoneId::COUNT],
+            smoothed_anchor_uv: [None; TacticalZoneId::COUNT],
+            smoothed_risk_field_32: [0.0; 32 * 32],
+            has_risk_field_smoothed: false,
+            smoothed_fog_risk_field_32: [0.0; 32 * 32],
+            has_fog_risk_field_smoothed: false,
+            threat_tracker: PersistentThreatTracker::new(),
+            last_zone_danger_features: [[0.0; ZONE_DANGER_FEATURE_DIM]; TacticalZoneId::COUNT],
             prev_hunt_zones: HashMap::new(),
             prev_hunt_order: Vec::new(),
             smoothed_hunt_scores: HashMap::new(),
@@ -828,6 +981,14 @@ impl TacticalEngine {
             .iter()
             .find(|e| e.hero_id == hero_id)
             .map(|e| &e.zone_probs)
+    }
+
+    /// Returns the exact canonical 14-dim zone danger features computed during the latest tick
+    /// (enables 100% zero-skew offline training export directly from `TacticalEngine`).
+    pub fn last_zone_danger_features(
+        &self,
+    ) -> &[[f32; ZONE_DANGER_FEATURE_DIM]; TacticalZoneId::COUNT] {
+        &self.last_zone_danger_features
     }
 
     #[cfg(test)]
@@ -853,12 +1014,45 @@ impl TacticalEngine {
         mode: TacticalHudMode,
         click_through: bool,
     ) -> TacticalSnapshotPayload {
+        self.evaluate_tick_with_dt(
+            geom,
+            map_clock,
+            self_hero,
+            minimap_frame,
+            tracked_enemies,
+            item_store,
+            hero_db,
+            mode,
+            click_through,
+            None,
+        )
+    }
+
+    /// Advances the spatiotemporal model with an optional sub-second wall-clock `dt_override_secs`
+    /// so high-frequency live `force_emit` updates use exact continuous-time exponential decay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_tick_with_dt(
+        &mut self,
+        geom: &MapGeometry742a,
+        map_clock: &LiveMapClockState,
+        self_hero: &SelfLiveHeroState,
+        minimap_frame: &MinimapFrameResult,
+        tracked_enemies: &HashMap<u32, TrackedEnemyMotion>,
+        item_store: &EnemyItemStore,
+        hero_db: &dyn HeroNameResolver,
+        mode: TacticalHudMode,
+        click_through: bool,
+        dt_override_secs: Option<f32>,
+    ) -> TacticalSnapshotPayload {
         let clock = map_clock.clock_time;
-        let dt = self
-            .last_tick_clock
-            .map(|prev| (clock - prev).max(0) as f32)
-            .unwrap_or(1.0)
-            .clamp(0.25, 4.0);
+        let dt = match dt_override_secs {
+            Some(d) => d.clamp(0.01, 4.0),
+            None => self
+                .last_tick_clock
+                .map(|prev| (clock - prev).max(0) as f32)
+                .unwrap_or(1.0)
+                .clamp(0.05, 4.0),
+        };
         self.last_tick_clock = Some(clock);
 
         let enemy_side = self.ally_side.opposite();
@@ -870,6 +1064,7 @@ impl TacticalEngine {
         // Precompute zone-level tower alive masks (combine GSI friendly buildings + minimap outer towers)
         let mut ally_tower_in_zone = [false; TacticalZoneId::COUNT];
         let mut enemy_tower_in_zone = [false; TacticalZoneId::COUNT];
+        let mut alive_ally_tower_uvs: Vec<[f32; 2]> = Vec::with_capacity(11);
         let mut alive_enemy_tower_worlds: Vec<[f32; 2]> = Vec::with_capacity(14);
         alive_enemy_tower_worlds.push(geom.zones[enemy_base.index()].center_world);
         for t in &geom.towers {
@@ -887,6 +1082,7 @@ impl TacticalEngine {
             if alive {
                 if t.side == self.ally_side {
                     ally_tower_in_zone[t.zone_id.index()] = true;
+                    alive_ally_tower_uvs.push(t.uv);
                 } else {
                     enemy_tower_in_zone[t.zone_id.index()] = true;
                     alive_enemy_tower_worlds.push([t.world_x, t.world_y]);
@@ -922,10 +1118,18 @@ impl TacticalEngine {
             alive_total += 1;
             if let Some(m) = tm {
                 if m.visible_now {
-                    alive_visible_count += 1;
-                    if let Some(vz) = m.last_seen_zone {
-                        vis_count_in_zone[vz.index()] =
-                            vis_count_in_zone[vz.index()].saturating_add(1);
+                    // Only credible sightings (high confidence, multi-frame streak, or replay/legacy
+                    // ground truth with `observation_confidence == 0.0`) clear `unaccounted_enemies`
+                    // so a single low-confidence CV blip never cancels active smoke/fog warnings.
+                    let credible_vis = m.observation_confidence <= 0.0
+                        || m.observation_confidence >= 0.65
+                        || m.visible_streak_frames >= 2;
+                    if credible_vis {
+                        alive_visible_count += 1;
+                        if let Some(vz) = m.last_seen_zone {
+                            vis_count_in_zone[vz.index()] =
+                                vis_count_in_zone[vz.index()].saturating_add(1);
+                        }
                     }
                 }
             }
@@ -941,14 +1145,61 @@ impl TacticalEngine {
         let effective_accounted = (alive_visible_count + crowded_extra_total).min(alive_total);
         let unaccounted_enemies = alive_total.saturating_sub(effective_accounted);
 
-        // 1. Smoke / Group-up Global Alert Detector (respects crowded teamfight accounting)
-        let (smoke_risk, global_alerts) = self.detect_smoke_and_alerts(
-            clock,
-            tracked_enemies,
-            item_store,
-            hero_db,
-            unaccounted_enemies,
-        );
+        // 1. Smoke / Group-up Global Alert Detector with temporal debounce (prevents 1-frame
+        // minimap CV occlusion from flashing the entire map red while reacting immediately to
+        // confirmed consumable smoke deltas or initial startup state).
+        let (raw_smoke_risk, mut global_alerts, confirmed_smoke_delta) = self
+            .detect_smoke_and_alerts(
+                clock,
+                tracked_enemies,
+                item_store,
+                hero_db,
+                unaccounted_enemies,
+            );
+        let risk_ord = |r: RiskLevel| -> u8 {
+            match r {
+                RiskLevel::Safe => 0,
+                RiskLevel::Caution => 1,
+                RiskLevel::Danger => 2,
+                RiskLevel::Critical => 3,
+            }
+        };
+        let smoke_risk = if !self.has_smoothed || confirmed_smoke_delta {
+            self.active_smoke_risk = raw_smoke_risk;
+            self.smoke_elevated_secs = 0.0;
+            self.smoke_clear_secs = 0.0;
+            raw_smoke_risk
+        } else if unaccounted_enemies == 0 && risk_ord(raw_smoke_risk) == 0 {
+            // All alive enemies cleanly accounted for -> clear immediately.
+            self.active_smoke_risk = RiskLevel::Safe;
+            self.smoke_elevated_secs = 0.0;
+            self.smoke_clear_secs = 0.0;
+            RiskLevel::Safe
+        } else if risk_ord(raw_smoke_risk) > risk_ord(self.active_smoke_risk) {
+            self.smoke_clear_secs = 0.0;
+            self.smoke_elevated_secs += dt;
+            if self.smoke_elevated_secs >= 2.0 {
+                self.active_smoke_risk = raw_smoke_risk;
+                self.smoke_elevated_secs = 0.0;
+            }
+            self.active_smoke_risk
+        } else if risk_ord(raw_smoke_risk) < risk_ord(self.active_smoke_risk) {
+            self.smoke_elevated_secs = 0.0;
+            self.smoke_clear_secs += dt;
+            if self.smoke_clear_secs >= 3.0 {
+                self.active_smoke_risk = raw_smoke_risk;
+                self.smoke_clear_secs = 0.0;
+            }
+            self.active_smoke_risk
+        } else {
+            self.smoke_elevated_secs = 0.0;
+            self.smoke_clear_secs = 0.0;
+            self.active_smoke_risk
+        };
+        // Suppress transient fog-smoke banner while missing-headcount debounce is still warming up.
+        if risk_ord(smoke_risk) < risk_ord(RiskLevel::Danger) {
+            global_alerts.retain(|a| a.id != "fog_smoke_group");
+        }
 
         // 2. Build player-observable 3-intent context (exposed ally 1/2/3 cores + visible enemy
         // core shadow anchors + enemy farm attractiveness; strictly zero fog-of-war leakage!)
@@ -968,62 +1219,36 @@ impl TacticalEngine {
             smoke_risk,
         );
 
-        // Build canonical 32-dim goal-driven spatiotemporal feature context (exact train-serve parity)
-        let ally_base = match self.ally_side {
-            Side::Radiant => TacticalZoneId::RadiantBase,
-            Side::Dire => TacticalZoneId::DireBase,
-        };
-        let mut lane_wave_pressure = [0.0f32; TacticalZoneId::COUNT];
-        for cf in &minimap_frame.creep_fronts {
-            if let Some(cz) = cf.zone_id {
-                let base_p = if cf.is_clashing { 1.15 } else { 0.70 };
-                let side_mult = if cz.owner_side() == Some(enemy_side) {
-                    1.35
-                } else if cz.owner_side().is_none() {
-                    1.0
-                } else {
-                    0.75
-                };
-                lane_wave_pressure[cz.index()] += base_p * side_mult;
-                for e in &geom.zones[cz.index()].edges {
-                    if !e.via_twin_gate {
-                        lane_wave_pressure[e.to.index()] += 0.30 * base_p;
-                    }
-                }
-            }
+        // Build canonical 68-dim goal-driven spatiotemporal feature context (exact train-serve parity)
+        let enemy_roster_pairs: Vec<(u32, Position)> = self
+            .enemies
+            .iter()
+            .map(|e| (e.hero_id, e.assigned_pos))
+            .collect();
+        let mut extra_ally_cores = Vec::with_capacity(1);
+        if self_hero.alive && self_hero.has_pos {
+            let low_hp = self_hero.health_percent > 0 && self_hero.health_percent < 55;
+            extra_ally_cores.push(([self_hero.xpos, self_hero.ypos], low_hp));
         }
-        let mut adj_ally_core_exposure = [0.0f32; TacticalZoneId::COUNT];
-        for z in &geom.zones {
-            let zi = z.id.index();
-            let mut best = intent_ctx.ally_core_exposure[zi];
-            for e in &z.edges {
-                if !e.via_twin_gate {
-                    best = best.max(intent_ctx.ally_core_exposure[e.to.index()]);
-                }
-            }
-            adj_ally_core_exposure[zi] = best;
-        }
-        let fog_ctx = FogFeatureContext {
-            clock,
-            daytime: map_clock.daytime,
-            ally_side: self.ally_side,
-            enemy_side,
-            ally_base,
-            enemy_base,
-            roshan_alive: map_clock.roshan_state == "alive" || map_clock.roshan_state.is_empty(),
-            missing_enemies: intent_ctx.missing_enemies,
-            ally_tower_in_zone,
-            enemy_tower_in_zone,
-            farm_zone_attr: intent_ctx.farm_zone_attr,
-            lane_wave_pressure,
-            ally_core_exposure: intent_ctx.ally_core_exposure,
-            adj_ally_core_exposure,
-            shadow_anchor: intent_ctx.shadow_anchor,
-            zone_walk_dist_units: self.zone_walk_dist_units,
-        };
+        let (fog_ctx, _) = FogFeatureContext::build(
+            geom,
+            &self.zone_walk_dist_units,
+            &self.lane_samplers,
+            self.ally_side,
+            map_clock,
+            minimap_frame,
+            tracked_enemies,
+            &enemy_roster_pairs,
+            &extra_ally_cores,
+        );
 
         // 3. Advance goal-driven calibrated spatiotemporal model (or legacy 54-state HMM baseline)
         for idx in 0..self.enemies.len() {
+            let hid = self.enemies[idx].hero_id;
+            self.enemies[idx]
+                .trajectory
+                .update(dt, tracked_enemies.get(&hid));
+            self.enemies[idx].stage1_logits = None;
             self.step_single_enemy(
                 idx,
                 dt,
@@ -1034,6 +1259,96 @@ impl TacticalEngine {
                 &intent_ctx,
                 &fog_ctx,
             );
+        }
+
+        // 3b. Optional Stage-2 multi-enemy joint convergence refinement (GBDT backend only)
+        if self.backend == FogPredictorBackend::CalibratedGbdt {
+            if let Some(model) = self.fog_model.as_ref().filter(|m| m.has_stage2()) {
+                let n_e = self.enemies.len();
+                let mut s1_probs = vec![[0.0f32; TacticalZoneId::COUNT]; n_e];
+                let mut is_missing = vec![false; n_e];
+                for i in 0..n_e {
+                    s1_probs[i] = self.enemies[i].zone_probs;
+                    is_missing[i] = self.enemies[i].stage1_logits.is_some();
+                }
+                for i in 0..n_e {
+                    let Some(l1) = self.enemies[i].stage1_logits else {
+                        continue;
+                    };
+                    let mut other_sum = [0.0f32; TacticalZoneId::COUNT];
+                    let mut other_pm = [0.0f32; TacticalZoneId::COUNT];
+                    let mut other_carry = [0.0f32; TacticalZoneId::COUNT];
+                    for j in 0..n_e {
+                        if j == i || !is_missing[j] {
+                            continue;
+                        }
+                        let j_is_carry = self.enemies[j].assigned_pos == Position::Safe;
+                        for zi in 0..TacticalZoneId::COUNT {
+                            let pj = s1_probs[j][zi];
+                            other_sum[zi] += pj;
+                            if j_is_carry {
+                                other_carry[zi] += pj;
+                            } else {
+                                other_pm[zi] += pj;
+                            }
+                        }
+                    }
+                    let hid = self.enemies[i].hero_id;
+                    let m = tracked_enemies.get(&hid);
+                    let q = EnemyFogQuery {
+                        hero_id: hid,
+                        assigned_pos: self.enemies[i].assigned_pos,
+                        farm_vs_gank_bias: self.enemies[i].profile.farm_vs_gank_bias,
+                        base_move_speed: self.enemies[i].base_move_speed,
+                        eff_move_speed: estimate_enemy_move_speed(
+                            self.enemies[i].base_move_speed,
+                            clock,
+                        ),
+                        global_reach: self.enemies[i].profile.global_reach,
+                        missing_secs: m.map(|x| x.missing_secs).unwrap_or(5.0),
+                        just_respawned: self.enemies[i].just_respawned,
+                        last_seen_zone: m.and_then(|x| x.last_seen_zone),
+                        last_seen_world: m.and_then(|x| x.last_seen_world),
+                        exit_heading: None,
+                        prev_seen_zone: None,
+                        prev_seen_world: None,
+                        recent_zone_affinity: [0.0; TacticalZoneId::COUNT],
+                        exit_speed: 0.0,
+                        visible_streak_secs: 0.0,
+                    };
+                    let refined = model.refine_stage2_distribution(
+                        geom,
+                        &fog_ctx,
+                        &q,
+                        &s1_probs[i],
+                        &l1,
+                        &other_sum,
+                        &other_pm,
+                        &other_carry,
+                    );
+                    for (zi, &new_m) in refined.iter().enumerate() {
+                        let old_m = self.enemies[i].zone_probs[zi];
+                        if old_m > 1e-7 {
+                            let scale = new_m / old_m;
+                            for slot_p in &mut self.enemies[i].joint_probs[zi] {
+                                *slot_p *= scale;
+                            }
+                        } else if new_m > 1e-7 {
+                            let base_i = role_base_intent_prior(
+                                self.enemies[i].assigned_pos,
+                                self.enemies[i].profile.farm_vs_gank_bias,
+                            );
+                            for (dst, &bi) in self.enemies[i].joint_probs[zi]
+                                .iter_mut()
+                                .zip(base_i.iter())
+                            {
+                                *dst = new_m * bi;
+                            }
+                        }
+                    }
+                    self.enemies[i].sync_marginals();
+                }
+            }
         }
 
         // 3. Per-hero dynamic threat score against the local player (using GSI self_hero)
@@ -1128,7 +1443,11 @@ impl TacticalEngine {
                 // Keep the direct-sighting marker actionable for only a short window. The HMM
                 // still carries the probability mass after this point, while a stale boolean
                 // marker would hard-block farming in a zone for 35 seconds after rotation.
+                let credible_obs = m.observation_confidence <= 0.0
+                    || m.observation_confidence >= 0.60
+                    || m.visible_streak_frames >= 2;
                 if m.alive
+                    && credible_obs
                     && (m.visible_now || (m.last_seen_clock.is_some() && m.missing_secs <= 8.0))
                 {
                     if let Some(obs_z) = m.last_seen_zone {
@@ -1151,11 +1470,116 @@ impl TacticalEngine {
             }
         }
 
+        // Precompute per-zone expected enemy counts for calibrated Zone-Level GBDTs (including
+        // crowded teamfight extra enemies so runtime features match offline zero-skew export).
+        let mut zone_expected_all = [0.0f32; TacticalZoneId::COUNT];
+        let mut zone_playmaker_exp = [0.0f32; TacticalZoneId::COUNT];
+        let mut zone_not_present = [1.0f32; TacticalZoneId::COUNT];
+        let mut zone_max_single_p = [0.0f32; TacticalZoneId::COUNT];
+        for slot in &self.enemies {
+            let tm = tracked_enemies.get(&slot.hero_id);
+            let is_alive = tm.map(|m| m.alive).unwrap_or(true);
+            if !is_alive {
+                continue;
+            }
+            let is_vis = tm.map(|m| m.visible_now).unwrap_or(false);
+            if !is_vis && unaccounted_enemies == 0 {
+                continue;
+            }
+            let is_pm = slot.assigned_pos != Position::Safe;
+            for zi in 0..TacticalZoneId::COUNT {
+                let p = slot.zone_probs[zi].clamp(0.0, 1.0);
+                zone_expected_all[zi] += p;
+                if is_pm {
+                    zone_playmaker_exp[zi] += p;
+                }
+                zone_not_present[zi] *= 1.0 - p;
+                if p > zone_max_single_p[zi] {
+                    zone_max_single_p[zi] = p;
+                }
+            }
+        }
+        for zi in 0..TacticalZoneId::COUNT {
+            let extra = crowded_extra_in_zone[zi];
+            if extra > 0 {
+                let ef = extra as f32;
+                zone_expected_all[zi] = (zone_expected_all[zi] + 0.85 * ef).min(5.0);
+                zone_playmaker_exp[zi] = (zone_playmaker_exp[zi] + 0.65 * ef).min(4.0);
+                zone_not_present[zi] *= 0.10f32.powi(extra as i32);
+                zone_max_single_p[zi] = zone_max_single_p[zi].max(0.85);
+            }
+        }
+
+        // Precompute nearby allied backup headcount per zone (excluding local player self so
+        // you never count yourself as your own counter-initiation shield!).
+        let self_world = if self_hero.alive && self_hero.has_pos {
+            Some([self_hero.xpos, self_hero.ypos])
+        } else {
+            None
+        };
+        let mut distinct_other_allies: Vec<[f32; 2]> = Vec::with_capacity(4);
+        for &(hid, aw) in &minimap_frame.ally_core_positions {
+            if self_hero.hero_id == Some(hid) {
+                continue;
+            }
+            if let Some(sw) = self_world {
+                let d_self = ((aw[0] - sw[0]).powi(2) + (aw[1] - sw[1]).powi(2)).sqrt();
+                if d_self <= 650.0 {
+                    continue;
+                }
+            }
+            let dup = distinct_other_allies
+                .iter()
+                .any(|p| ((p[0] - aw[0]).powi(2) + (p[1] - aw[1]).powi(2)).sqrt() <= 350.0);
+            if !dup {
+                distinct_other_allies.push(aw);
+            }
+        }
+        let mut ally_backup_in_zone = [0u8; TacticalZoneId::COUNT];
+        for z in &geom.zones {
+            let zi = z.id.index();
+            let mut cnt = 0u8;
+            for &aw in &distinct_other_allies {
+                let d = ((aw[0] - z.center_world[0]).powi(2)
+                    + (aw[1] - z.center_world[1]).powi(2))
+                .sqrt();
+                if d <= (z.radius_world + 600.0).max(2500.0) {
+                    cnt = cnt.saturating_add(1);
+                }
+            }
+            ally_backup_in_zone[zi] = cnt;
+        }
+        let ally_backup_near_self: u8 = self_world
+            .map(|sw| {
+                distinct_other_allies
+                    .iter()
+                    .filter(|p| ((p[0] - sw[0]).powi(2) + (p[1] - sw[1]).powi(2)).sqrt() <= 2400.0)
+                    .count()
+                    .min(4) as u8
+            })
+            .unwrap_or(0);
+
+        // Precompute threat approach corridor mask for entry-point vision barrier (`VisionGrid32`)
+        let mut threat_corridors = [false; TacticalZoneId::COUNT];
+        for zi in 0..TacticalZoneId::COUNT {
+            let zid = TacticalZoneId::ALL[zi];
+            if zid.owner_side() != Some(self.ally_side)
+                || direct_threat_zone[zi]
+                || zone_expected_all[zi] >= 0.35
+            {
+                threat_corridors[zi] = true;
+            }
+        }
+
         for z in &geom.zones {
             let zi = z.id.index();
             let mut expected_enemies = 0.0f32;
             let mut raw_danger = 0.0f32;
             let mut top_threat_hero: Option<(u32, f32)> = None;
+            // Dynamic threat anchor accumulator (stabilized weakly toward zone center)
+            let mut ax_sum = z.center_world[0] * 0.30;
+            let mut ay_sum = z.center_world[1] * 0.30;
+            let mut aw_sum = 0.30f32;
 
             for slot in &self.enemies {
                 let tm = tracked_enemies.get(&slot.hero_id);
@@ -1229,6 +1653,50 @@ impl TacticalEngine {
                 {
                     top_threat_hero = Some((slot.hero_id, contrib));
                 }
+                // Accumulate dynamic threat anchor inside zone `zi` from actual sightings,
+                // exit-heading projections, or approach choke points (instead of static centroid).
+                if ever_seen && t > 0.10 {
+                    if let Some(lw) = tm.and_then(|m| m.last_seen_world) {
+                        let last_z = tm.and_then(|m| m.last_seen_zone);
+                        if is_vis && last_z == Some(z.id) {
+                            let w_pt = 1.60 * t;
+                            ax_sum += lw[0] * w_pt;
+                            ay_sum += lw[1] * w_pt;
+                            aw_sum += w_pt;
+                        } else if !is_vis && p_here >= 0.12 {
+                            if last_z == Some(z.id) && miss_s <= 18.0 {
+                                let mut px = lw[0];
+                                let mut py = lw[1];
+                                if let Some((hvec, hconf)) = resolve_exit_heading(tm) {
+                                    let step = miss_s.min(8.0) * 180.0 * hconf;
+                                    px += hvec[0] * step;
+                                    py += hvec[1] * step;
+                                }
+                                let dx = px - z.center_world[0];
+                                let dy = py - z.center_world[1];
+                                let dist = (dx * dx + dy * dy).sqrt();
+                                let max_r = z.radius_world * 0.85;
+                                if dist > max_r && dist > 1.0 {
+                                    px = z.center_world[0] + dx * (max_r / dist);
+                                    py = z.center_world[1] + dy * (max_r / dist);
+                                }
+                                let w_pt = 1.10 * p_here * t;
+                                ax_sum += px * w_pt;
+                                ay_sum += py * w_pt;
+                                aw_sum += w_pt;
+                            } else if let Some(lz) = last_z {
+                                if z.edges.iter().any(|e| !e.via_twin_gate && e.to == lz) {
+                                    let choke_x = z.center_world[0] * 0.65 + lw[0] * 0.35;
+                                    let choke_y = z.center_world[1] * 0.65 + lw[1] * 0.35;
+                                    let w_pt = 0.85 * p_here * t;
+                                    ax_sum += choke_x * w_pt;
+                                    ay_sum += choke_y * w_pt;
+                                    aw_sum += w_pt;
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Add crowded teamfight extra enemies directly to the fight zone (e.g. stacked Bot)
@@ -1249,6 +1717,9 @@ impl TacticalEngine {
                     raw_danger += 1.25;
                     observed_local_danger[zi] += 1.25;
                     direct_threat_zone[zi] = true;
+                    ax_sum += w[0] * 1.40;
+                    ay_sum += w[1] * 1.40;
+                    aw_sum += 1.40;
                 }
             }
 
@@ -1262,18 +1733,35 @@ impl TacticalEngine {
                     Side::Dire => TacticalZoneId::DireBase,
                 };
             let is_enemy_base = z.id == enemy_base;
-            let is_contested_river = matches!(
-                z.id,
-                TacticalZoneId::TopRiverRoshan
-                    | TacticalZoneId::BotRiverRoshan
-                    | TacticalZoneId::MidRiver
-            );
+            let is_contested_river = z.id.is_contested_river();
             let has_ally_tower = ally_tower_in_zone[zi];
             let has_ally_vision = vision_cov[zi] >= 0.42;
+            let smoke_active = matches!(smoke_risk, RiskLevel::Danger | RiskLevel::Critical);
+            let raw_barrier =
+                minimap_frame
+                    .vision_grid
+                    .zone_corridor_barrier(geom, z.id, &threat_corridors);
+            // Under Smoke of Deceit, Observer Ward entry barriers cannot stop smoked enemies.
+            let barrier_vision = match smoke_risk {
+                RiskLevel::Critical => 0.0,
+                RiskLevel::Danger => raw_barrier * 0.20,
+                RiskLevel::Caution => raw_barrier * 0.65,
+                RiskLevel::Safe => raw_barrier,
+            };
+            let ally_backup = ally_backup_in_zone[zi];
 
             if !is_ally_base {
                 raw_danger += global_reach_bias * if has_ally_vision { 0.50 } else { 0.85 };
-                if !has_ally_vision {
+                // Observer wards do NOT reveal Smoke of Deceit! When smoke is suspected/confirmed,
+                // only standing allied towers or nearby allies break smoke at 1025 range.
+                if smoke_active {
+                    let smoke_break_scale = if has_ally_tower || ally_backup >= 1 {
+                        0.45
+                    } else {
+                        1.0
+                    };
+                    raw_danger += smoke_zone_bias * smoke_break_scale;
+                } else if !has_ally_vision && barrier_vision < 0.50 {
                     raw_danger += smoke_zone_bias;
                 }
                 if unaccounted_enemies > 0 {
@@ -1283,16 +1771,26 @@ impl TacticalEngine {
                             2 => 0.26,
                             _ => 0.42,
                         };
-                        raw_danger += base_terr * if has_ally_vision { 0.65 } else { 1.0 };
+                        raw_danger += base_terr
+                            * if (has_ally_vision || barrier_vision >= 0.55) && !smoke_active {
+                                0.65
+                            } else {
+                                1.0
+                            };
                     } else if z.id.owner_side().is_none() {
                         let scale = (unaccounted_enemies.min(3) as f32) / 3.0;
-                        raw_danger += if has_ally_vision {
-                            0.06 * scale
-                        } else {
-                            0.16 * scale
-                        };
+                        raw_danger +=
+                            if (has_ally_vision || barrier_vision >= 0.55) && !smoke_active {
+                                0.06 * scale
+                            } else {
+                                0.16 * scale
+                            };
                     }
-                    if unaccounted_enemies >= 3 && !has_ally_vision && !has_ally_tower {
+                    if unaccounted_enemies >= 3
+                        && (!has_ally_vision || smoke_active)
+                        && barrier_vision < 0.50
+                        && !has_ally_tower
+                    {
                         raw_danger += 0.08 * (unaccounted_enemies - 2) as f32;
                     }
                 }
@@ -1304,18 +1802,83 @@ impl TacticalEngine {
                 raw_danger -= 0.30;
             }
             if has_ally_vision {
-                raw_danger -= 0.22;
+                // Under Smoke of Deceit, ward coverage cannot guarantee an enemy-free zone.
+                let vision_discount = match smoke_risk {
+                    RiskLevel::Critical => 0.0,
+                    RiskLevel::Danger => 0.06,
+                    RiskLevel::Caution => 0.14,
+                    RiskLevel::Safe => 0.22,
+                };
+                raw_danger -= vision_discount;
+                raw_danger -= 0.06 * barrier_vision;
+            } else if barrier_vision >= 0.30 {
+                // Choke/entry-corridor ward barrier protects jungle even when center is dark.
+                raw_danger -= 0.20 * barrier_vision;
+            }
+            // Ally counter-initiation buffer: nearby allies lower pickoff danger unless heavily
+            // outnumbered by a full enemy group/teamfight.
+            if ally_backup >= 1
+                && crowded_extra_in_zone[zi] < 2
+                && expected_enemies <= (ally_backup as f32) + 1.2
+            {
+                raw_danger -= 0.16 * (ally_backup as f32).min(2.0);
             }
             // Classic Dota 2 dead-lane penalty (only meaningful when at least 1 enemy is missing)
             if unaccounted_enemies >= 1
                 && z.is_dead_lane_for == Some(self.ally_side)
                 && !ally_safelane_t1_alive
-                && !has_ally_vision
+                && (!has_ally_vision || smoke_active)
+                && barrier_vision < 0.50
             {
                 raw_danger += 0.28;
             }
 
-            let raw_danger_score = (1.0 - (-0.36 * raw_danger.max(0.0)).exp()).clamp(0.0, 1.0);
+            let any_p = (1.0 - zone_not_present[zi]).clamp(0.0, 1.0);
+            let vis_here = (vis_count_in_zone[zi] + crowded_extra_in_zone[zi]) as f32;
+            let z_feats = extract_zone_danger_features(
+                geom,
+                &fog_ctx,
+                zi,
+                &zone_expected_all,
+                any_p,
+                zone_playmaker_exp[zi],
+                vis_here,
+                zone_max_single_p[zi],
+                vision_cov[zi],
+            );
+            self.last_zone_danger_features[zi] = z_feats;
+
+            let mut raw_danger_score = (1.0 - (-0.36 * raw_danger.max(0.0)).exp()).clamp(0.0, 1.0);
+            // Blend calibrated Zone-Level Pre-Gank GBDT + Victim-Unbiased Counterfactual Ambush
+            // GBDT when present & enemy threat exists here.
+            if self.backend == FogPredictorBackend::CalibratedGbdt
+                && !is_ally_base
+                && (unaccounted_enemies > 0 || direct_threat_zone[zi] || neighbor_threat_zone[zi])
+            {
+                if let Some(model) = self.fog_model.as_ref() {
+                    let pg_opt = model.predict_zone_pre_gank_prob(&z_feats);
+                    let amb_opt = model.predict_zone_ambush_prob(&z_feats);
+                    match (pg_opt, amb_opt) {
+                        (Some(pg_prob), Some(amb_prob)) => {
+                            raw_danger_score = (0.56 * raw_danger_score
+                                + 0.26 * pg_prob.clamp(0.0, 1.0)
+                                + 0.18 * amb_prob.clamp(0.0, 1.0))
+                            .clamp(0.0, 1.0);
+                        }
+                        (Some(pg_prob), None) => {
+                            raw_danger_score =
+                                (0.62 * raw_danger_score + 0.38 * pg_prob.clamp(0.0, 1.0))
+                                    .clamp(0.0, 1.0);
+                        }
+                        (None, Some(amb_prob)) => {
+                            raw_danger_score =
+                                (0.70 * raw_danger_score + 0.30 * amb_prob.clamp(0.0, 1.0))
+                                    .clamp(0.0, 1.0);
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
             let farm_yield_score = (raw_yields[zi] / max_raw_yield).clamp(0.0, 1.0);
 
             // Never recommend Base / Roshan / MidRiver corridors or actively enemy-occupied zones
@@ -1344,31 +1907,110 @@ impl TacticalEngine {
                     .clamp(0.0, 1.0)
             };
 
-            // Temporal EMA smoothing (instant on tick 0; smooth alpha=0.50 afterwards)
-            // prevents 500ms zone jitter while still reacting within ~1s to enemy sightings.
+            // Continuous-time asymmetric exponential smoothing `alpha = 1 - exp(-dt / tau)`:
+            // - Rising threat uses `tau = 2.3s` (`alpha(1s) ~= 0.35`), reacting promptly while
+            //   staying immune to high-frequency sub-second `force_emit` bursts.
+            // - Decaying threat uses `tau = 5.0s` (`alpha(1s) ~= 0.18`), preventing 1-frame CV dips
+            //   from strobing danger indicators on and off.
             let danger_score = if self.has_smoothed {
-                0.50 * raw_danger_score + 0.50 * self.smoothed_danger[zi]
+                let prev = self.smoothed_danger[zi];
+                let tau = if raw_danger_score > prev { 2.3 } else { 5.0 };
+                let alpha = exp_alpha(dt, tau);
+                alpha * raw_danger_score + (1.0 - alpha) * prev
             } else {
                 raw_danger_score
             };
             let farm_rec_score = if raw_farm_rec == 0.0 {
                 0.0
             } else if self.has_smoothed {
-                0.50 * raw_farm_rec + 0.50 * self.smoothed_farm_rec[zi]
+                let alpha = exp_alpha(dt, 2.8);
+                alpha * raw_farm_rec + (1.0 - alpha) * self.smoothed_farm_rec[zi]
             } else {
                 raw_farm_rec
             };
             self.smoothed_danger[zi] = danger_score;
             self.smoothed_farm_rec[zi] = farm_rec_score;
 
-            let risk_level = if danger_score >= 0.72 {
+            let risk_level = if danger_score >= ZONE_RISK_CRITICAL_MIN {
                 RiskLevel::Critical
-            } else if danger_score >= 0.52 {
+            } else if danger_score >= ZONE_RISK_DANGER_MIN {
                 RiskLevel::Danger
-            } else if danger_score >= 0.30 {
+            } else if danger_score >= ZONE_RISK_CAUTION_MIN {
                 RiskLevel::Caution
             } else {
                 RiskLevel::Safe
+            };
+
+            let vis_total_z = vis_count_in_zone[zi].saturating_add(crowded_extra_in_zone[zi]);
+            let threat_source = if direct_threat_zone[zi] {
+                ZoneThreatSource::Visible
+            } else if unaccounted_enemies >= 1
+                && smoke_active
+                && observed_expected_enemies[zi] >= 0.36
+            {
+                ZoneThreatSource::SmokeFog
+            } else if unaccounted_enemies >= 1 && observed_expected_enemies[zi] >= 0.42 {
+                ZoneThreatSource::FogAmbush
+            } else if neighbor_threat_zone[zi] && observed_local_danger[zi] >= 0.50 {
+                ZoneThreatSource::Adjacent
+            } else {
+                ZoneThreatSource::None
+            };
+
+            let short_threat_hero = top_threat_hero.and_then(|(th_id, _)| {
+                let nm = hero_db.hero_name(th_id);
+                if nm.starts_with('H') && nm[1..].chars().all(|c| c.is_ascii_digit()) {
+                    None
+                } else {
+                    Some(nm.chars().take(2).collect::<String>())
+                }
+            });
+            let map_tag_short = match threat_source {
+                ZoneThreatSource::SmokeFog => {
+                    if danger_score >= ZONE_RISK_DANGER_MIN || smoke_risk == RiskLevel::Critical {
+                        "雾危".to_string()
+                    } else {
+                        "防雾".to_string()
+                    }
+                }
+                ZoneThreatSource::FogAmbush => {
+                    if observed_expected_enemies[zi] >= 1.45 {
+                        "疑2+".to_string()
+                    } else if let Some(ref sn) = short_threat_hero {
+                        format!("{sn}?")
+                    } else if danger_score >= ZONE_RISK_DANGER_MIN {
+                        "疑抓".to_string()
+                    } else {
+                        "疑敌".to_string()
+                    }
+                }
+                ZoneThreatSource::Adjacent => {
+                    if danger_score >= ZONE_RISK_DANGER_MIN {
+                        "逼近".to_string()
+                    } else {
+                        "留意".to_string()
+                    }
+                }
+                ZoneThreatSource::Visible => {
+                    if vis_total_z >= 3 {
+                        format!("{vis_total_z}人团")
+                    } else if vis_total_z == 2 {
+                        "双敌".to_string()
+                    } else if let Some(ref sn) = short_threat_hero {
+                        format!("{sn}!")
+                    } else if danger_score >= ZONE_RISK_CRITICAL_MIN {
+                        "高危".to_string()
+                    } else {
+                        "敌".to_string()
+                    }
+                }
+                ZoneThreatSource::None => {
+                    if danger_score >= ZONE_RISK_DANGER_MIN {
+                        "危".to_string()
+                    } else {
+                        "留意".to_string()
+                    }
+                }
             };
 
             let reason_short = if let Some((th_id, _)) = top_threat_hero {
@@ -1412,14 +2054,89 @@ impl TacticalEngine {
                 } else {
                     "迷雾高危".to_string()
                 }
-            } else if has_ally_tower && has_ally_vision {
+            } else if has_ally_tower && (has_ally_vision || barrier_vision >= 0.50) {
                 "有塔有眼".to_string()
             } else if has_ally_vision {
                 "视野安全".to_string()
+            } else if barrier_vision >= 0.50 {
+                "入口有眼".to_string()
+            } else if ally_backup >= 1 && danger_score < ZONE_RISK_CAUTION_MIN {
+                "队友护航".to_string()
             } else if farm_yield_score >= 0.55 {
                 "野线肥沃".to_string()
             } else {
                 "常规区域".to_string()
+            };
+
+            let anchor_uv = if (danger_score >= 0.30 || threat_source != ZoneThreatSource::None)
+                && aw_sum > 0.35
+            {
+                let mut wx = ax_sum / aw_sum;
+                let mut wy = ay_sum / aw_sum;
+                let dx = wx - z.center_world[0];
+                let dy = wy - z.center_world[1];
+                let dist = (dx * dx + dy * dy).sqrt();
+                let max_r = z.radius_world * 0.85;
+                if dist > max_r && dist > 1.0 {
+                    wx = z.center_world[0] + dx * (max_r / dist);
+                    wy = z.center_world[1] + dy * (max_r / dist);
+                }
+                let raw_uv = geom.overview.world_to_uv(wx, wy);
+                let smoothed = if let Some(prev) = self.smoothed_anchor_uv[zi] {
+                    let du = raw_uv[0] - prev[0];
+                    let dv = raw_uv[1] - prev[1];
+                    let d_uv = (du * du + dv * dv).sqrt();
+                    // Always interpolate smoothly (never skip interpolation on >0.20 jumps);
+                    // use faster time constant + velocity clamp on large shifts.
+                    let tau = if d_uv > 0.20 { 2.0 } else { 3.8 };
+                    let a = exp_alpha(dt, tau);
+                    let mut step_u = du * a;
+                    let mut step_v = dv * a;
+                    let step_len = (step_u * step_u + step_v * step_v).sqrt();
+                    let max_step = 0.08 * dt.max(0.15);
+                    if step_len > max_step && step_len > 1e-6 {
+                        let scale = max_step / step_len;
+                        step_u *= scale;
+                        step_v *= scale;
+                    }
+                    [prev[0] + step_u, prev[1] + step_v]
+                } else {
+                    raw_uv
+                };
+                self.smoothed_anchor_uv[zi] = Some(smoothed);
+                if danger_score >= OVERLAY_CAUTION_DISPLAY_MIN
+                    || threat_source != ZoneThreatSource::None
+                {
+                    Some(smoothed)
+                } else {
+                    None
+                }
+            } else if let Some(prev) = self.smoothed_anchor_uv[zi] {
+                // When anchor weight drops (`aw_sum <= 0.35`), drift slowly back toward
+                // `z.center_uv` instead of instantaneously snapping back to zone center.
+                let a_return = exp_alpha(dt, 4.5);
+                let drifted = [
+                    prev[0] + (z.center_uv[0] - prev[0]) * a_return,
+                    prev[1] + (z.center_uv[1] - prev[1]) * a_return,
+                ];
+                let rem_dist = ((drifted[0] - z.center_uv[0]).powi(2)
+                    + (drifted[1] - z.center_uv[1]).powi(2))
+                .sqrt();
+                if danger_score < 0.22 && rem_dist < 0.008 {
+                    self.smoothed_anchor_uv[zi] = None;
+                    None
+                } else {
+                    self.smoothed_anchor_uv[zi] = Some(drifted);
+                    if danger_score >= OVERLAY_CAUTION_DISPLAY_MIN
+                        || threat_source != ZoneThreatSource::None
+                    {
+                        Some(drifted)
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
             };
 
             zone_states.push(ZoneDecisionState {
@@ -1436,27 +2153,43 @@ impl TacticalEngine {
                 has_ally_tower,
                 has_ally_vision,
                 reason_short,
+                threat_source,
+                anchor_uv,
+                map_tag_short,
+                barrier_vision,
+                ally_backup_count: ally_backup,
             });
         }
 
+        let was_smoothed = self.has_smoothed;
         self.has_smoothed = true;
 
-        // Top 2 Safe Farm Zones with +0.05 hysteresis stability bonus so rings never flicker randomly
+        // Top 2 Safe Farm Zones (barrier-vision, ally-backup, proximity & strong hysteresis)
         let mut safe_candidates: Vec<(&ZoneDecisionState, f32)> = zone_states
             .iter()
             .filter(|z| {
                 !direct_threat_zone[z.zone_id.index()]
                     && z.farm_rec_score > 0.25
-                    && z.danger_score < 0.48
+                    && z.danger_score < 0.44
                     && z.farm_yield_score >= 0.22
             })
             .map(|z| {
+                let zi = z.zone_id.index();
                 let hyst = if self.prev_safe_zones.contains(&z.zone_id) {
-                    0.05
+                    0.10
                 } else {
                     0.0
                 };
-                (z, z.farm_rec_score + hyst)
+                let barrier_bonus = 0.08 * z.barrier_vision;
+                let backup_bonus = 0.05 * (z.ally_backup_count as f32).min(2.0);
+                let prox_bonus = self_world
+                    .map(|sw| {
+                        let cw = geom.zones[zi].center_world;
+                        let d = ((sw[0] - cw[0]).powi(2) + (sw[1] - cw[1]).powi(2)).sqrt();
+                        0.08 * (-d / 5500.0).exp()
+                    })
+                    .unwrap_or(0.0);
+                (z, z.farm_rec_score + barrier_bonus + backup_bonus + prox_bonus + hyst)
             })
             .collect();
         safe_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1467,16 +2200,28 @@ impl TacticalEngine {
             .collect();
         self.prev_safe_zones = top_safe_farm.clone();
 
-        // Top 2 Actionable Danger Zones (strict evidence-backed gating — NEVER pad with an
-        // empty dark zone like Top Triangle when all enemies are fighting on Bot Lane!):
-        // 1. Direct visible / recent (<=8s) sightings or crowded teamfight hotspots ALWAYS qualify.
-        // 2. Adjacent 1-hop non-Twin-Gate walking spillover qualifies only with real observed threat.
-        // 3. Fog zones qualify ONLY when previously observed (`ever_seen`), physically reachable
-        //    enemies accumulate >= 0.45 expected enemy mass here (never air-only smoke/global bias).
+        // Top 2 Actionable Danger Zones (Fog-First + Proximity-Aware + Schmitt Dual Threshold +
+        // 3.5s Minimum Dwell Time):
+        // - Active danger rings stay eligible down to `0.42` (Schmitt exit) and get strong `+0.15`
+        //   (`+0.24` during `< 3.5s` dwell) retention so labels/rings never ping-pong every second.
+        // - Immediate drop when all 5 alive enemies are accounted for elsewhere (`unaccounted == 0
+        //   && !direct_threat`) so stale warnings never linger after enemies show across the map.
         let ally_base = match self.ally_side {
             Side::Radiant => TacticalZoneId::RadiantBase,
             Side::Dire => TacticalZoneId::DireBase,
         };
+        let self_zone = self_world.map(|w| geom.locate_zone(w[0], w[1]));
+        for zi in 0..TacticalZoneId::COUNT {
+            if self.prev_danger_zones.contains(&TacticalZoneId::ALL[zi]) {
+                self.danger_hold_secs[zi] = (self.danger_hold_secs[zi] + dt).min(12.0);
+            } else {
+                // Decay dwell timer gradually instead of hard-zeroing on a 1-frame Top-2 drop
+                self.danger_hold_secs[zi] = (self.danger_hold_secs[zi] - 0.5 * dt).max(0.0);
+                if self.danger_hold_secs[zi] <= 0.01 {
+                    self.danger_locked_tag[zi] = None;
+                }
+            }
+        }
         let mut danger_candidates: Vec<(&ZoneDecisionState, f32)> = zone_states
             .iter()
             .filter(|z| {
@@ -1484,50 +2229,324 @@ impl TacticalEngine {
                     return false;
                 }
                 let zi = z.zone_id.index();
+                let was_active = self.prev_danger_zones.contains(&z.zone_id);
                 let is_enemy_home = z.zone_id.owner_side() == Some(enemy_side);
-                if direct_threat_zone[zi] && z.danger_score >= 0.42 {
-                    return true;
-                }
-                if neighbor_threat_zone[zi]
-                    && !is_enemy_home
-                    && observed_local_danger[zi] >= 0.55
-                    && z.danger_score >= 0.46
+                let dist_to_self = self_world
+                    .map(|sw| {
+                        let cw = geom.zones[zi].center_world;
+                        ((sw[0] - cw[0]).powi(2) + (sw[1] - cw[1]).powi(2)).sqrt()
+                    })
+                    .unwrap_or(99_999.0);
+                let invade_thresh = if was_active { 4650.0 } else { 4150.0 };
+                let near_self_invade = dist_to_self <= invade_thresh;
+                if was_active
+                    && (unaccounted_enemies > 0 || direct_threat_zone[zi])
+                    && (!is_enemy_home || near_self_invade || direct_threat_zone[zi])
+                    && z.danger_score >= OVERLAY_CAUTION_DISPLAY_MIN
                 {
                     return true;
                 }
-                if unaccounted_enemies >= 1
-                    && !is_enemy_home
-                    && observed_expected_enemies[zi] >= 0.45
-                    && z.danger_score >= 0.50
-                {
-                    return true;
+                match z.threat_source {
+                    ZoneThreatSource::Visible => z.danger_score >= 0.45,
+                    ZoneThreatSource::SmokeFog => {
+                        unaccounted_enemies >= 1
+                            && (!is_enemy_home || near_self_invade)
+                            && observed_expected_enemies[zi] >= 0.36
+                            && z.danger_score >= 0.47
+                    }
+                    ZoneThreatSource::FogAmbush => {
+                        unaccounted_enemies >= 1
+                            && (!is_enemy_home || near_self_invade)
+                            && observed_expected_enemies[zi] >= 0.45
+                            && z.danger_score >= 0.49
+                    }
+                    ZoneThreatSource::Adjacent => {
+                        (!is_enemy_home || near_self_invade)
+                            && observed_local_danger[zi] >= 0.55
+                            && z.danger_score >= 0.48
+                    }
+                    ZoneThreatSource::None => false,
                 }
-                false
             })
             .map(|z| {
                 let zi = z.zone_id.index();
+                let vis_total_z = vis_count_in_zone[zi].saturating_add(crowded_extra_in_zone[zi]);
+                let dist_to_self = self_world
+                    .map(|sw| {
+                        let cw = geom.zones[zi].center_world;
+                        ((sw[0] - cw[0]).powi(2) + (sw[1] - cw[1]).powi(2)).sqrt()
+                    })
+                    .unwrap_or(4000.0);
+                let hold = self.danger_hold_secs[zi];
                 let hyst = if self.prev_danger_zones.contains(&z.zone_id) {
-                    0.05
+                    let dwell_w = smooth_sigmoid((3.5 - hold) / 0.6);
+                    0.15 + 0.09 * dwell_w
+                } else if hold > 0.0 {
+                    0.12 * (hold / 3.5).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let threat_boost = if direct_threat_zone[zi] {
-                    0.30
-                } else if neighbor_threat_zone[zi] {
-                    0.10
-                } else {
-                    0.0
+                let source_boost = match z.threat_source {
+                    ZoneThreatSource::SmokeFog => 0.24,
+                    ZoneThreatSource::FogAmbush => 0.18,
+                    ZoneThreatSource::Adjacent => 0.08,
+                    ZoneThreatSource::Visible => {
+                        if vis_total_z >= 2 {
+                            0.10
+                        } else {
+                            // Smooth Sigmoid transition across 4200 / 5200 units (zero step jumps)
+                            let near_w = smooth_sigmoid((4200.0 - dist_to_self) / 450.0);
+                            let far_w = smooth_sigmoid((dist_to_self - 5200.0) / 450.0)
+                                * smooth_sigmoid((0.68 - z.danger_score) / 0.06);
+                            0.10 * near_w - 0.24 * far_w
+                        }
+                    }
+                    ZoneThreatSource::None => -0.10,
                 };
-                (z, z.danger_score + threat_boost + hyst)
+                // Smooth Gaussian proximity weighting (eliminates hard 3600-unit step jump)
+                let prox_boost = 0.22 * (-0.5 * (dist_to_self / 2500.0).powi(2)).exp();
+                (z, z.danger_score + source_boost + prox_boost + hyst)
             })
             .collect();
         danger_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let top_danger_zones: Vec<TacticalZoneId> = danger_candidates
+        let mut top_danger_zones: Vec<TacticalZoneId> = danger_candidates
             .iter()
             .take(2)
             .map(|(z, _)| z.zone_id)
             .collect();
+        // Protect FogAmbush/SmokeFog visibility: never allow 2 visible-only zones to crowd out a
+        // high-confidence fog ambush zone (`danger_score >= 0.50`).
+        if top_danger_zones.len() == 2
+            && top_danger_zones
+                .iter()
+                .all(|zid| zone_states[zid.index()].threat_source == ZoneThreatSource::Visible)
+        {
+            if let Some((fog_z, _)) = danger_candidates.iter().skip(2).find(|(z, _)| {
+                matches!(
+                    z.threat_source,
+                    ZoneThreatSource::FogAmbush | ZoneThreatSource::SmokeFog
+                ) && z.danger_score >= 0.50
+            }) {
+                top_danger_zones[1] = fog_z.zone_id;
+            }
+        }
+        // Stabilize `map_tag_short` for held danger rings during the 3.5s dwell window unless
+        // threat escalates to a direct Visible sighting or Critical smoke alarm.
+        for &zid in &top_danger_zones {
+            let zi = zid.index();
+            let escalated = matches!(zone_states[zi].threat_source, ZoneThreatSource::Visible)
+                || (matches!(zone_states[zi].threat_source, ZoneThreatSource::SmokeFog)
+                    && smoke_risk == RiskLevel::Critical);
+            if self.prev_danger_zones.contains(&zid) && self.danger_hold_secs[zi] < 3.5 && !escalated
+            {
+                if let Some(ref locked) = self.danger_locked_tag[zi] {
+                    zone_states[zi].map_tag_short = locked.clone();
+                }
+            } else {
+                self.danger_locked_tag[zi] = Some(zone_states[zi].map_tag_short.clone());
+            }
+        }
         self.prev_danger_zones = top_danger_zones.clone();
+
+        // 4b. Egocentric Immediate Self-Danger & Schmitt-Triggered Evacuation Safe Pockets
+        let (self_danger_score, self_danger_level, evacuating) =
+            if let (Some(sw), Some(sz)) = (self_world, self_zone) {
+                let szi = sz.index();
+                let mut sd = zone_states[szi].danger_score;
+                // Account for nearby critical neighbor when standing close to the zone boundary
+                let mut border_nb_d = 0.0f32;
+                for edge in &geom.zones[szi].edges {
+                    if edge.via_twin_gate {
+                        continue;
+                    }
+                    let nb_i = edge.to.index();
+                    let nb_c = geom.zones[nb_i].center_world;
+                    let d_nb = ((sw[0] - nb_c[0]).powi(2) + (sw[1] - nb_c[1]).powi(2)).sqrt();
+                    if d_nb <= 2350.0 {
+                        border_nb_d = border_nb_d.max(zone_states[nb_i].danger_score);
+                    }
+                }
+                if border_nb_d > sd {
+                    sd = 0.75 * sd + 0.25 * border_nb_d;
+                }
+                if self_hero.health_percent > 0 && self_hero.health_percent < 50 {
+                    sd += 0.12;
+                }
+                if !self_hero.has_bkb && !self_hero.has_escape_item && !self_hero.tp_ready {
+                    sd += 0.08;
+                }
+                if zone_states[szi].has_ally_tower {
+                    sd -= 0.10;
+                }
+                if ally_backup_near_self >= 1 {
+                    sd -= 0.10 * (ally_backup_near_self as f32).min(2.0);
+                }
+                if smoke_risk == RiskLevel::Critical
+                    && sz != ally_base
+                    && !zone_states[szi].has_ally_tower
+                    && ally_backup_near_self == 0
+                {
+                    sd = sd.max(0.60);
+                }
+                sd = sd.clamp(0.0, 1.0);
+                let lvl = if sd >= ZONE_RISK_CRITICAL_MIN {
+                    RiskLevel::Critical
+                } else if sd >= ZONE_RISK_DANGER_MIN {
+                    RiskLevel::Danger
+                } else if sd >= ZONE_RISK_CAUTION_MIN {
+                    RiskLevel::Caution
+                } else {
+                    RiskLevel::Safe
+                };
+                let smoke_unprotected = smoke_risk == RiskLevel::Critical
+                    && !zone_states[szi].has_ally_tower
+                    && ally_backup_near_self == 0;
+                let evac = if sz == ally_base {
+                    self.evac_active = false;
+                    self.evac_enter_secs = 0.0;
+                    self.evac_exit_secs = 0.0;
+                    false
+                } else if !was_smoothed {
+                    let init_evac = sd >= ZONE_RISK_DANGER_MIN || smoke_unprotected;
+                    self.evac_active = init_evac;
+                    self.evac_enter_secs = 0.0;
+                    self.evac_exit_secs = 0.0;
+                    init_evac
+                } else if !self.evac_active {
+                    self.evac_exit_secs = 0.0;
+                    if sd >= ZONE_RISK_CRITICAL_MIN {
+                        // Lethal immediate danger bypasses enter delay
+                        self.evac_active = true;
+                        self.evac_enter_secs = 0.0;
+                    } else if sd >= 0.60 || smoke_unprotected {
+                        self.evac_enter_secs += dt;
+                        if self.evac_enter_secs >= 1.5 {
+                            self.evac_active = true;
+                            self.evac_enter_secs = 0.0;
+                        }
+                    } else {
+                        self.evac_enter_secs = (self.evac_enter_secs - dt).max(0.0);
+                    }
+                    self.evac_active
+                } else {
+                    self.evac_enter_secs = 0.0;
+                    if sd <= 0.46 && !smoke_unprotected {
+                        self.evac_exit_secs += dt;
+                        if self.evac_exit_secs >= 2.5 {
+                            self.evac_active = false;
+                            self.evac_exit_secs = 0.0;
+                        }
+                    } else {
+                        self.evac_exit_secs = 0.0;
+                    }
+                    self.evac_active
+                };
+                (sd, lvl, evac)
+            } else {
+                self.evac_active = false;
+                self.evac_enter_secs = 0.0;
+                self.evac_exit_secs = 0.0;
+                (0.0, RiskLevel::Safe, false)
+            };
+
+        for zi in 0..TacticalZoneId::COUNT {
+            if self.prev_evac_zones.contains(&TacticalZoneId::ALL[zi]) {
+                self.evac_zone_hold_secs[zi] += dt;
+            } else {
+                self.evac_zone_hold_secs[zi] = 0.0;
+            }
+        }
+        let evacuation_safe_zones: Vec<TacticalZoneId> = if let (Some(sw), Some(sz)) =
+            (self_world, self_zone)
+        {
+            if evacuating
+                || matches!(smoke_risk, RiskLevel::Danger | RiskLevel::Critical)
+                || matches!(
+                    self_danger_level,
+                    RiskLevel::Caution | RiskLevel::Danger | RiskLevel::Critical
+                )
+            {
+                let mut evac_cands: Vec<(TacticalZoneId, f32)> = zone_states
+                    .iter()
+                    .filter(|z| {
+                        let zi = z.zone_id.index();
+                        let was_evac = self.prev_evac_zones.contains(&z.zone_id);
+                        let max_d = if was_evac { 0.48 } else { 0.42 };
+                        z.zone_id != enemy_base
+                            && z.zone_id != sz
+                            && !direct_threat_zone[zi]
+                            && z.danger_score < max_d
+                            && z.zone_id.owner_side() != Some(enemy_side)
+                    })
+                    .filter_map(|z| {
+                        let zi = z.zone_id.index();
+                        let dst = geom.zones[zi].center_world;
+                        let walk_dist =
+                            ((dst[0] - sw[0]).powi(2) + (dst[1] - sw[1]).powi(2)).sqrt();
+                        // Check midpoint corridor danger so we never route an evacuation THROUGH
+                        // a red danger zone!
+                        let mut max_path_d = z.danger_score;
+                        for t in [0.25f32, 0.50, 0.75] {
+                            let px = sw[0] + (dst[0] - sw[0]) * t;
+                            let py = sw[1] + (dst[1] - sw[1]) * t;
+                            let pz = geom.locate_zone(px, py);
+                            if pz != sz {
+                                max_path_d = max_path_d.max(zone_states[pz.index()].danger_score);
+                            }
+                        }
+                        let can_tp_escape = self_hero.tp_ready && z.has_ally_tower;
+                        if max_path_d >= ZONE_RISK_DANGER_MIN && !can_tp_escape {
+                            return None;
+                        }
+                        let path_pen = if max_path_d >= ZONE_RISK_DANGER_MIN {
+                            0.10 // TP bypasses walking corridor
+                        } else {
+                            0.35 * max_path_d
+                        };
+                        let reach_score = (0.26 * (-walk_dist / 4500.0).exp()).max(if can_tp_escape {
+                            0.18
+                        } else {
+                            0.0
+                        });
+                        let tower_b = if z.has_ally_tower { 0.14 } else { 0.0 };
+                        let barrier_b = 0.10 * z.barrier_vision;
+                        let backup_b = 0.08 * (z.ally_backup_count as f32).min(2.0);
+                        let yield_b = 0.14 * z.farm_yield_score;
+                        let base_pen = if z.zone_id == ally_base { -0.22 } else { 0.0 };
+                        let hyst = if self.prev_evac_zones.contains(&z.zone_id) {
+                            if self.evac_zone_hold_secs[zi] < 3.5 {
+                                0.22
+                            } else {
+                                0.14
+                            }
+                        } else {
+                            0.0
+                        };
+                        let sc = (1.0 - z.danger_score) * 0.55
+                            + reach_score
+                            + tower_b
+                            + barrier_b
+                            + backup_b
+                            + yield_b
+                            + base_pen
+                            + hyst
+                            - path_pen;
+                        Some((z.zone_id, sc))
+                    })
+                    .collect();
+                evac_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let picked: Vec<TacticalZoneId> =
+                    evac_cands.into_iter().take(2).map(|(z, _)| z).collect();
+                self.prev_evac_zones = picked.clone();
+                picked
+            } else {
+                self.prev_evac_zones.clear();
+                Vec::new()
+            }
+        } else {
+            self.prev_evac_zones.clear();
+            Vec::new()
+        };
 
         // 5. HuntScorer: Rank alive enemy gank targets with isolation, counter-gank risk & defensive badges
         let hunt_targets = self.score_hunt_targets(
@@ -1539,26 +2558,155 @@ impl TacticalEngine {
             hero_db,
         );
 
+        // 5b. Coordinate-Driven Continuous 32x32 Risk Field (continuous-time low-pass filter)
+        let raw_risk_field_32 = build_continuous_risk_field_32(
+            geom,
+            &zone_states,
+            &top_danger_zones,
+            &direct_threat_zone,
+            &self.enemies,
+            tracked_enemies,
+            &hero_threats,
+            clock,
+            &alive_ally_tower_uvs,
+            &minimap_frame.vision_grid,
+            ally_base,
+            enemy_base,
+            smoke_risk,
+            true,
+        );
+        let rf_rise_a = exp_alpha(dt, 2.4);
+        let rf_decay_a = exp_alpha(dt, 4.5);
+        let mut risk_field_32 = vec![0u8; 32 * 32];
+        let mut max_rf_q = 0u8;
+        for i in 0..(32 * 32) {
+            let raw_v = raw_risk_field_32[i];
+            let sm = if self.has_risk_field_smoothed {
+                let prev = self.smoothed_risk_field_32[i];
+                let alpha = if raw_v > prev { rf_rise_a } else { rf_decay_a };
+                let v = alpha * raw_v + (1.0 - alpha) * prev;
+                if v < 0.03 { 0.0 } else { v }
+            } else {
+                raw_v
+            };
+            self.smoothed_risk_field_32[i] = sm;
+            if sm >= 0.36 {
+                let q = (sm * 255.0).round().clamp(0.0, 255.0) as u8;
+                risk_field_32[i] = q;
+                if q > max_rf_q {
+                    max_rf_q = q;
+                }
+            }
+        }
+        self.has_risk_field_smoothed = true;
+        if max_rf_q < 102 {
+            risk_field_32.clear();
+        }
+
+        // 5c. Fog-Only 32x32 Risk Field -> Persistent Hungarian + One-Euro `ThreatTrack`s
+        // Visible enemies drive ONLY `risk_field_32` cloud above, never competing for dashed rings.
+        let raw_fog_risk_field_32 = build_continuous_risk_field_32(
+            geom,
+            &zone_states,
+            &top_danger_zones,
+            &direct_threat_zone,
+            &self.enemies,
+            tracked_enemies,
+            &hero_threats,
+            clock,
+            &alive_ally_tower_uvs,
+            &minimap_frame.vision_grid,
+            ally_base,
+            enemy_base,
+            smoke_risk,
+            false,
+        );
+        for (dst, &raw_v) in self
+            .smoothed_fog_risk_field_32
+            .iter_mut()
+            .zip(raw_fog_risk_field_32.iter())
+        {
+            let sm = if self.has_fog_risk_field_smoothed {
+                let prev = *dst;
+                let alpha = if raw_v > prev { rf_rise_a } else { rf_decay_a };
+                let v = alpha * raw_v + (1.0 - alpha) * prev;
+                if v < 0.03 { 0.0 } else { v }
+            } else {
+                raw_v
+            };
+            *dst = sm;
+        }
+        self.has_fog_risk_field_smoothed = true;
+        let threat_tracks = self.threat_tracker.update(
+            &self.smoothed_fog_risk_field_32,
+            geom,
+            &zone_states,
+            ally_base,
+            enemy_base,
+            smoke_risk,
+            confirmed_smoke_delta,
+            unaccounted_enemies,
+            dt,
+        );
+        let hunt_counter_gank_zones = self.compute_hunt_counter_gank_zones(
+            geom,
+            &hunt_targets,
+            &zone_states,
+            &enemy_tower_in_zone,
+            tracked_enemies,
+            enemy_base,
+        );
+
         // 6. Compact 5-enemy summary cards
         let enemies = self.build_enemy_cards(geom, tracked_enemies, item_store, hero_db);
 
-        // 7. Ultra-compact 1-line summary for the strip above minimap
+        // 7. Ultra-compact 1-line summary for the strip above minimap (aligned with ThreatTracks)
+        let primary_fog_track = threat_tracks
+            .iter()
+            .filter(|tr| tr.confirmed && tr.opacity > 0.15)
+            .max_by(|a, b| a.score.total_cmp(&b.score));
         let summary_line = match mode {
             TacticalHudMode::Farm => {
-                let safe_str = if top_safe_farm.is_empty() {
-                    "暂无安全肥区".to_string()
-                } else {
-                    top_safe_farm
-                        .iter()
+                if evacuating {
+                    let evac_str = evacuation_safe_zones
+                        .first()
                         .map(|z| z.zh_name())
-                        .collect::<Vec<_>>()
-                        .join("/")
-                };
-                if let Some(&dz) = top_danger_zones.first() {
-                    let r = &zone_states[dz.index()].reason_short;
-                    format!("安全:{safe_str} · 禁:{}({r})", dz.zh_name())
+                        .unwrap_or("高地/塔后");
+                    if let Some(tr) = primary_fog_track {
+                        format!(
+                            "⚠撤退→{evac_str} · 危:{}({})",
+                            tr.zone_id.zh_name(),
+                            tr.label
+                        )
+                    } else if let Some(&dz) = top_danger_zones.first() {
+                        format!(
+                            "⚠撤退→{evac_str} · 危:{}({})",
+                            dz.zh_name(),
+                            zone_states[dz.index()].map_tag_short
+                        )
+                    } else {
+                        format!("⚠当前高危 · 撤退→{evac_str}")
+                    }
                 } else {
-                    format!("安全发育:{safe_str}")
+                    let safe_str = if top_safe_farm.is_empty() {
+                        "暂无安全肥区".to_string()
+                    } else {
+                        top_safe_farm
+                            .iter()
+                            .map(|z| z.zh_name())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    };
+                    if let Some(tr) = primary_fog_track {
+                        format!("安全:{safe_str} · 禁:{}({})", tr.zone_id.zh_name(), tr.label)
+                    } else if let Some(&dz) = top_danger_zones.iter().find(|&&zid| {
+                        zone_states[zid.index()].threat_source == ZoneThreatSource::Visible
+                    }) {
+                        let r = &zone_states[dz.index()].reason_short;
+                        format!("安全:{safe_str} · 禁:{}({r})", dz.zh_name())
+                    } else {
+                        format!("安全发育:{safe_str}")
+                    }
                 }
             }
             TacticalHudMode::Hunt => {
@@ -1606,7 +2754,132 @@ impl TacticalEngine {
             summary_line,
             farm_route: None,
             simulated_enemy_waves: Vec::new(),
+            self_danger_level,
+            self_danger_score,
+            evacuating,
+            evacuation_safe_zones,
+            risk_field_32,
+            threat_tracks,
+            hunt_counter_gank_zones,
         }
+    }
+
+    /// Identifies up to 2 highest-threat enemy backup / counter-gank zones around the top Hunt
+    /// targets so Hunt mode visually shows *where* enemy reinforcements are likely to arrive from.
+    fn compute_hunt_counter_gank_zones(
+        &self,
+        geom: &MapGeometry742a,
+        hunt_targets: &[HuntTargetRec],
+        zone_states: &[ZoneDecisionState],
+        enemy_tower_in_zone: &[bool; TacticalZoneId::COUNT],
+        tracked_enemies: &HashMap<u32, TrackedEnemyMotion>,
+        enemy_base: TacticalZoneId,
+    ) -> Vec<HuntCounterGankZone> {
+        if hunt_targets.is_empty() {
+            return Vec::new();
+        }
+        let mut best_by_zone: [Option<(f32, f32, bool, bool)>; TacticalZoneId::COUNT] =
+            [None; TacticalZoneId::COUNT];
+
+        for target in hunt_targets.iter().take(2) {
+            let pz = target.primary_zone;
+            let pzi = pz.index();
+            let mut candidate_zones = Vec::with_capacity(8);
+            candidate_zones.push((pz, true));
+            for e in &geom.zones[pzi].edges {
+                if !e.via_twin_gate || target.missing_secs >= 6 {
+                    candidate_zones.push((e.to, false));
+                }
+            }
+            for (cz, is_same_zone) in candidate_zones {
+                if cz == enemy_base {
+                    continue;
+                }
+                let czi = cz.index();
+                let mut other_backup = 0.0f32;
+                for other in &self.enemies {
+                    if other.hero_id == target.hero_id {
+                        continue;
+                    }
+                    let om = tracked_enemies.get(&other.hero_id);
+                    if !om.map(|m| m.alive).unwrap_or(true) {
+                        continue;
+                    }
+                    let other_vis = om.map(|m| m.visible_now).unwrap_or(false);
+                    let mass = if other_vis {
+                        other.zone_probs[czi]
+                    } else {
+                        let r = other.joint_probs[czi];
+                        0.75 * r[INTENT_FARM] + 1.15 * r[INTENT_GANK] + 1.40 * r[INTENT_SHADOW]
+                    };
+                    other_backup += mass;
+                }
+                let has_tp_tower = enemy_tower_in_zone[czi];
+                let score = other_backup
+                    + if has_tp_tower && other_backup >= 0.15 {
+                        0.42
+                    } else {
+                        0.0
+                    };
+                let qualifies = score >= 0.48
+                    || (has_tp_tower
+                        && !matches!(target.counter_gank_risk, RiskLevel::Safe)
+                        && other_backup >= 0.20);
+                if !qualifies {
+                    continue;
+                }
+                let replace = best_by_zone[czi]
+                    .map(|(prev_sc, _, _, _)| score > prev_sc)
+                    .unwrap_or(true);
+                if replace {
+                    best_by_zone[czi] = Some((score, other_backup, is_same_zone, has_tp_tower));
+                }
+            }
+        }
+
+        let mut ranked: Vec<(TacticalZoneId, f32, f32, bool, bool)> = best_by_zone
+            .iter()
+            .enumerate()
+            .filter_map(|(zi, opt)| {
+                opt.map(|(sc, bk, same, tw)| (TacticalZoneId::ALL[zi], sc, bk, same, tw))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked
+            .into_iter()
+            .take(2)
+            .map(|(zid, score, other_backup, is_same_zone, has_tp_tower)| {
+                let zs = &zone_states[zid.index()];
+                let anchor_uv = zs.anchor_uv.unwrap_or(zs.center_uv);
+                let risk_level = if score >= 1.35 {
+                    RiskLevel::Critical
+                } else if score >= 0.85 {
+                    RiskLevel::Danger
+                } else {
+                    RiskLevel::Caution
+                };
+                let label_short = if is_same_zone {
+                    if other_backup >= 1.25 {
+                        "多人反蹲".to_string()
+                    } else {
+                        "反蹲".to_string()
+                    }
+                } else if has_tp_tower && other_backup < 0.70 {
+                    "TP援".to_string()
+                } else if other_backup >= 1.25 {
+                    "疑2援".to_string()
+                } else {
+                    "反蹲援".to_string()
+                };
+                HuntCounterGankZone {
+                    zone_id: zid,
+                    anchor_uv,
+                    risk_level,
+                    expected_backup: other_backup,
+                    label_short,
+                }
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1729,15 +3002,7 @@ impl TacticalEngine {
             if az == ally_base {
                 continue;
             }
-            let is_outer = matches!(
-                az,
-                TacticalZoneId::RadiantSafeOuter
-                    | TacticalZoneId::RadiantOffOuter
-                    | TacticalZoneId::DireSafeOuter
-                    | TacticalZoneId::DireOffOuter
-                    | TacticalZoneId::TopLaneMidpoint
-                    | TacticalZoneId::BotLaneMidpoint
-            );
+            let is_outer = az.is_outer_lane();
             let mut exp: f32 = if az.owner_side() == Some(enemy_side) {
                 1.05
             } else if az.owner_side().is_none() {
@@ -1785,13 +3050,12 @@ impl TacticalEngine {
                 w = 0.08;
             } else if z.id.owner_side() == Some(enemy_side) {
                 w += 0.90 + 0.35 * (z.camp_indices.len() as f32).min(5.0);
-                if matches!(
-                    z.id,
-                    TacticalZoneId::RadiantMainJungle
-                        | TacticalZoneId::RadiantTriangle
-                        | TacticalZoneId::DireMainJungle
-                        | TacticalZoneId::DireTriangle
-                ) {
+                if z.id.is_main_jungle()
+                    || matches!(
+                        z.id,
+                        TacticalZoneId::RadiantTriangle | TacticalZoneId::DireTriangle
+                    )
+                {
                     w += 0.45;
                 }
             } else if z.id.owner_side().is_none() {
@@ -1857,6 +3121,8 @@ impl TacticalEngine {
         if !is_alive {
             self.enemies[idx].was_alive = false;
             self.enemies[idx].just_respawned = false;
+            self.enemies[idx].soft_prior_probs = None;
+            self.enemies[idx].soft_obs_weight = 1.0;
             self.enemies[idx].joint_probs = [[0.0; INTENT_COUNT]; TacticalZoneId::COUNT];
             self.enemies[idx].joint_probs[enemy_base.index()] = [1.0, 0.0, 0.0];
             self.enemies[idx].sync_marginals();
@@ -1865,6 +3131,8 @@ impl TacticalEngine {
         if !self.enemies[idx].was_alive {
             self.enemies[idx].was_alive = true;
             self.enemies[idx].just_respawned = true;
+            self.enemies[idx].soft_prior_probs = None;
+            self.enemies[idx].soft_obs_weight = 1.0;
             self.enemies[idx].joint_probs = [[0.0; INTENT_COUNT]; TacticalZoneId::COUNT];
             self.enemies[idx].joint_probs[enemy_base.index()] =
                 role_base_intent_prior(assigned_pos, bias);
@@ -1880,15 +3148,16 @@ impl TacticalEngine {
                     self.enemies[idx].seeded_mid_match_prior = true;
                     self.enemies[idx].just_respawned = false;
                     let init_i = initial_intent_on_sighting(assigned_pos, bias, obs_z, enemy_side);
-                    let mut jp = [[0.0f32; INTENT_COUNT]; TacticalZoneId::COUNT];
-                    let confidence = if m.observation_confidence <= 0.0 {
-                        0.85
+                    let mut obs_jp = [[0.0f32; INTENT_COUNT]; TacticalZoneId::COUNT];
+                    let raw_conf = if m.observation_confidence <= 0.0 {
+                        0.90
                     } else {
-                        m.observation_confidence.clamp(0.55, 1.0)
+                        m.observation_confidence.clamp(0.25, 1.0)
                     };
+                    let confidence = raw_conf.clamp(0.55, 1.0);
                     let center_mass = (0.86 + 0.12 * confidence).clamp(0.88, 0.98);
                     for k in 0..INTENT_COUNT {
-                        jp[obs_z.index()][k] = center_mass * init_i[k];
+                        obs_jp[obs_z.index()][k] = center_mass * init_i[k];
                     }
                     let walk_edges: Vec<_> = geom.zones[obs_z.index()]
                         .edges
@@ -1919,13 +3188,54 @@ impl TacticalEngine {
                         for (to_idx, w) in weights {
                             let share = rem * (w / w_sum.max(1e-5));
                             for k in 0..INTENT_COUNT {
-                                jp[to_idx][k] += share * init_i[k];
+                                obs_jp[to_idx][k] += share * init_i[k];
                             }
                         }
                     } else {
-                        jp[obs_z.index()] = init_i;
+                        obs_jp[obs_z.index()] = init_i;
                     }
-                    self.enemies[idx].joint_probs = jp;
+                    // Bayesian soft observation weight: high-confidence sightings (`>= 0.85`,
+                    // including exact replay observations) or confirmed multi-frame sightings
+                    // anchor sharply (`w = 1.0`), whereas low/mid-confidence single-frame CV
+                    // detections preserve the pre-sighting fog marginal (`soft_prior_probs`) so
+                    // BOTH HMM and stateless `CalibratedGbdt` blend smoothly instead of 100%
+                    // collapsing on a noisy blip.
+                    let soft_w = if raw_conf >= 0.85
+                        || (raw_conf >= 0.68 && m.visible_streak_frames >= 2)
+                    {
+                        1.0
+                    } else {
+                        let t = ((raw_conf - 0.35) / (0.85 - 0.35)).clamp(0.0, 1.0);
+                        let base_w = (t * t * (3.0 - 2.0 * t)).clamp(0.18, 0.95);
+                        if m.visible_streak_frames >= 2 {
+                            (base_w + 0.22).min(0.98)
+                        } else {
+                            base_w
+                        }
+                    };
+                    if soft_w >= 0.999 {
+                        self.enemies[idx].soft_prior_probs = None;
+                        self.enemies[idx].soft_obs_weight = 1.0;
+                        self.enemies[idx].joint_probs = obs_jp;
+                    } else {
+                        let first_soft_frame = self.enemies[idx].soft_prior_probs.is_none();
+                        if first_soft_frame {
+                            self.enemies[idx].soft_prior_probs = Some(self.enemies[idx].zone_probs);
+                            self.enemies[idx].soft_obs_weight = soft_w;
+                        } else {
+                            let prev_w = self.enemies[idx].soft_obs_weight;
+                            self.enemies[idx].soft_obs_weight =
+                                (1.0 - (1.0 - prev_w) * (1.0 - soft_w)).clamp(soft_w, 0.98);
+                        }
+                        let prior = self.enemies[idx].joint_probs;
+                        let mut blended = [[0.0f32; INTENT_COUNT]; TacticalZoneId::COUNT];
+                        for z in 0..TacticalZoneId::COUNT {
+                            for k in 0..INTENT_COUNT {
+                                blended[z][k] = (1.0 - soft_w) * prior[z][k] + soft_w * obs_jp[z][k];
+                            }
+                        }
+                        self.enemies[idx].joint_probs = blended;
+                    }
                     self.enemies[idx].sync_marginals();
                     return;
                 }
@@ -1997,8 +3307,7 @@ impl TacticalEngine {
         let last_zone = motion.and_then(|m| m.last_seen_zone);
         let last_world = motion.and_then(|m| m.last_seen_world);
 
-        let mut eff_ms =
-            self.enemies[idx].base_move_speed + if ctx.clock >= 360 { 45.0 } else { 0.0 };
+        let mut eff_ms = estimate_enemy_move_speed(self.enemies[idx].base_move_speed, ctx.clock);
         let mut has_confirmed_catch_item = false;
         let mut has_confirmed_mobility = false;
         let mut has_confirmed_travel_boots = false;
@@ -2047,6 +3356,7 @@ impl TacticalEngine {
                 self.north_gate_world,
                 self.south_gate_world,
                 &ctx.alive_enemy_tower_worlds,
+                self.enemy_outpost_world,
                 &ctx.bot_creep_worlds,
                 ally_base,
             )
@@ -2098,17 +3408,27 @@ impl TacticalEngine {
                         *v *= 0.35;
                     }
                 }
+                let recent_zone_affinity =
+                    self.enemies[idx].trajectory.normalized_zone_affinity(geom);
                 let query = EnemyFogQuery {
+                    hero_id,
                     assigned_pos,
                     farm_vs_gank_bias: bias,
+                    base_move_speed: self.enemies[idx].base_move_speed,
                     eff_move_speed: eff_ms,
+                    global_reach: self.enemies[idx].profile.global_reach,
                     missing_secs,
                     just_respawned: leaving_fountain,
                     last_seen_zone: last_zone,
                     last_seen_world: last_world,
                     exit_heading,
+                    prev_seen_zone: self.enemies[idx].trajectory.prev_seen_zone,
+                    prev_seen_world: self.enemies[idx].trajectory.prev_seen_world,
+                    recent_zone_affinity,
+                    exit_speed: self.enemies[idx].trajectory.last_exit_speed,
+                    visible_streak_secs: self.enemies[idx].trajectory.last_visible_streak_secs,
                 };
-                let gbdt_probs = model.predict_zone_distribution(
+                let (mut gbdt_probs, gbdt_logits) = model.predict_zone_distribution_with_logits(
                     geom,
                     fog_ctx,
                     &query,
@@ -2116,6 +3436,37 @@ impl TacticalEngine {
                     &eff_vis,
                     ctx.spectator_full_vision,
                 );
+                // If the preceding sighting was a low-confidence unconfirmed CV blip, carry the
+                // Bayesian soft observation weight into the stateless GBDT posterior so a 1-frame
+                // false blip never 100% collapses the pre-blip fog belief on frame T+1.
+                if let Some(pre_prior) = self.enemies[idx].soft_prior_probs {
+                    let base_w = self.enemies[idx].soft_obs_weight.clamp(0.18, 0.98);
+                    let relax = 1.0 - (-missing_secs.max(0.0) / 18.0).exp();
+                    let eff_w = (base_w + (1.0 - base_w) * relax).clamp(0.18, 1.0);
+                    let mut sum = 0.0f32;
+                    for zi in 0..n {
+                        let mut prior_z = pre_prior[zi];
+                        if !ctx.spectator_full_vision && eff_vis[zi] >= 0.45 {
+                            prior_z *= 0.20;
+                        }
+                        let p = eff_w * gbdt_probs[zi] + (1.0 - eff_w) * prior_z;
+                        gbdt_probs[zi] = p;
+                        sum += p;
+                    }
+                    if sum > 1e-6 {
+                        for p in &mut gbdt_probs {
+                            *p /= sum;
+                        }
+                    }
+                    if eff_w >= 0.98 {
+                        self.enemies[idx].soft_prior_probs = None;
+                        self.enemies[idx].soft_obs_weight = 1.0;
+                    }
+                    // Keep Stage-2 from overriding the soft-blended posterior.
+                    self.enemies[idx].stage1_logits = None;
+                } else {
+                    self.enemies[idx].stage1_logits = Some(gbdt_logits);
+                }
                 // Preserve exact calibrated GBDT marginal probabilities while computing
                 // zone-conditioned tactical intent shares (Farm / Gank / Shadow) for HUD labels
                 // and counter-gank risk scoring.
@@ -2259,19 +3610,9 @@ impl TacticalEngine {
                     shortest_travel = shortest_travel.min(t_sec);
                 }
 
-                let is_outer_or_river = matches!(
-                    z.id,
-                    TacticalZoneId::RadiantSafeOuter
-                        | TacticalZoneId::RadiantOffOuter
-                        | TacticalZoneId::DireSafeOuter
-                        | TacticalZoneId::DireOffOuter
-                        | TacticalZoneId::TopLaneMidpoint
-                        | TacticalZoneId::BotLaneMidpoint
-                        | TacticalZoneId::TopRiverRoshan
-                        | TacticalZoneId::MidRiver
-                        | TacticalZoneId::BotRiverRoshan
-                        | TacticalZoneId::RiverFloodedMid
-                );
+                let is_outer_or_river = z.id.is_outer_lane()
+                    || z.id.is_contested_river()
+                    || z.id.is_flooded_river();
 
                 for intent in 0..INTENT_COUNT {
                     let mass = after_switch[zi][intent];
@@ -2604,7 +3945,7 @@ impl TacticalEngine {
         item_store: &EnemyItemStore,
         hero_db: &dyn HeroNameResolver,
         unaccounted_enemies: usize,
-    ) -> (RiskLevel, Vec<GlobalAlert>) {
+    ) -> (RiskLevel, Vec<GlobalAlert>, bool) {
         let mut alerts = Vec::new();
         let mut risk = RiskLevel::Safe;
 
@@ -2708,7 +4049,7 @@ impl TacticalEngine {
             }
         }
 
-        (risk, alerts)
+        (risk, alerts, recent_smoke_delta)
     }
 
     fn score_hunt_targets(
@@ -3148,6 +4489,188 @@ impl TacticalEngine {
     }
 }
 
+/// Builds a smooth, coordinate-driven, terrain-carved 32x32 continuous overview-UV threat field
+/// (`[0.0..=1.0]` per cell) combining:
+/// 1. Exact world-coordinate kernels for visible enemies (smooth pixel-by-pixel tracking, zero
+///    zone-centroid snapping).
+/// 2. Heading-projected expanding kernels for freshly missing enemies (`<= 16s`).
+/// 3. Actionable micro-zone fog/smoke convergence kernels at dynamic `anchor_uv`.
+#[allow(clippy::too_many_arguments)]
+fn build_continuous_risk_field_32(
+    geom: &MapGeometry742a,
+    zone_states: &[ZoneDecisionState],
+    top_danger_zones: &[TacticalZoneId],
+    direct_threat_zone: &[bool; TacticalZoneId::COUNT],
+    enemies: &[EnemyDiffusionSlot],
+    tracked_enemies: &HashMap<u32, TrackedEnemyMotion>,
+    hero_threats: &HashMap<u32, f32>,
+    clock: i32,
+    alive_ally_tower_uvs: &[[f32; 2]],
+    vision_grid: &crate::vision::VisionGrid32,
+    ally_base: TacticalZoneId,
+    enemy_base: TacticalZoneId,
+    smoke_risk: RiskLevel,
+    include_visible: bool,
+) -> [f32; 32 * 32] {
+    let mut kernels: Vec<([f32; 2], f32, f32, bool)> = Vec::with_capacity(12);
+    let smoke_active = matches!(smoke_risk, RiskLevel::Danger | RiskLevel::Critical);
+    let enemy_base_uv = geom.zones[enemy_base.index()].center_uv;
+
+    // Layer 1 & 2: Exact coordinate-driven visible (optional) & freshly-missing enemy kernels
+    for slot in enemies {
+        let Some(m) = tracked_enemies.get(&slot.hero_id) else {
+            continue;
+        };
+        if !m.alive {
+            continue;
+        }
+        let threat_w = (hero_threats.get(&slot.hero_id).copied().unwrap_or(1.0) / 1.8)
+            .clamp(0.55, 1.35);
+        if m.visible_now {
+            if !include_visible {
+                continue;
+            }
+            let uv = m
+                .last_seen_uv
+                .or_else(|| {
+                    m.last_seen_world
+                        .map(|w| geom.overview.world_to_uv(w[0], w[1]))
+                });
+            if let Some(uv) = uv {
+                let d_eb = ((uv[0] - enemy_base_uv[0]).powi(2)
+                    + (uv[1] - enemy_base_uv[1]).powi(2))
+                .sqrt();
+                if d_eb > 0.08 {
+                    let vis_cred = if m.observation_confidence <= 0.0
+                        || m.observation_confidence >= 0.72
+                        || m.visible_streak_frames >= 2
+                    {
+                        1.0
+                    } else {
+                        (m.observation_confidence / 0.72).clamp(0.45, 1.0)
+                    };
+                    let inten = (0.58 * threat_w * vis_cred).clamp(0.32, 0.86);
+                    kernels.push((uv, 0.040, inten, true));
+                }
+            }
+        } else if m.last_seen_clock.is_some() && m.missing_secs <= 16.0 {
+            if let Some(lw) = m.last_seen_world {
+                let mut proj_w = lw;
+                if let Some((hvec, hconf)) = resolve_exit_heading(Some(m)) {
+                    if hconf >= 0.35 {
+                        let eff_ms = estimate_enemy_move_speed(slot.base_move_speed, clock);
+                        let step_d = (m.missing_secs * eff_ms * 0.45 * hconf).min(1800.0);
+                        proj_w = [lw[0] + hvec[0] * step_d, lw[1] + hvec[1] * step_d];
+                    }
+                }
+                let uv = geom.overview.world_to_uv(proj_w[0], proj_w[1]);
+                let d_eb = ((uv[0] - enemy_base_uv[0]).powi(2)
+                    + (uv[1] - enemy_base_uv[1]).powi(2))
+                .sqrt();
+                if d_eb > 0.08 {
+                    let sigma = (0.044 + 0.0018 * m.missing_secs).clamp(0.044, 0.072);
+                    let decay = (1.0 - m.missing_secs / 24.0).clamp(0.42, 1.0);
+                    let smoke_mul = if smoke_active { 1.18 } else { 1.0 };
+                    let inten = (0.52 * threat_w * decay * smoke_mul).clamp(0.38, 0.82);
+                    kernels.push((uv, sigma, inten, false));
+                }
+            }
+        }
+    }
+
+    // Layer 3: Actionable micro-zone fog/smoke convergence kernels
+    let mut zone_kernels: Vec<([f32; 2], f32, f32, bool)> = Vec::with_capacity(6);
+    for z in zone_states {
+        if z.zone_id == ally_base || z.zone_id == enemy_base {
+            continue;
+        }
+        let is_fog_source = matches!(
+            z.threat_source,
+            ZoneThreatSource::FogAmbush | ZoneThreatSource::SmokeFog
+        );
+        if !include_visible && !is_fog_source {
+            continue;
+        }
+        let in_top = top_danger_zones.contains(&z.zone_id);
+        let actionable = if include_visible {
+            in_top || (is_fog_source && z.danger_score >= ZONE_RISK_DANGER_MIN)
+        } else {
+            is_fog_source && z.danger_score >= OVERLAY_CAUTION_DISPLAY_MIN
+        };
+        if !actionable || z.danger_score < OVERLAY_CAUTION_DISPLAY_MIN {
+            continue;
+        }
+        let uv = z.anchor_uv.unwrap_or(z.center_uv);
+        let sigma = (z.radius_uv * 0.62).clamp(0.038, 0.068);
+        let intensity = if matches!(z.threat_source, ZoneThreatSource::SmokeFog)
+            && smoke_risk == RiskLevel::Critical
+        {
+            z.danger_score.max(0.76)
+        } else {
+            z.danger_score
+        };
+        let is_direct = include_visible && direct_threat_zone[z.zone_id.index()];
+        zone_kernels.push((uv, sigma, intensity, is_direct));
+    }
+    zone_kernels.sort_by(|a, b| b.2.total_cmp(&a.2));
+    zone_kernels.truncate(if include_visible { 4 } else { 6 });
+    kernels.extend(zone_kernels);
+
+    let mut grid = [0.0f32; 32 * 32];
+    if kernels.is_empty() {
+        return grid;
+    }
+
+    let ally_base_uv = geom.zones[ally_base.index()].center_uv;
+    for gy in 0..32usize {
+        let v = (gy as f32 + 0.5) / 32.0;
+        for gx in 0..32usize {
+            let u = (gx as f32 + 0.5) / 32.0;
+            // Never paint threat cloud inside own fountain/highground core
+            let db_u = u - ally_base_uv[0];
+            let db_v = v - ally_base_uv[1];
+            if db_u * db_u + db_v * db_v <= 0.072 * 0.072 {
+                continue;
+            }
+            let mut surv = 1.0f32;
+            let mut has_direct_here = false;
+            for &(kuv, sig, inten, is_dir) in &kernels {
+                let du = u - kuv[0];
+                let dv = v - kuv[1];
+                let d2 = du * du + dv * dv;
+                let cut = sig * 2.35;
+                if d2 > cut * cut {
+                    continue;
+                }
+                let contrib = inten * (-0.5 * d2 / (sig * sig)).exp();
+                surv *= 1.0 - contrib.clamp(0.0, 0.98);
+                if is_dir && d2 <= sig * sig {
+                    has_direct_here = true;
+                }
+            }
+            let mut risk = (1.0 - surv).clamp(0.0, 1.0);
+            if risk < 0.25 {
+                continue;
+            }
+            if !has_direct_here {
+                if !smoke_active && vision_grid.is_uv_visible(u, v) {
+                    risk *= 0.56;
+                }
+                for &tuv in alive_ally_tower_uvs {
+                    let tu = u - tuv[0];
+                    let tv = v - tuv[1];
+                    if tu * tu + tv * tv <= 0.052 * 0.052 {
+                        risk *= 0.62;
+                        break;
+                    }
+                }
+            }
+            grid[gy * 32 + gx] = risk;
+        }
+    }
+    grid
+}
+
 fn estimate_zone_approach_secs(
     geom: &MapGeometry742a,
     from_world: [f32; 2],
@@ -3365,7 +4888,7 @@ impl ReplayBenchEvaluator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::map_data::{
         CampOrigin, CampTier, MapOverviewBounds, NeutralCampAnchor, TacticalZone, TowerAnchor,
@@ -3374,7 +4897,7 @@ mod tests {
     use crate::types::{FallbackHeroNames, SpectatorHeroTruth};
     use crate::vision::{CreepFrontState, VisionGrid32};
 
-    fn test_geom() -> MapGeometry742a {
+    pub(crate) fn test_geom() -> MapGeometry742a {
         let overview = MapOverviewBounds {
             patch: TARGET_DOTA_PATCH.to_string(),
             pos_x: -9472.0,
@@ -3382,27 +4905,38 @@ mod tests {
             scale: 18.5,
             overview_res: 1024.0,
         };
-        // Authentic 7.42a VPK zone centers & radii (from maps/dota.vpk, matching golden_7.42a.json.gz)
+        // Authentic 7.42a VPK 29-micro-zone centers & radii (derived from local maps/dota.vpk)
         let authentic_742a_layout = |id: TacticalZoneId| -> ([f32; 2], f32) {
             match id {
-                TacticalZoneId::RadiantBase => ([0.106, 0.866], 2400.0),
-                TacticalZoneId::RadiantMainJungle => ([0.482, 0.729], 2100.0),
-                TacticalZoneId::RadiantTriangle => ([0.235, 0.505], 1900.0),
-                TacticalZoneId::RadiantSafeOuter => ([0.702, 0.891], 2000.0),
-                TacticalZoneId::RadiantOffOuter => ([0.161, 0.474], 1950.0),
-                TacticalZoneId::RadiantTormentor => ([0.896, 0.733], 1650.0),
-                TacticalZoneId::DireBase => ([0.878, 0.152], 2400.0),
-                TacticalZoneId::DireMainJungle => ([0.525, 0.294], 2100.0),
-                TacticalZoneId::DireTriangle => ([0.730, 0.497], 1900.0),
-                TacticalZoneId::DireSafeOuter => ([0.286, 0.117], 2000.0),
-                TacticalZoneId::DireOffOuter => ([0.834, 0.549], 1950.0),
-                TacticalZoneId::DireTormentor => ([0.098, 0.222], 1650.0),
-                TacticalZoneId::TopRiverRoshan => ([0.331, 0.374], 1900.0),
-                TacticalZoneId::MidRiver => ([0.489, 0.510], 1850.0),
-                TacticalZoneId::BotRiverRoshan => ([0.649, 0.645], 1900.0),
-                TacticalZoneId::TopLaneMidpoint => ([0.228, 0.198], 1800.0),
-                TacticalZoneId::BotLaneMidpoint => ([0.803, 0.805], 1800.0),
-                TacticalZoneId::RiverFloodedMid => ([0.301, 0.278], 1750.0),
+                TacticalZoneId::RadiantBase => ([0.106, 0.866], 2100.0),
+                TacticalZoneId::RadiantMidLane => ([0.388, 0.605], 1450.0),
+                TacticalZoneId::RadiantMainJungle => ([0.409, 0.716], 1550.0),
+                TacticalZoneId::RadiantMainFront => ([0.548, 0.743], 1550.0),
+                TacticalZoneId::RadiantSafeBack => ([0.439, 0.893], 1550.0),
+                TacticalZoneId::RadiantSafeOuter => ([0.702, 0.891], 1600.0),
+                TacticalZoneId::RadiantTriangle => ([0.259, 0.514], 1550.0),
+                TacticalZoneId::RadiantOffLane => ([0.161, 0.474], 1450.0),
+                TacticalZoneId::RadiantOffOuter => ([0.070, 0.529], 1550.0),
+                TacticalZoneId::RadiantTormentor => ([0.896, 0.733], 1500.0),
+                TacticalZoneId::DireBase => ([0.878, 0.152], 2100.0),
+                TacticalZoneId::DireMidLane => ([0.593, 0.418], 1450.0),
+                TacticalZoneId::DireMainJungle => ([0.560, 0.322], 1550.0),
+                TacticalZoneId::DireMainFront => ([0.451, 0.253], 1550.0),
+                TacticalZoneId::DireSafeBack => ([0.539, 0.120], 1550.0),
+                TacticalZoneId::DireSafeOuter => ([0.286, 0.117], 1600.0),
+                TacticalZoneId::DireTriangle => ([0.704, 0.511], 1550.0),
+                TacticalZoneId::DireOffLane => ([0.834, 0.549], 1450.0),
+                TacticalZoneId::DireOffOuter => ([0.932, 0.500], 1550.0),
+                TacticalZoneId::DireTormentor => ([0.098, 0.222], 1500.0),
+                TacticalZoneId::TopRiverRoshan => ([0.331, 0.374], 1450.0),
+                TacticalZoneId::TopPowerRune => ([0.413, 0.441], 1350.0),
+                TacticalZoneId::MidRiver => ([0.489, 0.510], 1350.0),
+                TacticalZoneId::BotPowerRune => ([0.562, 0.564], 1350.0),
+                TacticalZoneId::BotRiverRoshan => ([0.649, 0.645], 1450.0),
+                TacticalZoneId::TopLaneMidpoint => ([0.228, 0.198], 1550.0),
+                TacticalZoneId::BotLaneMidpoint => ([0.803, 0.805], 1550.0),
+                TacticalZoneId::RiverFloodedMid => ([0.301, 0.278], 1450.0),
+                TacticalZoneId::RiverFloodedBot => ([0.728, 0.730], 1450.0),
             }
         };
         let mut zones: Vec<TacticalZone> = TacticalZoneId::ALL
@@ -3429,41 +4963,77 @@ mod tests {
             })
             .collect();
 
-        // Connect adjacent zones cleanly
+        // Connect adjacent 29-zone corridors cleanly
         let pairs = [
-            (TacticalZoneId::MidRiver, TacticalZoneId::RadiantMainJungle),
-            (TacticalZoneId::MidRiver, TacticalZoneId::RadiantTriangle),
-            (TacticalZoneId::MidRiver, TacticalZoneId::DireMainJungle),
-            (TacticalZoneId::MidRiver, TacticalZoneId::DireTriangle),
+            (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantMidLane),
+            (
+                TacticalZoneId::RadiantBase,
+                TacticalZoneId::RadiantMainJungle,
+            ),
+            (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantSafeBack),
+            (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantTriangle),
+            (TacticalZoneId::RadiantBase, TacticalZoneId::RadiantOffLane),
+            (TacticalZoneId::RadiantMidLane, TacticalZoneId::MidRiver),
+            (TacticalZoneId::RadiantMidLane, TacticalZoneId::RadiantMainJungle),
+            (TacticalZoneId::RadiantMidLane, TacticalZoneId::RadiantTriangle),
+            (TacticalZoneId::RadiantMidLane, TacticalZoneId::TopPowerRune),
+            (TacticalZoneId::RadiantMidLane, TacticalZoneId::BotPowerRune),
             (
                 TacticalZoneId::RadiantMainJungle,
+                TacticalZoneId::RadiantMainFront,
+            ),
+            (
+                TacticalZoneId::RadiantMainJungle,
+                TacticalZoneId::RadiantSafeBack,
+            ),
+            (TacticalZoneId::RadiantMainJungle, TacticalZoneId::BotPowerRune),
+            (
+                TacticalZoneId::RadiantMainFront,
                 TacticalZoneId::RadiantSafeOuter,
             ),
+            (TacticalZoneId::RadiantMainFront, TacticalZoneId::BotRiverRoshan),
+            (TacticalZoneId::RadiantMainFront, TacticalZoneId::RiverFloodedBot),
             (
-                TacticalZoneId::RadiantTriangle,
-                TacticalZoneId::RadiantOffOuter,
-            ),
-            (
-                TacticalZoneId::DireMainJungle,
-                TacticalZoneId::DireSafeOuter,
-            ),
-            (TacticalZoneId::DireTriangle, TacticalZoneId::DireOffOuter),
-            (
-                TacticalZoneId::RadiantOffOuter,
-                TacticalZoneId::TopLaneMidpoint,
-            ),
-            (
-                TacticalZoneId::DireSafeOuter,
-                TacticalZoneId::TopLaneMidpoint,
-            ),
-            (
+                TacticalZoneId::RadiantSafeBack,
                 TacticalZoneId::RadiantSafeOuter,
-                TacticalZoneId::BotLaneMidpoint,
             ),
-            (
-                TacticalZoneId::DireOffOuter,
-                TacticalZoneId::BotLaneMidpoint,
-            ),
+            (TacticalZoneId::RadiantTriangle, TacticalZoneId::RadiantOffLane),
+            (TacticalZoneId::RadiantTriangle, TacticalZoneId::TopPowerRune),
+            (TacticalZoneId::RadiantTriangle, TacticalZoneId::TopRiverRoshan),
+            (TacticalZoneId::RadiantOffLane, TacticalZoneId::RadiantOffOuter),
+            (TacticalZoneId::RadiantOffLane, TacticalZoneId::TopLaneMidpoint),
+            (TacticalZoneId::RadiantSafeOuter, TacticalZoneId::BotLaneMidpoint),
+            (TacticalZoneId::RadiantSafeOuter, TacticalZoneId::RadiantTormentor),
+            (TacticalZoneId::DireBase, TacticalZoneId::DireMidLane),
+            (TacticalZoneId::DireBase, TacticalZoneId::DireMainJungle),
+            (TacticalZoneId::DireBase, TacticalZoneId::DireSafeBack),
+            (TacticalZoneId::DireBase, TacticalZoneId::DireTriangle),
+            (TacticalZoneId::DireBase, TacticalZoneId::DireOffLane),
+            (TacticalZoneId::DireMidLane, TacticalZoneId::MidRiver),
+            (TacticalZoneId::DireMidLane, TacticalZoneId::DireMainJungle),
+            (TacticalZoneId::DireMidLane, TacticalZoneId::DireTriangle),
+            (TacticalZoneId::DireMidLane, TacticalZoneId::TopPowerRune),
+            (TacticalZoneId::DireMidLane, TacticalZoneId::BotPowerRune),
+            (TacticalZoneId::DireMainJungle, TacticalZoneId::DireMainFront),
+            (TacticalZoneId::DireMainJungle, TacticalZoneId::DireSafeBack),
+            (TacticalZoneId::DireMainJungle, TacticalZoneId::TopPowerRune),
+            (TacticalZoneId::DireMainFront, TacticalZoneId::DireSafeOuter),
+            (TacticalZoneId::DireMainFront, TacticalZoneId::TopRiverRoshan),
+            (TacticalZoneId::DireMainFront, TacticalZoneId::RiverFloodedMid),
+            (TacticalZoneId::DireSafeBack, TacticalZoneId::DireSafeOuter),
+            (TacticalZoneId::DireTriangle, TacticalZoneId::DireOffLane),
+            (TacticalZoneId::DireTriangle, TacticalZoneId::BotPowerRune),
+            (TacticalZoneId::DireTriangle, TacticalZoneId::BotRiverRoshan),
+            (TacticalZoneId::DireOffLane, TacticalZoneId::DireOffOuter),
+            (TacticalZoneId::DireOffLane, TacticalZoneId::BotLaneMidpoint),
+            (TacticalZoneId::DireSafeOuter, TacticalZoneId::TopLaneMidpoint),
+            (TacticalZoneId::DireSafeOuter, TacticalZoneId::DireTormentor),
+            (TacticalZoneId::TopRiverRoshan, TacticalZoneId::TopPowerRune),
+            (TacticalZoneId::TopPowerRune, TacticalZoneId::MidRiver),
+            (TacticalZoneId::MidRiver, TacticalZoneId::BotPowerRune),
+            (TacticalZoneId::BotPowerRune, TacticalZoneId::BotRiverRoshan),
+            (TacticalZoneId::TopRiverRoshan, TacticalZoneId::RiverFloodedMid),
+            (TacticalZoneId::BotRiverRoshan, TacticalZoneId::RiverFloodedBot),
         ];
         for (a, b) in pairs {
             zones[a.index()].edges.push(ZoneEdge {
@@ -3541,6 +5111,7 @@ mod tests {
             lane_splines: [Vec::new(), Vec::new(), Vec::new()],
             zones,
             hero_move_speeds: HashMap::from([(2, 315.0), (17, 285.0), (26, 290.0), (94, 275.0)]),
+            grid_nav: None,
         }
     }
 
@@ -3858,13 +5429,13 @@ mod tests {
         ));
         let mm_calm = empty_minimap_frame();
 
-        // Storm + Axe + Lion last seen in DireOffOuter (1 hop from BotLaneMidpoint), then fogged 14s
+        // Storm + Axe + Lion last seen in DireOffLane (1 hop from BotLaneMidpoint), then fogged 14s
         let mut tracked_vis = HashMap::new();
         for hid in [17u32, 2, 26] {
             let mut m = TrackedEnemyMotion::new(hid);
             m.visible_now = true;
-            m.last_seen_zone = Some(TacticalZoneId::DireOffOuter);
-            m.last_seen_world = Some(geom.zones[TacticalZoneId::DireOffOuter.index()].center_world);
+            m.last_seen_zone = Some(TacticalZoneId::DireOffLane);
+            m.last_seen_world = Some(geom.zones[TacticalZoneId::DireOffLane.index()].center_world);
             m.last_seen_clock = Some(900);
             tracked_vis.insert(hid, m);
         }
@@ -3950,7 +5521,7 @@ mod tests {
         let gank_exp = engine_exposed.enemy_intent_shares(17).unwrap()[INTENT_GANK];
         let gank_calm = engine_calm.enemy_intent_shares(17).unwrap()[INTENT_GANK];
         assert!(
-            bot_danger_exp > bot_danger_calm && gank_exp > gank_calm + 0.05,
+            bot_danger_exp > bot_danger_calm + 0.03 && gank_exp > gank_calm + 0.04,
             "exposed ally core on minimap should increase Gank intent & target-zone danger: danger={bot_danger_exp:.3} vs {bot_danger_calm:.3}, gank={gank_exp:.3} vs {gank_calm:.3}"
         );
     }
@@ -4133,9 +5704,11 @@ mod tests {
             ));
         }
         let lion_shadow = engine.enemy_intent_shares(26).unwrap()[INTENT_SHADOW];
-        let lion_local = engine.enemy_zone_probs(26).unwrap()
-            [TacticalZoneId::BotLaneMidpoint.index()]
-            + engine.enemy_zone_probs(26).unwrap()[TacticalZoneId::RadiantSafeOuter.index()];
+        let probs_26 = engine.enemy_zone_probs(26).unwrap();
+        let lion_local = probs_26[TacticalZoneId::BotLaneMidpoint.index()]
+            + probs_26[TacticalZoneId::RadiantSafeOuter.index()]
+            + probs_26[TacticalZoneId::RiverFloodedBot.index()]
+            + probs_26[TacticalZoneId::DireOffLane.index()];
         assert!(
             lion_shadow >= 0.45 && lion_local >= 0.65,
             "missing support behind visible pushing carry should hold high Shadow intent: shadow={lion_shadow:.3}, local={lion_local:.3}"
@@ -4340,8 +5913,12 @@ mod tests {
         }
         let probs = engine.enemy_zone_probs(31).unwrap();
         let local_dire = probs[TacticalZoneId::DireMainJungle.index()]
+            + probs[TacticalZoneId::DireMainFront.index()]
+            + probs[TacticalZoneId::DireSafeBack.index()]
             + probs[TacticalZoneId::DireSafeOuter.index()]
+            + probs[TacticalZoneId::DireMidLane.index()]
             + probs[TacticalZoneId::DireBase.index()]
+            + probs[TacticalZoneId::TopPowerRune.index()]
             + probs[TacticalZoneId::TopLaneMidpoint.index()]
             + probs[TacticalZoneId::MidRiver.index()];
         assert!(
@@ -4364,10 +5941,10 @@ mod tests {
 
         // Start in DireMainJungle with ZERO displacement velocity (brief 1-frame ward flash!),
         // differing ONLY in the minimap arrow facing direction:
-        // - West/NW toward DireSafeOuter vs South toward MidRiver.
+        // - West/NW toward DireMainFront vs South toward DireMidLane (both 1-hop neighbors).
         let origin = geom.zones[TacticalZoneId::DireMainJungle.index()].center_world;
-        let to_safe = geom.zones[TacticalZoneId::DireSafeOuter.index()].center_world;
-        let to_mid = geom.zones[TacticalZoneId::MidRiver.index()].center_world;
+        let to_front = geom.zones[TacticalZoneId::DireMainFront.index()].center_world;
+        let to_mid = geom.zones[TacticalZoneId::DireMidLane.index()].center_world;
         let norm2 = |a: [f32; 2], b: [f32; 2]| {
             let dx = b[0] - a[0];
             let dy = b[1] - a[1];
@@ -4389,7 +5966,7 @@ mod tests {
             map
         };
 
-        let mut t_west = make_track(norm2(origin, to_safe));
+        let mut t_west = make_track(norm2(origin, to_front));
         let mut t_south = make_track(norm2(origin, to_mid));
         let c0 = LiveMapClockState {
             clock_time: 700,
@@ -4457,17 +6034,19 @@ mod tests {
         let pw = engine_west.enemy_zone_probs(31).unwrap();
         let ps = engine_south.enemy_zone_probs(31).unwrap();
         assert!(
-            pw[TacticalZoneId::DireSafeOuter.index()]
-                > ps[TacticalZoneId::DireSafeOuter.index()] + 0.04,
-            "arrow pointing to DireSafeOuter should steer mass there: {:.3} vs {:.3}",
-            pw[TacticalZoneId::DireSafeOuter.index()],
-            ps[TacticalZoneId::DireSafeOuter.index()]
+            pw[TacticalZoneId::DireMainFront.index()]
+                > ps[TacticalZoneId::DireMainFront.index()] + 0.03
+                && pw[TacticalZoneId::DireMainFront.index()]
+                    > ps[TacticalZoneId::DireMainFront.index()] * 1.5,
+            "arrow pointing to DireMainFront should steer mass there (>1.5x and +0.03): {:.3} vs {:.3}",
+            pw[TacticalZoneId::DireMainFront.index()],
+            ps[TacticalZoneId::DireMainFront.index()]
         );
         assert!(
-            ps[TacticalZoneId::MidRiver.index()] > pw[TacticalZoneId::MidRiver.index()] + 0.04,
-            "arrow pointing to MidRiver should steer mass there: {:.3} vs {:.3}",
-            ps[TacticalZoneId::MidRiver.index()],
-            pw[TacticalZoneId::MidRiver.index()]
+            ps[TacticalZoneId::DireMidLane.index()] > pw[TacticalZoneId::DireMidLane.index()] + 0.03,
+            "arrow pointing to DireMidLane should steer mass there: {:.3} vs {:.3}",
+            ps[TacticalZoneId::DireMidLane.index()],
+            pw[TacticalZoneId::DireMidLane.index()]
         );
     }
 
@@ -4827,6 +6406,783 @@ mod tests {
             recs.is_empty(),
             "diffuse <=34% fog belief must not spawn a bouncing Hunt reticle: {:?}",
             recs
+        );
+    }
+
+    #[test]
+    fn smoke_invalidates_observer_ward_safety_and_triggers_evacuation_safe_zones() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let roster = vec![
+            (18, Position::Safe),
+            (17, Position::Mid),
+            (2, Position::Off),
+            (26, Position::SoftSupport),
+            (31, Position::HardSupport),
+        ];
+        let hero_db = FallbackHeroNames;
+
+        // Place self in RadiantMainJungle with an Observer Ward lighting the entire zone,
+        // NO standing tower, and NO allied backup nearby.
+        let r_main = geom.zones[TacticalZoneId::RadiantMainJungle.index()].center_world;
+        let self_hero = SelfLiveHeroState {
+            hero_id: Some(1),
+            alive: true,
+            has_pos: true,
+            xpos: r_main[0],
+            ypos: r_main[1],
+            health_percent: 65,
+            tp_ready: true,
+            ..Default::default()
+        };
+        let mut mm = empty_minimap_frame();
+        mm.vision_grid
+            .mark_world_circle(&geom.overview, r_main[0], r_main[1], 2400.0);
+
+        // 4 enemies missing for 15s (triggers Critical smoke risk after 7:00)
+        let mut tracked_smoke = HashMap::new();
+        for (i, &(hid, _)) in roster.iter().enumerate() {
+            let mut m = TrackedEnemyMotion::new(hid);
+            m.alive = true;
+            if i == 0 {
+                m.visible_now = true;
+                m.last_seen_zone = Some(TacticalZoneId::DireSafeOuter);
+                m.last_seen_world =
+                    Some(geom.zones[TacticalZoneId::DireSafeOuter.index()].center_world);
+                m.last_seen_clock = Some(900);
+            } else {
+                m.visible_now = false;
+                m.last_seen_zone = Some(TacticalZoneId::MidRiver);
+                m.last_seen_world = Some(geom.zones[TacticalZoneId::MidRiver.index()].center_world);
+                m.last_seen_clock = Some(885);
+                m.missing_secs = 15.0;
+            }
+            tracked_smoke.insert(hid, m);
+        }
+        let clock = LiveMapClockState {
+            clock_time: 900,
+            daytime: true,
+            ..Default::default()
+        };
+
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let mut eng_smoke = TacticalEngine::new(Side::Radiant, &roster, &geom, priors.clone());
+        let snap_smoke = eng_smoke.evaluate_tick(
+            &geom,
+            &clock,
+            &self_hero,
+            &mm,
+            &tracked_smoke,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        assert_eq!(snap_smoke.smoke_risk, RiskLevel::Critical);
+        let r_main_z = &snap_smoke.zones[TacticalZoneId::RadiantMainJungle.index()];
+        assert!(
+            r_main_z.has_ally_vision,
+            "warded zone should still report has_ally_vision"
+        );
+        assert_eq!(
+            r_main_z.barrier_vision, 0.0,
+            "Critical smoke must zero out observer-ward entry barrier"
+        );
+        assert!(
+            snap_smoke.evacuating,
+            "unprotected carry outside base under Critical smoke must trigger evacuation: self_d={:.3}",
+            snap_smoke.self_danger_score
+        );
+        assert!(
+            !snap_smoke.evacuation_safe_zones.is_empty(),
+            "evacuation mode must provide reachable safe pockets"
+        );
+    }
+
+    #[test]
+    fn fog_ambush_near_self_is_not_crowded_out_by_distant_visible_enemies() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let roster = vec![
+            (18, Position::Safe),        // visible far away on DireSafeOuter
+            (31, Position::HardSupport), // visible far away on TopLaneMidpoint
+            (2, Position::Off),          // missing in fog near RadiantMainJungle
+            (17, Position::Mid),         // missing in fog near RadiantMainJungle
+            (26, Position::SoftSupport), // missing in fog near RadiantMainJungle
+        ];
+        let hero_db = FallbackHeroNames;
+        let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
+        let mm = empty_minimap_frame();
+
+        // Local player farming RadiantMainJungle
+        let r_main = geom.zones[TacticalZoneId::RadiantMainJungle.index()].center_world;
+        let self_hero = SelfLiveHeroState {
+            hero_id: Some(1),
+            alive: true,
+            has_pos: true,
+            xpos: r_main[0],
+            ypos: r_main[1],
+            health_percent: 80,
+            ..Default::default()
+        };
+
+        let mut tracked = HashMap::new();
+        for &(hid, vis_z_opt) in &[
+            (18u32, Some(TacticalZoneId::DireSafeOuter)),
+            (31, Some(TacticalZoneId::TopLaneMidpoint)),
+            (2, None),
+            (17, None),
+            (26, None),
+        ] {
+            let mut m = TrackedEnemyMotion::new(hid);
+            m.alive = true;
+            if let Some(vz) = vis_z_opt {
+                m.visible_now = true;
+                m.last_seen_zone = Some(vz);
+                m.last_seen_world = Some(geom.zones[vz.index()].center_world);
+                m.last_seen_clock = Some(1100);
+            } else {
+                m.visible_now = false;
+                m.last_seen_zone = Some(TacticalZoneId::RadiantMainJungle);
+                m.last_seen_world = Some(r_main);
+                m.last_seen_clock = Some(1089);
+                m.missing_secs = 11.0;
+            }
+            tracked.insert(hid, m);
+        }
+
+        let clock = LiveMapClockState {
+            clock_time: 1100,
+            daytime: true,
+            ..Default::default()
+        };
+        let snap = engine.evaluate_tick(
+            &geom,
+            &clock,
+            &self_hero,
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        assert!(
+            snap.top_danger_zones
+                .contains(&TacticalZoneId::RadiantMainJungle),
+            "fog ambush near local player must NOT be crowded out by distant visible enemies: {:?}",
+            snap.top_danger_zones
+        );
+        let z_state = &snap.zones[TacticalZoneId::RadiantMainJungle.index()];
+        assert!(
+            matches!(
+                z_state.threat_source,
+                ZoneThreatSource::FogAmbush | ZoneThreatSource::SmokeFog
+            ),
+            "expected FogAmbush/SmokeFog threat_source, got {:?}",
+            z_state.threat_source
+        );
+    }
+
+    #[test]
+    fn ally_backup_reduces_zone_danger_and_records_backup_count() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let roster = vec![(2, Position::Off), (26, Position::SoftSupport)];
+        let hero_db = FallbackHeroNames;
+
+        let r_main = geom.zones[TacticalZoneId::RadiantMainJungle.index()].center_world;
+        let self_hero = SelfLiveHeroState {
+            hero_id: Some(1),
+            alive: true,
+            has_pos: true,
+            xpos: r_main[0],
+            ypos: r_main[1],
+            health_percent: 90,
+            ..Default::default()
+        };
+        let mut tracked = HashMap::new();
+        for &(hid, _) in &roster {
+            let mut m = TrackedEnemyMotion::new(hid);
+            m.alive = true;
+            m.visible_now = false;
+            m.last_seen_zone = Some(TacticalZoneId::MidRiver);
+            m.last_seen_world = Some(geom.zones[TacticalZoneId::MidRiver.index()].center_world);
+            m.last_seen_clock = Some(900);
+            m.missing_secs = 8.0;
+            tracked.insert(hid, m);
+        }
+        let clock = LiveMapClockState {
+            clock_time: 908,
+            daytime: true,
+            ..Default::default()
+        };
+
+        let mm_alone = empty_minimap_frame();
+        let mut mm_backed = empty_minimap_frame();
+        // 2 distinct allied cores standing near RadiantMainJungle
+        mm_backed
+            .ally_core_positions
+            .push((10, [r_main[0] + 800.0, r_main[1] + 200.0]));
+        mm_backed
+            .ally_core_positions
+            .push((11, [r_main[0] - 750.0, r_main[1] - 300.0]));
+
+        let mut eng_alone = TacticalEngine::new(Side::Radiant, &roster, &geom, priors.clone());
+        let mut eng_backed = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
+        let snap_alone = eng_alone.evaluate_tick(
+            &geom,
+            &clock,
+            &self_hero,
+            &mm_alone,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        let snap_backed = eng_backed.evaluate_tick(
+            &geom,
+            &clock,
+            &self_hero,
+            &mm_backed,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        let z_alone = &snap_alone.zones[TacticalZoneId::RadiantMainJungle.index()];
+        let z_backed = &snap_backed.zones[TacticalZoneId::RadiantMainJungle.index()];
+        assert_eq!(z_backed.ally_backup_count, 2);
+        assert!(
+            z_backed.danger_score < z_alone.danger_score,
+            "ally backup should reduce pickoff danger: backed={:.3} vs alone={:.3}",
+            z_backed.danger_score,
+            z_alone.danger_score
+        );
+    }
+
+    #[test]
+    fn dynamic_anchor_uv_shifts_toward_sighting_and_builds_risk_field_32() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let roster = vec![(2, Position::Off), (17, Position::Mid), (26, Position::SoftSupport)];
+        let hero_db = FallbackHeroNames;
+        let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
+        let mm = empty_minimap_frame();
+
+        let mid_c = geom.zones[TacticalZoneId::MidRiver.index()].center_world;
+        let off_pt = [mid_c[0] + 1100.0, mid_c[1] + 900.0];
+        let off_uv = geom.overview.world_to_uv(off_pt[0], off_pt[1]);
+        let center_uv = geom.zones[TacticalZoneId::MidRiver.index()].center_uv;
+
+        let mut tracked = HashMap::new();
+        for &(hid, _) in &roster {
+            let mut m = TrackedEnemyMotion::new(hid);
+            m.alive = true;
+            m.visible_now = true;
+            m.last_seen_zone = Some(TacticalZoneId::MidRiver);
+            m.last_seen_world = Some(off_pt);
+            m.last_seen_uv = Some(off_uv);
+            m.last_seen_clock = Some(1000);
+            tracked.insert(hid, m);
+        }
+        let clock = LiveMapClockState {
+            clock_time: 1000,
+            daytime: true,
+            ..Default::default()
+        };
+        let snap = engine.evaluate_tick(
+            &geom,
+            &clock,
+            &SelfLiveHeroState::default(),
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        let mid_z = &snap.zones[TacticalZoneId::MidRiver.index()];
+        let anchor = mid_z
+            .anchor_uv
+            .expect("active danger zone must emit dynamic anchor_uv");
+        let d_off = ((anchor[0] - off_uv[0]).powi(2) + (anchor[1] - off_uv[1]).powi(2)).sqrt();
+        let d_center =
+            ((anchor[0] - center_uv[0]).powi(2) + (anchor[1] - center_uv[1]).powi(2)).sqrt();
+        assert!(
+            d_off < d_center,
+            "dynamic anchor_uv must shift toward actual sighting: d_off={d_off:.4} vs d_center={d_center:.4}"
+        );
+        assert_eq!(
+            snap.risk_field_32.len(),
+            32 * 32,
+            "active danger frame must emit 32x32 continuous risk field"
+        );
+        assert!(
+            snap.risk_field_32.iter().any(|&q| q >= 120),
+            "risk_field_32 must contain elevated cells around the threat anchor"
+        );
+        // Radiant base cell must stay carved to 0
+        let rb_uv = geom.zones[TacticalZoneId::RadiantBase.index()].center_uv;
+        let gx = ((rb_uv[0] * 32.0) as usize).min(31);
+        let gy = ((rb_uv[1] * 32.0) as usize).min(31);
+        assert_eq!(
+            snap.risk_field_32[gy * 32 + gx],
+            0,
+            "Radiant base core must never be painted by threat risk field"
+        );
+    }
+
+    #[test]
+    fn hunt_mode_populates_counter_gank_zones_for_shadowed_target() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let roster = vec![
+            (18, Position::Safe),        // target visible in DireTriangle
+            (26, Position::SoftSupport), // backup lurking in DireMainJungle
+            (31, Position::HardSupport), // backup lurking in DireMainJungle
+        ];
+        let hero_db = FallbackHeroNames;
+        let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
+        let mm = empty_minimap_frame();
+
+        let mut tracked = HashMap::new();
+        let mut sven = TrackedEnemyMotion::new(18);
+        sven.alive = true;
+        sven.visible_now = true;
+        sven.last_seen_zone = Some(TacticalZoneId::DireTriangle);
+        sven.last_seen_world = Some(geom.zones[TacticalZoneId::DireTriangle.index()].center_world);
+        sven.last_seen_uv = Some(geom.zones[TacticalZoneId::DireTriangle.index()].center_uv);
+        sven.last_seen_clock = Some(1000);
+        tracked.insert(18, sven);
+
+        for hid in [26u32, 31] {
+            let mut m = TrackedEnemyMotion::new(hid);
+            m.alive = true;
+            m.visible_now = true;
+            m.last_seen_zone = Some(TacticalZoneId::BotPowerRune);
+            m.last_seen_world =
+                Some(geom.zones[TacticalZoneId::BotPowerRune.index()].center_world);
+            m.last_seen_uv = Some(geom.zones[TacticalZoneId::BotPowerRune.index()].center_uv);
+            m.last_seen_clock = Some(1000);
+            tracked.insert(hid, m);
+        }
+
+        let clock = LiveMapClockState {
+            clock_time: 1000,
+            daytime: true,
+            ..Default::default()
+        };
+        let snap = engine.evaluate_tick(
+            &geom,
+            &clock,
+            &SelfLiveHeroState {
+                hero_id: Some(1),
+                alive: true,
+                has_pos: true,
+                xpos: 0.0,
+                ypos: 0.0,
+                health_percent: 100,
+                ..Default::default()
+            },
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Hunt,
+            true,
+        );
+        assert!(!snap.hunt_targets.is_empty());
+        assert!(
+            snap.hunt_counter_gank_zones
+                .iter()
+                .any(|cg| cg.zone_id == TacticalZoneId::BotPowerRune),
+            "expected BotPowerRune backup counter-gank zone in Hunt mode, got {:?}",
+            snap.hunt_counter_gank_zones
+        );
+    }
+
+    #[test]
+    fn smoke_risk_debounces_single_tick_occlusion_glitch() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let roster = vec![
+            (18, Position::Safe),
+            (17, Position::Mid),
+            (2, Position::Off),
+            (26, Position::SoftSupport),
+            (31, Position::HardSupport),
+        ];
+        let hero_db = FallbackHeroNames;
+        let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
+        let mm = empty_minimap_frame();
+        let self_hero = SelfLiveHeroState::default();
+
+        // Tick 0 (t=900): All 5 enemies visible -> Safe smoke_risk
+        let mut tracked_vis = HashMap::new();
+        for &(hid, _) in &roster {
+            let mut m = TrackedEnemyMotion::new(hid);
+            m.alive = true;
+            m.visible_now = true;
+            m.last_seen_zone = Some(TacticalZoneId::DireMainJungle);
+            m.last_seen_world =
+                Some(geom.zones[TacticalZoneId::DireMainJungle.index()].center_world);
+            m.last_seen_uv = Some(geom.zones[TacticalZoneId::DireMainJungle.index()].center_uv);
+            m.last_seen_clock = Some(900);
+            tracked_vis.insert(hid, m);
+        }
+        let s0 = engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 900,
+                daytime: true,
+                ..Default::default()
+            },
+            &self_hero,
+            &mm,
+            &tracked_vis,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        assert_eq!(s0.smoke_risk, RiskLevel::Safe);
+
+        // Tick 1 (t=901, dt=1.0s < 2.0s debounce): 1-frame occlusion drops 4 enemies missing >= 14s
+        let mut tracked_glitch = tracked_vis.clone();
+        for hid in [17u32, 2, 26, 31] {
+            let m = tracked_glitch.get_mut(&hid).unwrap();
+            m.visible_now = false;
+            m.missing_secs = 14.0;
+        }
+        let s1 = engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 901,
+                daytime: true,
+                ..Default::default()
+            },
+            &self_hero,
+            &mm,
+            &tracked_glitch,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        assert_eq!(
+            s1.smoke_risk,
+            RiskLevel::Safe,
+            "1-second transient occlusion must NOT immediately flash smoke_risk to Critical"
+        );
+
+        // Tick 2 (t=902, total sustained 2.0s): genuine sustained missing now escalates cleanly
+        let s2 = engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 902,
+                daytime: true,
+                ..Default::default()
+            },
+            &self_hero,
+            &mm,
+            &tracked_glitch,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        assert_eq!(
+            s2.smoke_risk,
+            RiskLevel::Critical,
+            "sustained >= 2.0s 4-man fog disappearance must escalate to Critical"
+        );
+    }
+
+    #[test]
+    fn coordinate_driven_risk_field_tracks_visible_enemy_at_exact_uv() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let roster = vec![(2, Position::Off), (17, Position::Mid)];
+        let hero_db = FallbackHeroNames;
+        let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
+        let mm = empty_minimap_frame();
+
+        let exact_uv = [0.62, 0.38];
+        let exact_w = geom.overview.uv_to_world(exact_uv[0], exact_uv[1]);
+        let exact_z = geom.locate_zone(exact_w[0], exact_w[1]);
+        let mut tracked = HashMap::new();
+        for &(hid, _) in &roster {
+            let mut m = TrackedEnemyMotion::new(hid);
+            m.alive = true;
+            m.visible_now = true;
+            m.last_seen_zone = Some(exact_z);
+            m.last_seen_world = Some(exact_w);
+            m.last_seen_uv = Some(exact_uv);
+            m.last_seen_clock = Some(1000);
+            tracked.insert(hid, m);
+        }
+        let snap = engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 1000,
+                daytime: true,
+                ..Default::default()
+            },
+            &SelfLiveHeroState::default(),
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        assert_eq!(snap.risk_field_32.len(), 32 * 32);
+        let gx = ((exact_uv[0] * 32.0) as usize).min(31);
+        let gy = ((exact_uv[1] * 32.0) as usize).min(31);
+        assert!(
+            snap.risk_field_32[gy * 32 + gx] >= 130,
+            "coordinate-driven risk_field_32 must peak directly at enemy exact UV: got {}",
+            snap.risk_field_32[gy * 32 + gx]
+        );
+    }
+
+    #[test]
+    fn danger_zone_dwell_and_evac_schmitt_trigger_prevent_one_second_flicker() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let roster = vec![
+            (18, Position::Safe),
+            (17, Position::Mid),
+            (2, Position::Off),
+            (26, Position::SoftSupport),
+            (31, Position::HardSupport),
+        ];
+        let hero_db = FallbackHeroNames;
+        let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
+        let mm = empty_minimap_frame();
+
+        // Player safely farming RadiantMainJungle while 3 enemies are visibly fighting in MidRiver
+        let r_main = geom.zones[TacticalZoneId::RadiantMainJungle.index()].center_world;
+        let self_hero = SelfLiveHeroState {
+            hero_id: Some(1),
+            alive: true,
+            has_pos: true,
+            xpos: r_main[0],
+            ypos: r_main[1],
+            health_percent: 85,
+            tp_ready: true,
+            ..Default::default()
+        };
+
+        let mut tracked = HashMap::new();
+        for &(hid, vz) in &[
+            (18u32, TacticalZoneId::DireSafeOuter),
+            (31, TacticalZoneId::DireMainJungle),
+            (17, TacticalZoneId::MidRiver),
+            (2, TacticalZoneId::MidRiver),
+            (26, TacticalZoneId::MidRiver),
+        ] {
+            let mut m = TrackedEnemyMotion::new(hid);
+            m.alive = true;
+            m.visible_now = true;
+            m.last_seen_zone = Some(vz);
+            m.last_seen_world = Some(geom.zones[vz.index()].center_world);
+            m.last_seen_uv = Some(geom.zones[vz.index()].center_uv);
+            m.last_seen_clock = Some(1000);
+            tracked.insert(hid, m);
+        }
+
+        // Tick 0: MidRiver enters top_danger_zones cleanly; player is safe (not evacuating)
+        let s0 = engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 1000,
+                daytime: true,
+                ..Default::default()
+            },
+            &self_hero,
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        assert!(s0.top_danger_zones.contains(&TacticalZoneId::MidRiver));
+        assert!(!s0.evacuating);
+
+        // Tick 1 (1s later): 3 enemies briefly enter fog for 1s at MidRiver -> dwell holds MidRiver
+        // in top_danger_zones without dropping or swapping to distant zones
+        for hid in [17u32, 2, 26] {
+            let m = tracked.get_mut(&hid).unwrap();
+            m.visible_now = false;
+            m.missing_secs = 1.0;
+        }
+        let s1 = engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 1001,
+                daytime: true,
+                ..Default::default()
+            },
+            &self_hero,
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        assert!(
+            s1.top_danger_zones.contains(&TacticalZoneId::MidRiver),
+            "3.5s dwell must keep MidRiver locked during brief 1s fog dip: {:?}",
+            s1.top_danger_zones
+        );
+        assert!(
+            !s1.evacuating,
+            "single-tick slight danger bump must not immediately trip evacuating"
+        );
+    }
+
+    #[test]
+    fn calibrated_gbdt_soft_observation_prevents_low_conf_blip_from_collapsing_fog() {
+        let geom = test_geom();
+        let priors = TacticalPriorsCatalog::load_embedded().expect("load priors");
+        let item_store = EnemyItemStore::new(&priors.key_items);
+        let roster = vec![(2, Position::Off)];
+        let hero_db = FallbackHeroNames;
+        let mut engine = TacticalEngine::new(Side::Radiant, &roster, &geom, priors);
+        let mm = empty_minimap_frame();
+        let self_hero = SelfLiveHeroState::default();
+
+        // Tick 0 (t=900): High-confidence sighting in DireTriangle
+        let mut tracked = HashMap::new();
+        let mut axe = TrackedEnemyMotion::new(2);
+        axe.alive = true;
+        axe.visible_now = true;
+        axe.observation_confidence = 0.95;
+        axe.visible_streak_frames = 3;
+        axe.last_seen_zone = Some(TacticalZoneId::DireTriangle);
+        axe.last_seen_world = Some(geom.zones[TacticalZoneId::DireTriangle.index()].center_world);
+        axe.last_seen_uv = Some(geom.zones[TacticalZoneId::DireTriangle.index()].center_uv);
+        axe.last_seen_clock = Some(900);
+        tracked.insert(2, axe);
+        engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 900,
+                daytime: true,
+                ..Default::default()
+            },
+            &self_hero,
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+
+        // Tick 1 (t=905): Enters fog around DireTriangle
+        {
+            let m = tracked.get_mut(&2).unwrap();
+            m.visible_now = false;
+            m.missing_secs = 5.0;
+        }
+        engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 905,
+                daytime: true,
+                ..Default::default()
+            },
+            &self_hero,
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        let prior_dire_tri = engine.enemy_zone_probs(2).unwrap()[TacticalZoneId::DireTriangle.index()];
+        assert!(prior_dire_tri > 0.25);
+
+        // Tick 2 (t=906): Single-frame low-confidence false blip on opposite corner (RadiantSafeOuter)
+        {
+            let m = tracked.get_mut(&2).unwrap();
+            m.visible_now = true;
+            m.observation_confidence = 0.45;
+            m.visible_streak_frames = 1;
+            m.last_seen_zone = Some(TacticalZoneId::RadiantSafeOuter);
+            m.last_seen_world =
+                Some(geom.zones[TacticalZoneId::RadiantSafeOuter.index()].center_world);
+            m.last_seen_uv = Some(geom.zones[TacticalZoneId::RadiantSafeOuter.index()].center_uv);
+            m.last_seen_clock = Some(906);
+            m.missing_secs = 0.0;
+        }
+        engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 906,
+                daytime: true,
+                ..Default::default()
+            },
+            &self_hero,
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        let p_blip_t = engine.enemy_zone_probs(2).unwrap()[TacticalZoneId::RadiantSafeOuter.index()];
+        assert!(
+            p_blip_t < 0.55,
+            "single low-conf frame must not 100% collapse belief onto blip: p={p_blip_t:.3}"
+        );
+
+        // Tick 3 (t=907): Blip vanishes back into fog -> CalibratedGbdt MUST retain pre-blip prior mass
+        {
+            let m = tracked.get_mut(&2).unwrap();
+            m.visible_now = false;
+            m.missing_secs = 1.0;
+        }
+        engine.evaluate_tick(
+            &geom,
+            &LiveMapClockState {
+                clock_time: 907,
+                daytime: true,
+                ..Default::default()
+            },
+            &self_hero,
+            &mm,
+            &tracked,
+            &item_store,
+            &hero_db,
+            TacticalHudMode::Farm,
+            true,
+        );
+        let p_after = engine.enemy_zone_probs(2).unwrap();
+        assert!(
+            p_after[TacticalZoneId::DireTriangle.index()] > 0.15,
+            "CalibratedGbdt must retain pre-blip fog mass on frame T+1 after low-conf blip vanishes: dire_tri={:.3}, blip={:.3}",
+            p_after[TacticalZoneId::DireTriangle.index()],
+            p_after[TacticalZoneId::RadiantSafeOuter.index()]
+        );
+        assert!(
+            p_after[TacticalZoneId::RadiantSafeOuter.index()] < 0.70,
+            "CalibratedGbdt must not 100% collapse onto vanished low-conf blip: {:.3}",
+            p_after[TacticalZoneId::RadiantSafeOuter.index()]
         );
     }
 }

@@ -27,6 +27,7 @@ use crate::minimap_tracker::{MinimapFrameResult, MinimapTracker};
 use crate::solver::{self, RolePriorData};
 use crate::tactical_engine::{
     RiskLevel, TacticalEngine, TacticalPriorsCatalog, TacticalSnapshotPayload, ZoneDecisionState,
+    ZoneThreatSource, ZONE_RISK_CAUTION_MIN, ZONE_RISK_CRITICAL_MIN, ZONE_RISK_DANGER_MIN,
 };
 use crate::vpk;
 use std::collections::HashMap;
@@ -197,11 +198,24 @@ impl LiveTacticalSession {
                 }
                 let roster = reconcile_enemy_rosters(&existing, &disc.roster, cfg, hero_db);
                 let enemy_ids: Vec<u32> = roster.iter().map(|(id, _)| *id).collect();
-                (
-                    roster,
-                    sanitize_topbar_slot_ids(disc.slot_ids, &enemy_ids),
-                    disc.winning_rects.is_some(),
-                )
+                let mut slot_ids = sanitize_topbar_slot_ids(disc.slot_ids, &enemy_ids);
+                // If we preserved a high-confidence 5-hero Draft roster and one slot had a
+                // mismatched topbar read, re-run whitelist slot binding against the Draft heroes
+                // so alive/dead topbar tracking binds all 5 exact slots cleanly.
+                if existing.len() == 5
+                    && slot_ids.iter().flatten().count() < 5
+                    && disc.winning_rects.is_some()
+                {
+                    let wl_disc = discover_enemy_roster_oneshot(
+                        cfg,
+                        hero_db,
+                        handoff.ally_side,
+                        exclude_hero_id,
+                        Some(&enemy_ids),
+                    );
+                    slot_ids = merge_slot_bindings(wl_disc.slot_ids, slot_ids, &enemy_ids);
+                }
+                (roster, slot_ids, disc.winning_rects.is_some())
             } else {
                 (existing, [None; 5], false)
             }
@@ -553,14 +567,10 @@ fn scan_topbar_candidate_rects_in_strip(
     strip_img: &image::RgbaImage,
     strip_rect: NormRect,
     rects: &[NormRect; 5],
-    enemy_side: Side,
+    _enemy_side: Side,
     exclude_hero_id: Option<u32>,
     allowed_ids: Option<&[u32]>,
 ) -> ([Option<u32>; 5], Vec<u32>, f32) {
-    let slant_dir = match enemy_side {
-        Side::Radiant => 1.0,
-        Side::Dire => -1.0,
-    };
     let live_threshold = cfg.match_threshold.max(INGAME_TOPBAR_MIN_THRESHOLD);
     let live_margin = cfg.match_margin.max(INGAME_TOPBAR_MIN_MARGIN);
     let match_thresh = if allowed_ids.is_some() {
@@ -576,13 +586,7 @@ fn scan_topbar_candidate_rects_in_strip(
 
     let outcomes = std::array::from_fn(|idx| {
         let crop = capture::crop_norm_inside_strip(strip_img, rects[idx], strip_rect);
-        matcher.match_slot_sided(
-            &crop,
-            slant_dir,
-            cfg.inner_crop_ratio,
-            match_thresh,
-            match_margin,
-        )
+        matcher.match_ingame_topbar_slot(&crop, cfg.inner_crop_ratio, match_thresh, match_margin)
     });
     resolve_topbar_slot_outcomes(
         &outcomes,
@@ -724,8 +728,14 @@ fn reconcile_enemy_rosters(
         .iter()
         .filter(|id| existing_ids.contains(id))
         .count();
-    let replace_existing = discovered_ids.len() >= 5
-        || (discovered_ids.len() >= 4 && (existing_ids.len() < 5 || overlap <= 1));
+    // Never let a single-frame in-game topbar scan overwrite a complete 5-hero Draft Strategy
+    // roster from the SAME match (overlap >= 3). Only replace `existing` when it is stale from
+    // an older match (overlap <= 1) or incomplete (< 5 heroes).
+    let replace_existing = if existing_ids.len() >= 5 {
+        discovered_ids.len() >= 4 && overlap <= 1
+    } else {
+        discovered_ids.len() > existing_ids.len() || (discovered_ids.len() >= 4 && overlap <= 1)
+    };
 
     let mut ids = if replace_existing {
         discovered_ids
@@ -806,14 +816,19 @@ fn build_spectator_neutral_zones(
                 0.26
             };
             copy.danger_score = d;
-            copy.risk_level = if d >= 0.72 {
+            copy.risk_level = if d >= ZONE_RISK_CRITICAL_MIN {
                 RiskLevel::Critical
-            } else if d >= 0.52 {
+            } else if d >= ZONE_RISK_DANGER_MIN {
                 RiskLevel::Danger
+            } else if d >= ZONE_RISK_CAUTION_MIN {
+                RiskLevel::Caution
             } else {
                 RiskLevel::Safe
             };
             copy.top_threat_hero = None;
+            copy.threat_source = ZoneThreatSource::None;
+            copy.anchor_uv = None;
+            copy.map_tag_short.clear();
             copy
         })
         .collect()
@@ -1337,10 +1352,10 @@ where
                 Duration::from_secs(5)
             };
             let needs_retry = if s.authoritative_roster {
-                !s.topbar_layout_verified && s.roster_retry_count < 4
+                !s.topbar_layout_verified && s.roster_retry_count < 6
             } else {
                 (s.enemy_ids.len() < 5 || bound_slots < s.enemy_ids.len())
-                    && s.roster_retry_count < 6
+                    && s.roster_retry_count < 12
             };
             if dota_fg
                 && needs_retry
@@ -1641,6 +1656,7 @@ where
 
             // 3. 2 Hz enemy top-bar alive/dead scan + 18-zone HMM diffusion & decision push
             if force_emit || now.duration_since(s.last_eval_at) >= Duration::from_millis(500) {
+                let eval_dt_secs = now.duration_since(s.last_eval_at).as_secs_f32().clamp(0.02, 4.0);
                 s.last_eval_at = now;
 
                 if dota_fg && !s.enemy_ids.is_empty() {
@@ -1745,7 +1761,7 @@ where
                         (gsi_my_hero, s.ally_side, self_hero.clone(), None)
                     };
 
-                    let mut snap = s.engine.evaluate_tick(
+                    let mut snap = s.engine.evaluate_tick_with_dt(
                         &s.geom,
                         &map_clock,
                         &effective_self_hero,
@@ -1755,6 +1771,7 @@ where
                         &hero_db,
                         mode,
                         click_through,
+                        Some(eval_dt_secs),
                     );
 
                     // Merge live GSI building HP + minimap outer towers for lane & camp tracking
@@ -1918,7 +1935,14 @@ where
                             // never draw opposite-team red "危" danger rings (which would mark that
                             // hero's own teammates as danger zones!).
                             snap.top_danger_zones.clear();
+                            snap.threat_tracks.clear();
                             snap.hunt_targets.clear();
+                            snap.hunt_counter_gank_zones.clear();
+                            snap.evacuation_safe_zones.clear();
+                            snap.risk_field_32.clear();
+                            snap.evacuating = false;
+                            snap.self_danger_level = RiskLevel::Safe;
+                            snap.self_danger_score = 0.0;
                             snap.smoke_risk = RiskLevel::Safe;
                             snap.global_alerts.clear();
                         }
@@ -1931,8 +1955,39 @@ where
                                     route.summary_short.clone()
                                 };
                                 snap.summary_line = if opposite_side_zones.is_none() {
-                                    if let Some(&dz) = snap.top_danger_zones.first() {
-                                        format!("{} · 禁:{}", base_summary, dz.zh_name())
+                                    if snap.evacuating {
+                                        let evac_str = snap
+                                            .evacuation_safe_zones
+                                            .first()
+                                            .map(|z| z.zh_name())
+                                            .unwrap_or("塔后");
+                                        format!("⚠撤→{evac_str} | {base_summary}")
+                                    } else if let Some(tr) = snap
+                                        .threat_tracks
+                                        .iter()
+                                        .filter(|t| t.confirmed && t.opacity > 0.15)
+                                        .max_by(|a, b| a.score.total_cmp(&b.score))
+                                    {
+                                        if !tr.label.is_empty() {
+                                            format!(
+                                                "{} · 禁:{}({})",
+                                                base_summary,
+                                                tr.zone_id.zh_name(),
+                                                tr.label
+                                            )
+                                        } else {
+                                            format!("{} · 禁:{}", base_summary, tr.zone_id.zh_name())
+                                        }
+                                    } else if let Some(&dz) = snap.top_danger_zones.iter().find(|&&zid| {
+                                        snap.zones[zid.index()].threat_source
+                                            == ZoneThreatSource::Visible
+                                    }) {
+                                        let tag = &snap.zones[dz.index()].map_tag_short;
+                                        if !tag.is_empty() {
+                                            format!("{} · 禁:{}({})", base_summary, dz.zh_name(), tag)
+                                        } else {
+                                            format!("{} · 禁:{}", base_summary, dz.zh_name())
+                                        }
                                     } else {
                                         base_summary
                                     }
@@ -2539,6 +2594,19 @@ mod live_audit_tests {
         let kept = reconcile_enemy_rosters(&existing, &same_partial, &cfg, &hero_db);
         assert_eq!(kept.len(), 5);
         assert!(kept.iter().any(|(id, _)| *id == 126));
+
+        // Same match, 1 hero misread in 1-frame topbar scan (4/5 overlap) -> MUST preserve Draft roster!
+        let same_one_misread = vec![
+            (19, Position::Safe),
+            (21, Position::Mid),
+            (50, Position::HardSupport),
+            (131, Position::SoftSupport),
+            (7, Position::Off),
+        ];
+        let kept_draft = reconcile_enemy_rosters(&existing, &same_one_misread, &cfg, &hero_db);
+        assert_eq!(kept_draft.len(), 5);
+        assert!(kept_draft.iter().any(|(id, _)| *id == 126));
+        assert!(!kept_draft.iter().any(|(id, _)| *id == 131));
 
         // New match, 4 completely different heroes (0 overlap) -> replace stale draft
         let new_match = vec![
@@ -3418,5 +3486,63 @@ mod live_audit_tests {
             total_dets,
             det_jumps
         );
+    }
+
+    #[test]
+    fn real_4k_ingame_topbar_strip_matches_all_five_radiant_heroes() {
+        let strip_path = std::path::Path::new("data/live_spectator_742a/topbar_strip_mid.png");
+        if !strip_path.exists() {
+            return;
+        }
+        let strip = capture::load_image_file(strip_path).expect("load topbar_strip_mid.png");
+        let cfg = AppConfig::load();
+        let hero_db = HeroDb::load_from_cache();
+        let matcher = PortraitMatcher::load_all();
+        if matcher.template_vec_count() == 0 {
+            return;
+        }
+        let hname = |id: u32| -> String {
+            hero_db
+                .heroes
+                .get(&id)
+                .map(|h| h.display_name().to_string())
+                .unwrap_or_else(|| format!("#{id}"))
+        };
+        let (def_rad, def_dire) = config::default_16x9_ingame_topbar_rois();
+        let strip_rect = NormRect::new(0.18, 0.0, 0.64, 0.055);
+        for (lbl, rects) in [
+            ("def_RAD", &def_rad),
+            ("cfg_RAD", &cfg.tactical.ingame_radiant_topbar),
+            ("def_DIRE", &def_dire),
+        ] {
+            let (slots, ids, sc) = scan_topbar_candidate_rects_in_strip(
+                &matcher,
+                &cfg,
+                &strip,
+                strip_rect,
+                rects,
+                Side::Radiant,
+                None,
+                None,
+            );
+            let names: Vec<String> = slots
+                .iter()
+                .map(|o| o.map(&hname).unwrap_or_else(|| "-".into()))
+                .collect();
+            println!("{lbl:8} -> {}/5 sum={sc:.2} | {:?}", ids.len(), names);
+            if lbl == "def_RAD" {
+                // Known 5 Radiant heroes in topbar_strip_mid.png: Slark(93), SK(16), BM(38), DB(135), Lion(26)
+                for expected in [93u32, 16, 38, 135, 26] {
+                    assert!(
+                        ids.contains(&expected),
+                        "def_RAD must detect #{} ({}) cleanly, got {:?} ({:?})",
+                        expected,
+                        hname(expected),
+                        ids,
+                        names
+                    );
+                }
+            }
+        }
     }
 }

@@ -1054,7 +1054,18 @@ fn run_one_scan(
 
     // Automatic Hero-Grid Ban & Grayed-Out Scanner: ONLY loaded during Picking (unloaded in Strategy!).
     let mut bans_changed = false;
+    let mut layout_changed = false;
     let mut grid_debug_img: Option<RgbaImage> = None;
+    let mut picked_set: HashSet<u32> = HashSet::with_capacity(10);
+    for id in observed
+        .iter()
+        .chain(debouncer.committed().iter())
+        .flatten()
+    {
+        picked_set.insert(*id);
+    }
+
+    let mut merged_bans: Option<Vec<u32>> = None;
     if cfg.auto_detect_bans
         && (phase == DraftPhase::Picking || (manual_scan && phase != DraftPhase::Strategy))
     {
@@ -1069,14 +1080,6 @@ fn run_one_scan(
                 config::HudAnchor::Center,
             );
             if let Ok(grid_img) = capture::capture_primary_region_scaled(grid_rect, 1280, 800) {
-                let mut picked_set: HashSet<u32> = HashSet::with_capacity(10);
-                for id in observed
-                    .iter()
-                    .chain(debouncer.committed().iter())
-                    .flatten()
-                {
-                    picked_set.insert(*id);
-                }
                 let unknown_slots: Vec<usize> = match_outcomes
                     .iter()
                     .enumerate()
@@ -1102,26 +1105,21 @@ fn run_one_scan(
                     }
                 }
 
-                let mut merged_bans = grid_out.banned_heroes;
-                if gsi_active {
-                    for &b in &gsi_snap.draft_bans {
-                        if !picked_set.contains(&b) && !merged_bans.contains(&b) {
-                            merged_bans.push(b);
-                        }
-                    }
-                }
-                merged_bans.sort_unstable();
-                merged_bans.dedup();
-                merged_bans.retain(|id| !picked_set.contains(id));
-
-                if merged_bans != *last_bans {
-                    *last_bans = merged_bans;
-                    bans_changed = true;
-                }
                 if grid_out.layout_name != *last_grid_layout {
+                    if let Some(ref name) = grid_out.layout_name {
+                        diagnostics::info(
+                            "英雄网格已锁定",
+                            format!(
+                                "layout={} red_bans={} total_dimmed={}",
+                                name, grid_out.red_banned_count, grid_out.total_gray_or_banned
+                            ),
+                        );
+                    }
                     *last_grid_layout = grid_out.layout_name;
+                    layout_changed = true;
                 }
-                if manual_scan || (bans_changed && !last_bans.is_empty() && !*saved_grid_debug) {
+                merged_bans = Some(grid_out.banned_heroes);
+                if manual_scan || !*saved_grid_debug {
                     grid_debug_img = Some(grid_img);
                     *saved_grid_debug = true;
                 }
@@ -1130,6 +1128,32 @@ fn run_one_scan(
     } else if phase == DraftPhase::Strategy && grid_scanner_opt.is_some() {
         // Hero grid is no longer visible in Strategy Time — immediately release its memory.
         *grid_scanner_opt = None;
+    }
+
+    // Always merge official GSI draft bans (e.g. Captains Mode / Spectator) even if grid capture skipped.
+    let mut final_bans = merged_bans.unwrap_or_else(|| last_bans.clone());
+    if gsi_active {
+        for &b in &gsi_snap.draft_bans {
+            if !picked_set.contains(&b) && !final_bans.contains(&b) {
+                final_bans.push(b);
+            }
+        }
+    }
+    final_bans.sort_unstable();
+    final_bans.dedup();
+    final_bans.retain(|id| !picked_set.contains(id));
+    if final_bans != *last_bans {
+        diagnostics::info(
+            "禁选列表更新",
+            format!(
+                "count={} layout={:?} ids={:?}",
+                final_bans.len(),
+                last_grid_layout,
+                final_bans
+            ),
+        );
+        *last_bans = final_bans;
+        bans_changed = true;
     }
 
     // Identify YOU only after the draft has entered Strategy Time. GSI's hero block can be
@@ -1313,6 +1337,7 @@ fn run_one_scan(
     if !changed
         && !roles_changed
         && !bans_changed
+        && !layout_changed
         && !auto_reset
         && !entered_draft
         && !phase_became_strategy
@@ -2453,6 +2478,13 @@ impl AppState {
                 summary_line: "7.42a 叠加就绪 · F6 切换 · Ctrl+F6 解锁".to_string(),
                 farm_route: None,
                 simulated_enemy_waves: Vec::new(),
+                self_danger_level: RiskLevel::Safe,
+                self_danger_score: 0.0,
+                evacuating: false,
+                evacuation_safe_zones: Vec::new(),
+                risk_field_32: Vec::new(),
+                threat_tracks: Vec::new(),
+                hunt_counter_gank_zones: Vec::new(),
             }
         };
         snap.mode = self.tactical_mode;
@@ -2896,6 +2928,7 @@ fn main() {
                             state.detected_bans.clear();
                             state.manual_ban_added.clear();
                             state.manual_ban_removed.clear();
+                            state.grid_layout_name = None;
                             state.manual_ally_slots = [None; 5];
                             state.manual_ally_cleared = [false; 5];
                             state.manual_enemy_added.clear();
@@ -3071,6 +3104,7 @@ fn main() {
                             state.detected_bans.clear();
                             state.manual_ban_added.clear();
                             state.manual_ban_removed.clear();
+                            state.grid_layout_name = None;
                             state.build_advice = None;
                             state.last_auto_build_key.clear();
                             state.my_hero_id = None;

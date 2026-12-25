@@ -156,6 +156,55 @@ impl VisionGrid32 {
             lit as f32 / total as f32
         }
     }
+
+    /// Computes `[0..1]` corridor/entry vision barrier for `zone_id`: fraction of likely threat
+    /// approach edges (non-Twin-Gate neighbors flagged in `threat_corridors` or belonging to a
+    /// different half of the map) whose choke segment is currently lit by ally vision.
+    ///
+    /// In Dota 2, a single river/stair choke ward can protect an entire jungle even when internal
+    /// area coverage (`zone_coverage`) is below 0.25. Callers MUST attenuate/zero this under
+    /// Smoke of Deceit, since Observer Wards do not reveal smoked heroes.
+    pub fn zone_corridor_barrier(
+        &self,
+        geom: &MapGeometry742a,
+        zone_id: TacticalZoneId,
+        threat_corridors: &[bool; TacticalZoneId::COUNT],
+    ) -> f32 {
+        let z = &geom.zones[zone_id.index()];
+        let mut checked = 0usize;
+        let mut sealed = 0usize;
+        for edge in &z.edges {
+            if edge.via_twin_gate {
+                continue;
+            }
+            let nb_idx = edge.to.index();
+            let is_approach = threat_corridors[nb_idx] || edge.to.owner_side() != z.owner_side;
+            if !is_approach {
+                continue;
+            }
+            checked += 1;
+            let nb = &geom.zones[nb_idx];
+            // Sample 3 choke points along the corridor between zone center and approach neighbor.
+            let mut corridor_lit = false;
+            for t in [0.35f32, 0.55, 0.75] {
+                let wx = z.center_world[0] + (nb.center_world[0] - z.center_world[0]) * t;
+                let wy = z.center_world[1] + (nb.center_world[1] - z.center_world[1]) * t;
+                let [u, v] = geom.overview.world_to_uv(wx, wy);
+                if self.is_uv_visible(u, v) {
+                    corridor_lit = true;
+                    break;
+                }
+            }
+            if corridor_lit {
+                sealed += 1;
+            }
+        }
+        if checked == 0 {
+            0.0
+        } else {
+            sealed as f32 / checked as f32
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -261,5 +310,88 @@ impl Default for MinimapFrameResult {
             camp_icon_probes: Vec::new(),
             zone_crowded_enemy_floor: [0; TacticalZoneId::COUNT],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map_data::{MapOverviewBounds, TacticalZone, ZoneEdge};
+    use crate::types::TARGET_DOTA_PATCH;
+
+    #[test]
+    fn corridor_barrier_detects_entry_ward_even_when_zone_center_is_dark() {
+        let overview = MapOverviewBounds {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            pos_x: -8288.0,
+            pos_y: 8288.0,
+            scale: 16.0,
+            overview_res: 1024.0,
+        };
+        let mut zones = Vec::with_capacity(TacticalZoneId::COUNT);
+        for zid in TacticalZoneId::ALL {
+            let cw = match zid {
+                TacticalZoneId::RadiantMainJungle => [-1500.0, -3500.0],
+                TacticalZoneId::MidRiver => [0.0, 0.0],
+                _ => [-6000.0, -6000.0],
+            };
+            let edges = if zid == TacticalZoneId::RadiantMainJungle {
+                vec![ZoneEdge {
+                    to: TacticalZoneId::MidRiver,
+                    walk_distance: 3800.0,
+                    via_twin_gate: false,
+                    twin_gate_channel_sec: 0.0,
+                }]
+            } else {
+                Vec::new()
+            };
+            zones.push(TacticalZone {
+                id: zid,
+                zh_name: zid.zh_name().to_string(),
+                owner_side: zid.owner_side(),
+                center_world: cw,
+                center_uv: overview.world_to_uv(cw[0], cw[1]),
+                radius_world: 1900.0,
+                tower_names: Vec::new(),
+                camp_indices: Vec::new(),
+                is_dead_lane_for: None,
+                edges,
+            });
+        }
+        let geom = MapGeometry742a {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            schema_version: 2,
+            source_map_vpk_len: 0,
+            source_map_vpk_mtime: 0,
+            overview: overview.clone(),
+            towers: Vec::new(),
+            camps: Vec::new(),
+            objectives: Vec::new(),
+            lane_splines: [Vec::new(), Vec::new(), Vec::new()],
+            zones,
+            hero_move_speeds: HashMap::new(),
+            grid_nav: None,
+        };
+
+        // Light ONLY the choke midpoint between RadiantMainJungle and MidRiver (radius 750u)
+        let mut vg = VisionGrid32::default();
+        vg.mark_world_circle(&overview, -750.0, -1750.0, 750.0);
+        let mut threat_corridors = [false; TacticalZoneId::COUNT];
+        threat_corridors[TacticalZoneId::MidRiver.index()] = true;
+
+        let cov = vg.zone_coverage(&geom, TacticalZoneId::RadiantMainJungle);
+        let barrier = vg.zone_corridor_barrier(
+            &geom,
+            TacticalZoneId::RadiantMainJungle,
+            &threat_corridors,
+        );
+        assert!(
+            cov < 0.25,
+            "zone center should still be mostly dark, got cov={cov:.3}"
+        );
+        assert!(
+            barrier >= 0.99,
+            "entry choke ward must seal the MidRiver corridor even when center is dark, got {barrier:.3}"
+        );
     }
 }

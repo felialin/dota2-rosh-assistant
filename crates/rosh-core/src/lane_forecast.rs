@@ -1022,6 +1022,7 @@ mod tests {
             lane_splines: [top, mid, bot],
             zones,
             hero_move_speeds: HashMap::new(),
+            grid_nav: None,
         }
     }
 

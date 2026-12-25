@@ -31,7 +31,7 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
     if perspective_team != 2 && perspective_team != 3 {
         return Err("视角阵营只能是 2（天辉）或 3（夜魇）".into());
     }
-    let replay: Value = serde_json::from_slice(&fs::read(&replay_path)?)?;
+    let replay: Value = serde_json::from_slice(&crate::read_replay_bytes(&replay_path)?)?;
     let geometry: Value = serde_json::from_slice(&fs::read(&geom_path)?)?;
     if geometry.get("patch").and_then(Value::as_str) != Some("7.42a") {
         return Err("地图数据缺少精确的 7.42a patch 标记".into());

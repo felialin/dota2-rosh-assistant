@@ -8,17 +8,21 @@
 //! - Calls the EXACT SAME `rosh_core::fog_model::extract_zone_features`, `TacticalEngine`,
 //!   and `FarmRoutePlanner` executed by the live Windows desktop client.
 
-use crate::{HeroSample, ReplayDataset, TickSample, VisibilityEvent};
+use crate::{HeroSample, TickSample, VisibilityEvent};
+use rosh_core::enemy_items::EnemyItemStore;
 use rosh_core::fog_model::{
-    extract_zone_features, EnemyFogQuery, FogFeatureContext, FOG_FEATURE_NAMES,
+    estimate_enemy_move_speed, extract_all_zone_features, EnemyFogQuery, EnemyTrajectoryMemory,
+    FogFeatureContext, FOG_FEATURE_NAMES, ZONE_DANGER_FEATURE_NAMES,
 };
 use rosh_core::lane_forecast::LaneSplineSampler;
 use rosh_core::map_data::{MapGeometry742a, TacticalZoneId};
 use rosh_core::tactical_engine::{
     build_zone_walk_only_distance_matrix, compute_reachability_gates, resolve_exit_heading,
-    TacticalPriorsCatalog,
+    TacticalEngine, TacticalPriorsCatalog,
 };
-use rosh_core::types::{LiveMapClockState, Position, Side};
+use rosh_core::types::{
+    FallbackHeroNames, LiveMapClockState, Position, SelfLiveHeroState, Side, TacticalHudMode,
+};
 use rosh_core::vision::{CreepFrontState, MinimapFrameResult, TrackedEnemyMotion, VisionGrid32};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -53,6 +57,7 @@ pub fn canonical_hero_key(raw: &str) -> String {
         "treant" => "treantprotector".to_string(),
         "abyssalunderlord" => "underlord".to_string(),
         "centaur" => "centaurwarrunner".to_string(),
+        "bexandbogg" => "bex".to_string(),
         "antimage" => "antimage".to_string(),
         "queenofpain" => "queenofpain".to_string(),
         "necrolyte" => "necrophos".to_string(),
@@ -192,6 +197,8 @@ pub fn replay_hero_id(raw: &str) -> u32 {
         "primalbeast" => 137,
         "muerta" => 138,
         "kez" => 145,
+        "bex" => 150,
+        "largo" => 155,
         _ => {
             let mut h = 2166136261u32;
             for b in k.bytes() {
@@ -551,221 +558,30 @@ pub fn reconstruct_minimap_and_clock(
     (mm, map_clock)
 }
 
-/// Builds the canonical `FogFeatureContext` directly from a reconstructed causal frame.
+/// Builds the canonical `FogFeatureContext` directly from a reconstructed causal frame
+/// using the exact shared `FogFeatureContext::build()` executed by live `TacticalEngine`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_frame_fog_context(
     geom: &MapGeometry742a,
     walk_dist_units: &[[f32; TacticalZoneId::COUNT]; TacticalZoneId::COUNT],
+    lane_samplers: &[LaneSplineSampler; 3],
     ally_side: Side,
     map_clock: &LiveMapClockState,
     mm: &MinimapFrameResult,
     tracked_enemies: &HashMap<u32, TrackedEnemyMotion>,
     enemy_roster: &[(u32, Position)],
-) -> (FogFeatureContext, Vec<[f32; 2]>, Vec<[f32; 2]>) {
-    let enemy_side = ally_side.opposite();
-    let ally_base = match ally_side {
-        Side::Radiant => TacticalZoneId::RadiantBase,
-        Side::Dire => TacticalZoneId::DireBase,
-    };
-    let enemy_base = match enemy_side {
-        Side::Radiant => TacticalZoneId::RadiantBase,
-        Side::Dire => TacticalZoneId::DireBase,
-    };
-
-    let mut ally_tower_in_zone = [false; TacticalZoneId::COUNT];
-    let mut enemy_tower_in_zone = [false; TacticalZoneId::COUNT];
-    let mut alive_enemy_tower_worlds = Vec::with_capacity(14);
-    alive_enemy_tower_worlds.push(geom.zones[enemy_base.index()].center_world);
-    for t in &geom.towers {
-        let alive = map_clock
-            .building_hp
-            .get(&t.entity_name)
-            .map(|&(hp, _)| hp > 0)
-            .unwrap_or(true);
-        if alive {
-            if t.side == ally_side {
-                ally_tower_in_zone[t.zone_id.index()] = true;
-            } else {
-                enemy_tower_in_zone[t.zone_id.index()] = true;
-                alive_enemy_tower_worlds.push([t.world_x, t.world_y]);
-            }
-        }
-    }
-
-    let mut missing_enemies = 0usize;
-    let mut visible_enemy_positions = Vec::new();
-    let mut shadow_anchor = [0.0f32; TacticalZoneId::COUNT];
-    for &(hid, pos) in enemy_roster {
-        let Some(m) = tracked_enemies.get(&hid) else {
-            continue;
-        };
-        if !m.alive {
-            continue;
-        }
-        if !m.visible_now && m.missing_secs >= 4.0 {
-            missing_enemies += 1;
-        } else if m.visible_now {
-            if let Some(w) = m.last_seen_world {
-                visible_enemy_positions.push(w);
-            }
-            if let Some(vz) = m.last_seen_zone {
-                let is_core = matches!(pos, Position::Safe | Position::Mid | Position::Off);
-                if vz != enemy_base && is_core {
-                    let depth_mult = if vz.owner_side() == Some(ally_side) {
-                        1.35
-                    } else if vz.owner_side().is_none() {
-                        1.15
-                    } else {
-                        0.85
-                    };
-                    let core_mult = if pos == Position::Safe { 1.25 } else { 1.0 };
-                    let base_w = depth_mult * core_mult;
-                    shadow_anchor[vz.index()] += base_w;
-                    for e in &geom.zones[vz.index()].edges {
-                        let behind = if e.to.owner_side() == Some(enemy_side) {
-                            0.85
-                        } else if e.to.owner_side().is_none() {
-                            0.70
-                        } else {
-                            0.45
-                        };
-                        shadow_anchor[e.to.index()] += base_w * behind;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut ally_core_exposure = [0.0f32; TacticalZoneId::COUNT];
-    for (ci, &(_, cw)) in mm.ally_core_positions.iter().enumerate() {
-        let az = geom.locate_zone(cw[0], cw[1]);
-        if az == ally_base {
-            continue;
-        }
-        let is_outer = matches!(
-            az,
-            TacticalZoneId::RadiantSafeOuter
-                | TacticalZoneId::RadiantOffOuter
-                | TacticalZoneId::DireSafeOuter
-                | TacticalZoneId::DireOffOuter
-                | TacticalZoneId::TopLaneMidpoint
-                | TacticalZoneId::BotLaneMidpoint
-        );
-        let mut exp: f32 = if az.owner_side() == Some(enemy_side) {
-            1.05
-        } else if az.owner_side().is_none() {
-            0.55
-        } else if is_outer {
-            0.40
-        } else {
-            0.08
-        };
-        if enemy_tower_in_zone[az.index()] {
-            exp += 0.25;
-        }
-        if ally_tower_in_zone[az.index()] && az.owner_side() == Some(ally_side) {
-            exp *= 0.65;
-        }
-        if visible_enemy_positions
-            .iter()
-            .any(|ep| dist2d(cw, *ep) <= 1800.0)
-        {
-            exp += 0.40;
-        }
-        let nearby_other = mm
-            .ally_core_positions
-            .iter()
-            .enumerate()
-            .filter(|&(oi, &(_, ow))| oi != ci && dist2d(cw, ow) <= 1800.0)
-            .count();
-        if nearby_other == 0 && mm.ally_core_positions.len() >= 2 {
-            exp *= 1.25;
-        } else if nearby_other >= 2 {
-            exp *= 0.65;
-        }
-        ally_core_exposure[az.index()] += exp.clamp(0.0, 1.5);
-    }
-
-    let mut adj_ally_core_exposure = [0.0f32; TacticalZoneId::COUNT];
-    for z in &geom.zones {
-        let zi = z.id.index();
-        let mut best = ally_core_exposure[zi];
-        for e in &z.edges {
-            if !e.via_twin_gate {
-                best = best.max(ally_core_exposure[e.to.index()]);
-            }
-        }
-        adj_ally_core_exposure[zi] = best;
-    }
-
-    let mut farm_zone_attr = [0.12f32; TacticalZoneId::COUNT];
-    for z in &geom.zones {
-        let zi = z.id.index();
-        let mut w = 0.12f32;
-        if z.id == enemy_base {
-            w = 0.08;
-        } else if z.id.owner_side() == Some(enemy_side) {
-            w += 0.90 + 0.35 * (z.camp_indices.len() as f32).min(5.0);
-            if matches!(
-                z.id,
-                TacticalZoneId::RadiantMainJungle
-                    | TacticalZoneId::RadiantTriangle
-                    | TacticalZoneId::DireMainJungle
-                    | TacticalZoneId::DireTriangle
-            ) {
-                w += 0.45;
-            }
-        } else if z.id.owner_side().is_none() {
-            w += 0.25 + 0.15 * (z.camp_indices.len() as f32).min(3.0);
-        }
-        farm_zone_attr[zi] = w;
-    }
-
-    let mut lane_wave_pressure = [0.0f32; TacticalZoneId::COUNT];
-    let mut creep_worlds = Vec::with_capacity(3);
-    for cf in &mm.creep_fronts {
-        if let Some(w) = cf.world_pos {
-            creep_worlds.push(w);
-        }
-        if let Some(cz) = cf.zone_id {
-            let base_p = if cf.is_clashing { 1.15 } else { 0.70 };
-            let side_mult = if cz.owner_side() == Some(enemy_side) {
-                1.35
-            } else if cz.owner_side().is_none() {
-                1.0
-            } else {
-                0.75
-            };
-            lane_wave_pressure[cz.index()] += base_p * side_mult;
-            for e in &geom.zones[cz.index()].edges {
-                if !e.via_twin_gate {
-                    lane_wave_pressure[e.to.index()] += 0.30 * base_p;
-                }
-            }
-            if cz.owner_side() == Some(enemy_side) && cz != enemy_base {
-                farm_zone_attr[cz.index()] *= 1.30;
-            }
-        }
-    }
-
-    let ctx = FogFeatureContext {
-        clock: map_clock.clock_time,
-        daytime: map_clock.daytime,
+) -> (FogFeatureContext, Vec<[f32; 2]>) {
+    FogFeatureContext::build(
+        geom,
+        walk_dist_units,
+        lane_samplers,
         ally_side,
-        enemy_side,
-        ally_base,
-        enemy_base,
-        roshan_alive: map_clock.roshan_state == "alive",
-        missing_enemies,
-        ally_tower_in_zone,
-        enemy_tower_in_zone,
-        farm_zone_attr,
-        lane_wave_pressure,
-        ally_core_exposure,
-        adj_ally_core_exposure,
-        shadow_anchor,
-        zone_walk_dist_units: *walk_dist_units,
-    };
-    (ctx, alive_enemy_tower_worlds, creep_worlds)
+        map_clock,
+        mm,
+        tracked_enemies,
+        enemy_roster,
+        &[],
+    )
 }
 
 // ============================================================================
@@ -773,15 +589,21 @@ pub fn build_frame_fog_context(
 // ============================================================================
 
 pub fn run_export_features(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
-    if args.len() != 3 {
+    if args.len() < 3 || args.len() > 4 {
         eprintln!(
-            "用法: rosh-replay-audit export-features <replay_v4目录> <map_geometry_7.42a.json> <输出.csv>"
+            "用法: rosh-replay-audit export-features <replay_v4目录> <map_geometry_7.42a.json> <输出.csv> [采样步长秒=2]"
         );
         std::process::exit(2);
     }
     let replay_dir = PathBuf::from(&args[0]);
     let geom_path = PathBuf::from(&args[1]);
     let out_csv = PathBuf::from(&args[2]);
+    let sample_stride: usize = args
+        .get(3)
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2)
+        .max(1);
 
     let geom = MapGeometry742a::load_from_file(&geom_path)?;
     let priors = TacticalPriorsCatalog::load_embedded()?;
@@ -805,331 +627,813 @@ pub fn run_export_features(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Er
         .map(|o| [o.world_x, o.world_y])
         .unwrap_or(geom.zones[TacticalZoneId::RadiantSafeOuter.index()].center_world);
 
-    let mut replay_files: Vec<PathBuf> = fs::read_dir(&replay_dir)?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    replay_files.sort();
+    let replay_files = crate::list_replay_dataset_files(&replay_dir)?;
 
     if let Some(parent) = out_csv.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let mut writer = BufWriter::new(File::create(&out_csv)?);
+    let mut header_writer = BufWriter::new(File::create(&out_csv)?);
     write!(
-        writer,
+        header_writer,
         "match_id,side,clock,group_id,missing_secs,bucket,zone_idx,label_true_zone,label_pre_gank"
     )?;
     for fname in FOG_FEATURE_NAMES {
-        write!(writer, ",{fname}")?;
+        write!(header_writer, ",{fname}")?;
     }
-    writeln!(writer)?;
+    writeln!(header_writer)?;
+    header_writer.flush()?;
 
-    let mut total_groups = 0u64;
-    let mut total_rows = 0u64;
-    let mut total_matches = 0usize;
+    let shared_writer = std::sync::Mutex::new(header_writer);
+    let done_matches = std::sync::atomic::AtomicUsize::new(0);
+    let total_groups = std::sync::atomic::AtomicU64::new(0);
+    let total_rows = std::sync::atomic::AtomicU64::new(0);
 
-    for rpath in &replay_files {
-        let dataset: ReplayDataset = serde_json::from_slice(&fs::read(rpath)?)?;
-        if dataset.game_build < 7045 || dataset.schema_version < 4 {
-            continue;
-        }
-        total_matches += 1;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let chunk_size = replay_files.len().div_ceil(workers).max(1);
+    println!(
+        "[export-features] 启动 {} 线程并行导出 {} 场 7.42a 录像 ({} 分区, stride={}s)...",
+        workers,
+        replay_files.len(),
+        TacticalZoneId::COUNT,
+        sample_stride
+    );
 
-        for ally_team in [2u32, 3u32] {
-            let ally_side = if ally_team == 2 {
-                Side::Radiant
-            } else {
-                Side::Dire
-            };
-            let enemy_team = if ally_team == 2 { 3 } else { 2 };
-            let enemy_base = match ally_side.opposite() {
-                Side::Radiant => TacticalZoneId::RadiantBase,
-                Side::Dire => TacticalZoneId::DireBase,
-            };
-            let ally_base = match ally_side {
-                Side::Radiant => TacticalZoneId::RadiantBase,
-                Side::Dire => TacticalZoneId::DireBase,
-            };
+    let total_file_count = replay_files.len();
+    std::thread::scope(|scope| {
+        for (worker_idx, chunk) in replay_files.chunks(chunk_size).enumerate() {
+            let geom_ref = &geom;
+            let priors_ref = &priors;
+            let pos_rates_ref = &pos_rates;
+            let walk_dist_ref = &walk_dist_units;
+            let lane_samplers_ref = &lane_samplers;
+            let writer_ref = &shared_writer;
+            let done_ref = &done_matches;
+            let groups_ref = &total_groups;
+            let rows_ref = &total_rows;
+            scope.spawn(move || {
+                use std::fmt::Write as FmtWrite;
+                let mut local_gid: u64 = (worker_idx as u64 + 1) * 100_000_000;
+                let mut match_buf = String::with_capacity(2 * 1024 * 1024);
 
-            let cl_sightings = index_combat_log_sightings(&dataset.visibility_events, ally_team);
-
-            // Identify team hero IDs from first complete frame
-            let mut ally_ids = Vec::new();
-            let mut enemy_ids = Vec::new();
-            for f in &dataset.samples {
-                if f.heroes.len() >= 10 {
-                    for h in &f.heroes {
-                        let hid = replay_hero_id(&h.hero);
-                        if h.team == ally_team && !ally_ids.contains(&hid) {
-                            ally_ids.push(hid);
-                        } else if h.team == enemy_team && !enemy_ids.contains(&hid) {
-                            enemy_ids.push(hid);
-                        }
-                    }
-                    break;
-                }
-            }
-            if enemy_ids.len() < 5 {
-                continue;
-            }
-            let ally_roster = assign_team_positions(&ally_ids, &pos_rates);
-            let enemy_roster = assign_team_positions(&enemy_ids, &pos_rates);
-            let ally_core_ids: HashSet<u32> = ally_roster
-                .iter()
-                .filter(|(_, p)| matches!(p, Position::Safe | Position::Mid | Position::Off))
-                .map(|&(hid, _)| hid)
-                .collect();
-
-            // Pre-index ally deaths `(clock_secs, death_zone_idx)` so we can tag pre-gank 10s zones
-            let mut ally_deaths: Vec<(i32, usize)> = Vec::new();
-            let mut prev_ally_alive: HashMap<u32, bool> = HashMap::new();
-            for f in &dataset.samples {
-                for h in &f.heroes {
-                    if h.team != ally_team {
-                        continue;
-                    }
-                    let hid = replay_hero_id(&h.hero);
-                    let was_alive = prev_ally_alive.get(&hid).copied().unwrap_or(true);
-                    if was_alive && !h.alive && f.clock_secs >= 0 {
-                        let dz = geom.locate_zone(h.x, h.y).index();
-                        ally_deaths.push((f.clock_secs, dz));
-                    }
-                    prev_ally_alive.insert(hid, h.alive);
-                }
-            }
-
-            let mut tracked: HashMap<u32, TrackedEnemyMotion> = enemy_roster
-                .iter()
-                .map(|&(hid, _)| (hid, TrackedEnemyMotion::new(hid)))
-                .collect();
-            let mut was_alive_map: HashMap<u32, bool> =
-                enemy_roster.iter().map(|&(hid, _)| (hid, true)).collect();
-            let mut just_respawned_map: HashMap<u32, bool> =
-                enemy_roster.iter().map(|&(hid, _)| (hid, false)).collect();
-            let mut prev_clock: Option<i32> = None;
-
-            for (fi, frame) in dataset.samples.iter().enumerate() {
-                if frame.paused || frame.clock_secs < 0 {
-                    continue;
-                }
-                let dt = prev_clock
-                    .map(|pc| (frame.clock_secs - pc).clamp(1, 5) as f32)
-                    .unwrap_or(1.0);
-                prev_clock = Some(frame.clock_secs);
-
-                let (mm, map_clock) = reconstruct_minimap_and_clock(
-                    frame,
-                    &geom,
-                    &lane_samplers,
-                    ally_team,
-                    &ally_core_ids,
-                );
-
-                // Update causal enemy tracks from this frame's player-perspective visibility ONLY
-                let mut enemy_truth: HashMap<u32, &HeroSample> = HashMap::new();
-                for h in &frame.heroes {
-                    if h.team != enemy_team {
-                        continue;
-                    }
-                    let hid = replay_hero_id(&h.hero);
-                    enemy_truth.insert(hid, h);
-                    let Some(tr) = tracked.get_mut(&hid) else {
+                for rpath in chunk {
+                    let Ok(dataset) = crate::load_replay_dataset(rpath) else {
                         continue;
                     };
-                    let prev_alive = was_alive_map.get(&hid).copied().unwrap_or(true);
-                    tr.alive = h.alive;
-                    if !h.alive {
-                        tr.visible_now = false;
-                        tr.missing_secs = 0.0;
-                        was_alive_map.insert(hid, false);
-                        just_respawned_map.insert(hid, false);
+                    if dataset.game_build < 7045 || dataset.schema_version < 4 {
                         continue;
                     }
-                    if !prev_alive && h.alive {
-                        // Public respawn event: hero starts in enemy fountain
-                        was_alive_map.insert(hid, true);
-                        just_respawned_map.insert(hid, true);
-                        let bc = geom.zones[enemy_base.index()].center_world;
-                        tr.visible_now = false;
-                        tr.last_seen_world = Some(bc);
-                        tr.last_seen_uv = Some(geom.overview.world_to_uv(bc[0], bc[1]));
-                        tr.last_seen_zone = Some(enemy_base);
-                        tr.last_seen_clock = Some(frame.clock_secs);
-                        tr.missing_secs = 1.0;
-                        tr.velocity_world_per_sec = [0.0, 0.0];
-                        tr.last_facing_world = None;
-                        tr.last_facing_confidence = 0.0;
-                        continue;
-                    }
+                    match_buf.clear();
+                    let mut m_groups = 0u64;
+                    let mut m_rows = 0u64;
 
-                    let vis = is_enemy_visible_to_ally(frame, h, ally_team, &cl_sightings);
-                    if vis {
-                        let cur_w = [h.x, h.y];
-                        if let Some(prev_w) = tr.last_seen_world {
-                            if tr.visible_now {
-                                let vx = (cur_w[0] - prev_w[0]) / dt;
-                                let vy = (cur_w[1] - prev_w[1]) / dt;
-                                tr.velocity_world_per_sec = [
-                                    0.5 * tr.velocity_world_per_sec[0] + 0.5 * vx,
-                                    0.5 * tr.velocity_world_per_sec[1] + 0.5 * vy,
-                                ];
-                            } else {
-                                tr.velocity_world_per_sec = [0.0, 0.0];
-                            }
-                        }
-                        let rad = h.yaw_deg.to_radians();
-                        tr.visible_now = true;
-                        tr.last_seen_world = Some(cur_w);
-                        tr.last_seen_uv = Some(geom.overview.world_to_uv(cur_w[0], cur_w[1]));
-                        tr.last_seen_zone = Some(geom.locate_zone(cur_w[0], cur_w[1]));
-                        tr.last_seen_clock = Some(frame.clock_secs);
-                        tr.last_facing_world = Some([rad.cos(), rad.sin()]);
-                        tr.last_facing_confidence = 0.85;
-                        tr.missing_secs = 0.0;
-                        tr.observation_confidence = 0.95;
-                        just_respawned_map.insert(hid, false);
-                    } else {
-                        tr.visible_now = false;
-                        if tr.last_seen_clock.is_some() {
-                            tr.missing_secs += dt;
-                        }
-                        if tr.missing_secs > 18.0 {
-                            just_respawned_map.insert(hid, false);
-                        }
-                    }
-                }
-
-                // Sample every 2nd second to keep training dataset compact & less autocorrelated
-                if fi % 2 != 0 {
-                    continue;
-                }
-
-                let mut vision_cov = [0.0f32; TacticalZoneId::COUNT];
-                for z in TacticalZoneId::ALL {
-                    vision_cov[z.index()] = mm.vision_grid.zone_coverage(&geom, z);
-                }
-
-                let (fog_ctx, alive_enemy_towers, creep_worlds) = build_frame_fog_context(
-                    &geom,
-                    &walk_dist_units,
-                    ally_side,
-                    &map_clock,
-                    &mm,
-                    &tracked,
-                    &enemy_roster,
-                );
-
-                // Check which zones will suffer an ally death in `(clock, clock + 10]`
-                let mut pre_gank_zones = [false; TacticalZoneId::COUNT];
-                for &(dc, dz) in &ally_deaths {
-                    if dc > frame.clock_secs && dc <= frame.clock_secs + 10 {
-                        pre_gank_zones[dz] = true;
-                    }
-                }
-
-                for &(hid, pos) in &enemy_roster {
-                    let Some(tr) = tracked.get(&hid) else {
-                        continue;
-                    };
-                    if !tr.alive || tr.visible_now || tr.last_seen_zone.is_none() {
-                        continue;
-                    }
-                    if !(3.0..=45.0).contains(&tr.missing_secs) {
-                        continue;
-                    }
-                    let Some(truth_h) = enemy_truth.get(&hid) else {
-                        continue;
-                    };
-                    if !truth_h.alive {
-                        continue;
-                    }
-                    let true_zi = geom.locate_zone(truth_h.x, truth_h.y).index();
-                    let bucket = if tr.missing_secs < 15.0 {
-                        0u8
-                    } else if tr.missing_secs < 25.0 {
-                        1u8
-                    } else {
-                        2u8
-                    };
-
-                    let profile = priors.profile_for(hid, pos);
-                    let base_ms = geom.hero_move_speeds.get(&hid).copied().unwrap_or(305.0);
-                    let eff_ms = base_ms + if frame.clock_secs >= 360 { 45.0 } else { 0.0 };
-                    let reach_gate =
-                        if let (Some(lw), Some(lz)) = (tr.last_seen_world, tr.last_seen_zone) {
-                            compute_reachability_gates(
-                                &geom,
-                                &walk_dist_units,
-                                lw,
-                                lz,
-                                tr.missing_secs,
-                                eff_ms,
-                                false,
-                                false,
-                                profile.global_reach,
-                                north_gate,
-                                south_gate,
-                                &alive_enemy_towers,
-                                &creep_worlds,
-                                ally_base,
-                            )
+                    for ally_team in [2u32, 3u32] {
+                        let ally_side = if ally_team == 2 {
+                            Side::Radiant
                         } else {
-                            [1.0f32; TacticalZoneId::COUNT]
+                            Side::Dire
+                        };
+                        let enemy_team = if ally_team == 2 { 3 } else { 2 };
+                        let enemy_base = match ally_side.opposite() {
+                            Side::Radiant => TacticalZoneId::RadiantBase,
+                            Side::Dire => TacticalZoneId::DireBase,
+                        };
+                        let ally_base = match ally_side {
+                            Side::Radiant => TacticalZoneId::RadiantBase,
+                            Side::Dire => TacticalZoneId::DireBase,
                         };
 
-                    let query = EnemyFogQuery {
-                        assigned_pos: pos,
-                        farm_vs_gank_bias: profile.farm_vs_gank_bias,
-                        eff_move_speed: eff_ms,
-                        missing_secs: tr.missing_secs,
-                        just_respawned: just_respawned_map.get(&hid).copied().unwrap_or(false),
-                        last_seen_zone: tr.last_seen_zone,
-                        last_seen_world: tr.last_seen_world,
-                        exit_heading: resolve_exit_heading(Some(tr)),
-                    };
+                        let cl_sightings =
+                            index_combat_log_sightings(&dataset.visibility_events, ally_team);
 
-                    total_groups += 1;
-                    for zi in 0..TacticalZoneId::COUNT {
-                        let feats = extract_zone_features(
-                            &geom,
-                            &fog_ctx,
-                            &query,
-                            zi,
-                            reach_gate[zi],
-                            vision_cov[zi],
-                        );
-                        let y_true = if zi == true_zi { 1 } else { 0 };
-                        let y_pg = if pre_gank_zones[zi] { 1 } else { 0 };
-                        write!(
-                            writer,
-                            "{},{},{},{},{:.1},{},{},{},{}",
-                            dataset.match_id,
-                            ally_team,
-                            frame.clock_secs,
-                            total_groups,
-                            tr.missing_secs,
-                            bucket,
-                            zi,
-                            y_true,
-                            y_pg,
-                        )?;
-                        for v in feats {
-                            write!(writer, ",{v:.4}")?;
+                        let mut ally_ids = Vec::new();
+                        let mut enemy_ids = Vec::new();
+                        for f in &dataset.samples {
+                            if f.heroes.len() >= 10 {
+                                for h in &f.heroes {
+                                    let hid = replay_hero_id(&h.hero);
+                                    if h.team == ally_team && !ally_ids.contains(&hid) {
+                                        ally_ids.push(hid);
+                                    } else if h.team == enemy_team && !enemy_ids.contains(&hid) {
+                                        enemy_ids.push(hid);
+                                    }
+                                }
+                                break;
+                            }
                         }
-                        writeln!(writer)?;
-                        total_rows += 1;
+                        if enemy_ids.len() < 5 {
+                            continue;
+                        }
+                        let ally_roster = assign_team_positions(&ally_ids, pos_rates_ref);
+                        let enemy_roster = assign_team_positions(&enemy_ids, pos_rates_ref);
+                        let ally_core_ids: HashSet<u32> = ally_roster
+                            .iter()
+                            .filter(|(_, p)| {
+                                matches!(p, Position::Safe | Position::Mid | Position::Off)
+                            })
+                            .map(|&(hid, _)| hid)
+                            .collect();
+
+                        let mut ally_deaths: Vec<(i32, usize)> = Vec::new();
+                        let mut prev_ally_alive: HashMap<u32, bool> = HashMap::new();
+                        for f in &dataset.samples {
+                            for h in &f.heroes {
+                                if h.team != ally_team {
+                                    continue;
+                                }
+                                let hid = replay_hero_id(&h.hero);
+                                let was_alive = prev_ally_alive.get(&hid).copied().unwrap_or(true);
+                                if was_alive && !h.alive && f.clock_secs >= 0 {
+                                    let dz = geom_ref.locate_zone(h.x, h.y).index();
+                                    ally_deaths.push((f.clock_secs, dz));
+                                }
+                                prev_ally_alive.insert(hid, h.alive);
+                            }
+                        }
+
+                        let mut tracked: HashMap<u32, TrackedEnemyMotion> = enemy_roster
+                            .iter()
+                            .map(|&(hid, _)| (hid, TrackedEnemyMotion::new(hid)))
+                            .collect();
+                        let mut was_alive_map: HashMap<u32, bool> =
+                            enemy_roster.iter().map(|&(hid, _)| (hid, true)).collect();
+                        let mut just_respawned_map: HashMap<u32, bool> =
+                            enemy_roster.iter().map(|&(hid, _)| (hid, false)).collect();
+                        let mut traj_mem: HashMap<u32, EnemyTrajectoryMemory> = enemy_roster
+                            .iter()
+                            .map(|&(hid, _)| (hid, EnemyTrajectoryMemory::default()))
+                            .collect();
+                        let mut prev_clock: Option<i32> = None;
+
+                        for (fi, frame) in dataset.samples.iter().enumerate() {
+                            if frame.paused || frame.clock_secs < 0 {
+                                continue;
+                            }
+                            let dt = prev_clock
+                                .map(|pc| (frame.clock_secs - pc).clamp(1, 5) as f32)
+                                .unwrap_or(1.0);
+                            prev_clock = Some(frame.clock_secs);
+
+                            let (mm, map_clock) = reconstruct_minimap_and_clock(
+                                frame,
+                                geom_ref,
+                                lane_samplers_ref,
+                                ally_team,
+                                &ally_core_ids,
+                            );
+
+                            let mut enemy_truth: HashMap<u32, &HeroSample> = HashMap::new();
+                            for h in &frame.heroes {
+                                if h.team != enemy_team {
+                                    continue;
+                                }
+                                let hid = replay_hero_id(&h.hero);
+                                enemy_truth.insert(hid, h);
+                                let Some(tr) = tracked.get_mut(&hid) else {
+                                    continue;
+                                };
+                                let prev_alive = was_alive_map.get(&hid).copied().unwrap_or(true);
+                                tr.alive = h.alive;
+                                if !h.alive {
+                                    tr.visible_now = false;
+                                    tr.missing_secs = 0.0;
+                                    was_alive_map.insert(hid, false);
+                                    just_respawned_map.insert(hid, false);
+                                    continue;
+                                }
+                                if !prev_alive && h.alive {
+                                    was_alive_map.insert(hid, true);
+                                    just_respawned_map.insert(hid, true);
+                                    let bc = geom_ref.zones[enemy_base.index()].center_world;
+                                    tr.visible_now = false;
+                                    tr.last_seen_world = Some(bc);
+                                    tr.last_seen_uv =
+                                        Some(geom_ref.overview.world_to_uv(bc[0], bc[1]));
+                                    tr.last_seen_zone = Some(enemy_base);
+                                    tr.last_seen_clock = Some(frame.clock_secs);
+                                    tr.missing_secs = 1.0;
+                                    tr.velocity_world_per_sec = [0.0, 0.0];
+                                    tr.last_facing_world = None;
+                                    tr.last_facing_confidence = 0.0;
+                                    continue;
+                                }
+
+                                let vis =
+                                    is_enemy_visible_to_ally(frame, h, ally_team, &cl_sightings);
+                                if vis {
+                                    let cur_w = [h.x, h.y];
+                                    if let Some(prev_w) = tr.last_seen_world {
+                                        if tr.visible_now {
+                                            let vx = (cur_w[0] - prev_w[0]) / dt;
+                                            let vy = (cur_w[1] - prev_w[1]) / dt;
+                                            tr.velocity_world_per_sec = [
+                                                0.5 * tr.velocity_world_per_sec[0] + 0.5 * vx,
+                                                0.5 * tr.velocity_world_per_sec[1] + 0.5 * vy,
+                                            ];
+                                        } else {
+                                            tr.velocity_world_per_sec = [0.0, 0.0];
+                                        }
+                                    }
+                                    let rad = h.yaw_deg.to_radians();
+                                    tr.visible_now = true;
+                                    tr.last_seen_world = Some(cur_w);
+                                    tr.last_seen_uv =
+                                        Some(geom_ref.overview.world_to_uv(cur_w[0], cur_w[1]));
+                                    tr.last_seen_zone = Some(geom_ref.locate_zone(cur_w[0], cur_w[1]));
+                                    tr.last_seen_clock = Some(frame.clock_secs);
+                                    tr.last_facing_world = Some([rad.cos(), rad.sin()]);
+                                    tr.last_facing_confidence = 0.85;
+                                    tr.missing_secs = 0.0;
+                                    tr.observation_confidence = 0.95;
+                                    just_respawned_map.insert(hid, false);
+                                } else {
+                                    tr.visible_now = false;
+                                    if tr.last_seen_clock.is_some() {
+                                        tr.missing_secs += dt;
+                                    }
+                                    if tr.missing_secs > 18.0 {
+                                        just_respawned_map.insert(hid, false);
+                                    }
+                                }
+                            }
+
+                            for &(hid, _) in &enemy_roster {
+                                if let Some(tm) = traj_mem.get_mut(&hid) {
+                                    tm.update(dt, tracked.get(&hid));
+                                }
+                            }
+
+                            if !fi.is_multiple_of(sample_stride) {
+                                continue;
+                            }
+
+                            let mut vision_cov = [0.0f32; TacticalZoneId::COUNT];
+                            for z in TacticalZoneId::ALL {
+                                vision_cov[z.index()] = mm.vision_grid.zone_coverage(geom_ref, z);
+                            }
+
+                            let (fog_ctx, creep_worlds) = build_frame_fog_context(
+                                geom_ref,
+                                walk_dist_ref,
+                                lane_samplers_ref,
+                                ally_side,
+                                &map_clock,
+                                &mm,
+                                &tracked,
+                                &enemy_roster,
+                            );
+
+                            let mut pre_gank_zones = [false; TacticalZoneId::COUNT];
+                            for &(dc, dz) in &ally_deaths {
+                                if dc > frame.clock_secs && dc <= frame.clock_secs + 10 {
+                                    pre_gank_zones[dz] = true;
+                                }
+                            }
+
+                            for &(hid, pos) in &enemy_roster {
+                                let Some(tr) = tracked.get(&hid) else {
+                                    continue;
+                                };
+                                if !tr.alive || tr.visible_now || tr.last_seen_zone.is_none() {
+                                    continue;
+                                }
+                                if !(3.0..=45.0).contains(&tr.missing_secs) {
+                                    continue;
+                                }
+                                let Some(truth_h) = enemy_truth.get(&hid) else {
+                                    continue;
+                                };
+                                if !truth_h.alive {
+                                    continue;
+                                }
+                                let true_zi = geom_ref.locate_zone(truth_h.x, truth_h.y).index();
+                                let bucket = if tr.missing_secs < 15.0 {
+                                    0u8
+                                } else if tr.missing_secs < 25.0 {
+                                    1u8
+                                } else {
+                                    2u8
+                                };
+
+                                let profile = priors_ref.profile_for(hid, pos);
+                                let base_ms = geom_ref
+                                    .hero_move_speeds
+                                    .get(&hid)
+                                    .copied()
+                                    .unwrap_or(305.0);
+                                let eff_ms = estimate_enemy_move_speed(base_ms, frame.clock_secs);
+                                let reach_gate = if let (Some(lw), Some(lz)) =
+                                    (tr.last_seen_world, tr.last_seen_zone)
+                                {
+                                    compute_reachability_gates(
+                                        geom_ref,
+                                        walk_dist_ref,
+                                        lw,
+                                        lz,
+                                        tr.missing_secs,
+                                        eff_ms,
+                                        false,
+                                        false,
+                                        profile.global_reach,
+                                        north_gate,
+                                        south_gate,
+                                        &fog_ctx.alive_enemy_tower_worlds,
+                                        fog_ctx.enemy_outpost_world,
+                                        &creep_worlds,
+                                        ally_base,
+                                    )
+                                } else {
+                                    [1.0f32; TacticalZoneId::COUNT]
+                                };
+
+                                let tm = traj_mem.get(&hid);
+                                let recent_zone_affinity = tm
+                                    .map(|m| m.normalized_zone_affinity(geom_ref))
+                                    .unwrap_or([0.0; TacticalZoneId::COUNT]);
+                                let query = EnemyFogQuery {
+                                    hero_id: hid,
+                                    assigned_pos: pos,
+                                    farm_vs_gank_bias: profile.farm_vs_gank_bias,
+                                    base_move_speed: base_ms,
+                                    eff_move_speed: eff_ms,
+                                    global_reach: profile.global_reach,
+                                    missing_secs: tr.missing_secs,
+                                    just_respawned: just_respawned_map
+                                        .get(&hid)
+                                        .copied()
+                                        .unwrap_or(false),
+                                    last_seen_zone: tr.last_seen_zone,
+                                    last_seen_world: tr.last_seen_world,
+                                    exit_heading: resolve_exit_heading(Some(tr)),
+                                    prev_seen_zone: tm.and_then(|m| m.prev_seen_zone),
+                                    prev_seen_world: tm.and_then(|m| m.prev_seen_world),
+                                    recent_zone_affinity,
+                                    exit_speed: tm.map(|m| m.last_exit_speed).unwrap_or(0.0),
+                                    visible_streak_secs: tm
+                                        .map(|m| m.last_visible_streak_secs)
+                                        .unwrap_or(0.0),
+                                };
+
+                                let all_feats = extract_all_zone_features(
+                                    geom_ref,
+                                    &fog_ctx,
+                                    &query,
+                                    &reach_gate,
+                                    &vision_cov,
+                                );
+                                local_gid += 1;
+                                m_groups += 1;
+                                for (zi, feats) in all_feats.iter().enumerate() {
+                                    let y_true = if zi == true_zi { 1 } else { 0 };
+                                    let y_pg = if pre_gank_zones[zi] { 1 } else { 0 };
+                                    let _ = write!(
+                                        match_buf,
+                                        "{},{},{},{},{:.1},{},{},{},{}",
+                                        dataset.match_id,
+                                        ally_team,
+                                        frame.clock_secs,
+                                        local_gid,
+                                        tr.missing_secs,
+                                        bucket,
+                                        zi,
+                                        y_true,
+                                        y_pg,
+                                    );
+                                    for &v in feats {
+                                        let _ = write!(match_buf, ",{v:.4}");
+                                    }
+                                    match_buf.push('\n');
+                                    m_rows += 1;
+                                }
+                            }
+                        }
+                    }
+
+                    if !match_buf.is_empty() {
+                        if let Ok(mut w) = writer_ref.lock() {
+                            let _ = w.write_all(match_buf.as_bytes());
+                        }
+                    }
+                    let done = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let g_tot =
+                        groups_ref.fetch_add(m_groups, std::sync::atomic::Ordering::Relaxed)
+                            + m_groups;
+                    rows_ref.fetch_add(m_rows, std::sync::atomic::Ordering::Relaxed);
+                    if done.is_multiple_of(50) {
+                        println!(
+                            "  [export-features] 已处理 {}/{} 场 · 累计 {} 组 (stride={}s)...",
+                            done, total_file_count, g_tot, sample_stride
+                        );
                     }
                 }
-            }
+            });
         }
-    }
+    });
 
-    writer.flush()?;
+    if let Ok(mut w) = shared_writer.into_inner() {
+        w.flush()?;
+    }
+    let total_matches = done_matches.load(std::sync::atomic::Ordering::Relaxed);
+    let total_groups = total_groups.load(std::sync::atomic::Ordering::Relaxed);
+    let total_rows = total_rows.load(std::sync::atomic::Ordering::Relaxed);
     println!(
         "特征导出完成: {} 场 7.42a 录像 · {} 迷雾查询组 · {} (英雄,区域) 训练行 -> {}",
         total_matches,
         total_groups,
         total_rows,
+        out_csv.display()
+    );
+    Ok(())
+}
+
+/// Zero-skew frame-level Zone-Danger + Victim-Unbiased Counterfactual Ambush exporter.
+///
+/// Runs the EXACT live `rosh_core::TacticalEngine::evaluate_tick()` across all `7.42a` replays
+/// in parallel worker threads and exports `engine.last_zone_danger_features()` alongside BOTH:
+/// - `label_pre_gank`: ally hero dies in zone `z` within `(clock, clock + 10]`
+/// - `label_ambush`: victim-unbiased counterfactual enemy threat arrival in `(clock, clock + 10]`
+///   (`>= 2` alive enemies in non-base zone `z`, OR `>= 1` alive enemy invading ally/neutral zone `z`)
+pub fn run_export_zone_danger(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
+    if args.len() < 3 {
+        eprintln!(
+            "用法: rosh-replay-audit export-zone-danger <replay_dir> <map_geometry_7.42a.json> <out.csv> [sample_stride_secs=4]"
+        );
+        std::process::exit(2);
+    }
+    let replay_dir = PathBuf::from(&args[0]);
+    let geom_path = PathBuf::from(&args[1]);
+    let out_csv = PathBuf::from(&args[2]);
+    let sample_stride: usize = args
+        .get(3)
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+        .max(1);
+
+    let geom: MapGeometry742a = serde_json::from_str(&fs::read_to_string(&geom_path)?)?;
+    geom.validate_patch()?;
+    let priors = TacticalPriorsCatalog::load_embedded()?;
+    let pos_rates = load_static_pos_rates();
+    let lane_samplers = [
+        LaneSplineSampler::from_points(&geom.lane_splines[0]),
+        LaneSplineSampler::from_points(&geom.lane_splines[1]),
+        LaneSplineSampler::from_points(&geom.lane_splines[2]),
+    ];
+    let replay_files = crate::list_replay_dataset_files(&replay_dir)?;
+    if let Some(parent) = out_csv.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let chunk_size = replay_files.len().div_ceil(workers).max(1);
+    println!(
+        "[export-zone-danger] 启动 {} 线程并行导出 {} 场 7.42a 录像 (stride={}s)...",
+        workers,
+        replay_files.len(),
+        sample_stride
+    );
+
+    let mut per_worker_rows: Vec<(usize, u64, String)> = Vec::with_capacity(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in replay_files.chunks(chunk_size) {
+            let geom_ref = &geom;
+            let priors_ref = &priors;
+            let pos_rates_ref = &pos_rates;
+            let samplers_ref = &lane_samplers;
+            handles.push(scope.spawn(move || {
+                let mut local_matches = 0usize;
+                let mut local_frames = 0u64;
+                let mut buf = String::with_capacity(2 * 1024 * 1024);
+                let hero_names = FallbackHeroNames;
+
+                for rpath in chunk {
+                    let Ok(dataset) = crate::load_replay_dataset(rpath) else {
+                        continue;
+                    };
+                    if dataset.game_build < 7045 || dataset.schema_version < 4 {
+                        continue;
+                    }
+                    local_matches += 1;
+
+                    for ally_team in [2u32, 3u32] {
+                        let ally_side = if ally_team == 2 {
+                            Side::Radiant
+                        } else {
+                            Side::Dire
+                        };
+                        let enemy_team = if ally_team == 2 { 3 } else { 2 };
+                        let enemy_side = ally_side.opposite();
+                        let ally_base = match ally_side {
+                            Side::Radiant => TacticalZoneId::RadiantBase,
+                            Side::Dire => TacticalZoneId::DireBase,
+                        };
+                        let enemy_base = match enemy_side {
+                            Side::Radiant => TacticalZoneId::RadiantBase,
+                            Side::Dire => TacticalZoneId::DireBase,
+                        };
+                        let cl_sightings =
+                            index_combat_log_sightings(&dataset.visibility_events, ally_team);
+
+                        let mut ally_ids = Vec::new();
+                        let mut enemy_ids = Vec::new();
+                        for f in &dataset.samples {
+                            if f.heroes.len() >= 10 {
+                                for h in &f.heroes {
+                                    let hid = replay_hero_id(&h.hero);
+                                    if h.team == ally_team && !ally_ids.contains(&hid) {
+                                        ally_ids.push(hid);
+                                    } else if h.team == enemy_team && !enemy_ids.contains(&hid) {
+                                        enemy_ids.push(hid);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if enemy_ids.len() < 5 {
+                            continue;
+                        }
+                        let ally_roster = assign_team_positions(&ally_ids, pos_rates_ref);
+                        let enemy_roster = assign_team_positions(&enemy_ids, pos_rates_ref);
+                        let ally_core_ids: HashSet<u32> = ally_roster
+                            .iter()
+                            .filter(|(_, p)| {
+                                matches!(p, Position::Safe | Position::Mid | Position::Off)
+                            })
+                            .map(|&(hid, _)| hid)
+                            .collect();
+                        let carry_hid = ally_roster
+                            .iter()
+                            .find(|(_, p)| *p == Position::Safe)
+                            .map(|&(hid, _)| hid)
+                            .unwrap_or_else(|| ally_ids.first().copied().unwrap_or(1));
+
+                        // Pre-index ally deaths & per-sample ground-truth enemy zone occupancy
+                        // for O(1) future `(clock, clock + 10]` counterfactual labeling.
+                        let mut ally_deaths: Vec<(i32, usize)> = Vec::new();
+                        let mut prev_ally_alive: HashMap<u32, bool> = HashMap::new();
+                        let mut sample_enemy_counts: Vec<(i32, [u8; TacticalZoneId::COUNT])> =
+                            Vec::with_capacity(dataset.samples.len());
+                        for f in &dataset.samples {
+                            let mut ec = [0u8; TacticalZoneId::COUNT];
+                            for h in &f.heroes {
+                                if h.team == ally_team {
+                                    let hid = replay_hero_id(&h.hero);
+                                    let was_alive =
+                                        prev_ally_alive.get(&hid).copied().unwrap_or(true);
+                                    if was_alive && !h.alive && f.clock_secs >= 0 {
+                                        let dz = geom_ref.locate_zone(h.x, h.y).index();
+                                        ally_deaths.push((f.clock_secs, dz));
+                                    }
+                                    prev_ally_alive.insert(hid, h.alive);
+                                } else if h.team == enemy_team && h.alive {
+                                    let ez = geom_ref.locate_zone(h.x, h.y).index();
+                                    ec[ez] = ec[ez].saturating_add(1);
+                                }
+                            }
+                            sample_enemy_counts.push((f.clock_secs, ec));
+                        }
+
+                        let mut engine = TacticalEngine::new(
+                            ally_side,
+                            &enemy_roster,
+                            geom_ref,
+                            priors_ref.clone(),
+                        );
+                        let mut item_store = EnemyItemStore::new(&priors_ref.key_items);
+                        for &(hid, pos) in &enemy_roster {
+                            let prof = priors_ref.profile_for(hid, pos);
+                            item_store.register_enemy(hid, pos, &prof.signature_items, &[]);
+                        }
+                        let mut tracked: HashMap<u32, TrackedEnemyMotion> = enemy_roster
+                            .iter()
+                            .map(|&(hid, _)| (hid, TrackedEnemyMotion::new(hid)))
+                            .collect();
+                        let mut was_alive_map: HashMap<u32, bool> =
+                            enemy_roster.iter().map(|&(hid, _)| (hid, true)).collect();
+                        let mut prev_clock: Option<i32> = None;
+
+                        for (fi, frame) in dataset.samples.iter().enumerate() {
+                            if frame.paused || frame.clock_secs < 60 {
+                                continue;
+                            }
+                            let dt = prev_clock
+                                .map(|pc| (frame.clock_secs - pc).clamp(1, 5) as f32)
+                                .unwrap_or(1.0);
+                            prev_clock = Some(frame.clock_secs);
+
+                            let (mm, map_clock) = reconstruct_minimap_and_clock(
+                                frame,
+                                geom_ref,
+                                samplers_ref,
+                                ally_team,
+                                &ally_core_ids,
+                            );
+
+                            let mut any_missing_or_vis = false;
+                            for h in &frame.heroes {
+                                if h.team != enemy_team {
+                                    continue;
+                                }
+                                let hid = replay_hero_id(&h.hero);
+                                let Some(tr) = tracked.get_mut(&hid) else {
+                                    continue;
+                                };
+                                let prev_alive = was_alive_map.get(&hid).copied().unwrap_or(true);
+                                tr.alive = h.alive;
+                                if !h.alive {
+                                    tr.visible_now = false;
+                                    tr.missing_secs = 0.0;
+                                    was_alive_map.insert(hid, false);
+                                    continue;
+                                }
+                                any_missing_or_vis = true;
+                                if !prev_alive && h.alive {
+                                    was_alive_map.insert(hid, true);
+                                    let bc = geom_ref.zones[enemy_base.index()].center_world;
+                                    tr.visible_now = false;
+                                    tr.last_seen_world = Some(bc);
+                                    tr.last_seen_uv =
+                                        Some(geom_ref.overview.world_to_uv(bc[0], bc[1]));
+                                    tr.last_seen_zone = Some(enemy_base);
+                                    tr.last_seen_clock = Some(frame.clock_secs);
+                                    tr.missing_secs = 1.0;
+                                    tr.velocity_world_per_sec = [0.0, 0.0];
+                                    tr.last_facing_world = None;
+                                    tr.last_facing_confidence = 0.0;
+                                    continue;
+                                }
+                                let vis =
+                                    is_enemy_visible_to_ally(frame, h, ally_team, &cl_sightings);
+                                if vis {
+                                    let cur_w = [h.x, h.y];
+                                    if let Some(prev_w) = tr.last_seen_world {
+                                        if tr.visible_now {
+                                            let vx = (cur_w[0] - prev_w[0]) / dt;
+                                            let vy = (cur_w[1] - prev_w[1]) / dt;
+                                            tr.velocity_world_per_sec = [
+                                                0.5 * tr.velocity_world_per_sec[0] + 0.5 * vx,
+                                                0.5 * tr.velocity_world_per_sec[1] + 0.5 * vy,
+                                            ];
+                                        } else {
+                                            tr.velocity_world_per_sec = [0.0, 0.0];
+                                        }
+                                    }
+                                    let rad = h.yaw_deg.to_radians();
+                                    tr.visible_now = true;
+                                    tr.last_seen_world = Some(cur_w);
+                                    tr.last_seen_uv =
+                                        Some(geom_ref.overview.world_to_uv(cur_w[0], cur_w[1]));
+                                    tr.last_seen_zone =
+                                        Some(geom_ref.locate_zone(cur_w[0], cur_w[1]));
+                                    tr.last_seen_clock = Some(frame.clock_secs);
+                                    tr.last_facing_world = Some([rad.cos(), rad.sin()]);
+                                    tr.last_facing_confidence = 0.85;
+                                    tr.missing_secs = 0.0;
+                                    tr.observation_confidence = 0.95;
+                                } else {
+                                    tr.visible_now = false;
+                                    if tr.last_seen_clock.is_some() {
+                                        tr.missing_secs += dt;
+                                    }
+                                }
+                            }
+                            if !any_missing_or_vis {
+                                continue;
+                            }
+
+                            let self_hero = frame
+                                .heroes
+                                .iter()
+                                .find(|h| h.team == ally_team && replay_hero_id(&h.hero) == carry_hid)
+                                .map(|cs| {
+                                    let hp_pct = if cs.max_health > 0 {
+                                        ((cs.health.max(0) as f32 / cs.max_health as f32) * 100.0)
+                                            .round() as u8
+                                    } else {
+                                        85
+                                    };
+                                    SelfLiveHeroState {
+                                        hero_id: Some(carry_hid),
+                                        level: cs.level.max(1),
+                                        xpos: cs.x,
+                                        ypos: cs.y,
+                                        has_pos: true,
+                                        alive: cs.alive,
+                                        health_percent: hp_pct,
+                                        mana_percent: 80,
+                                        tp_ready: true,
+                                        ..Default::default()
+                                    }
+                                })
+                                .unwrap_or_default();
+
+                            let _ = engine.evaluate_tick(
+                                geom_ref,
+                                &map_clock,
+                                &self_hero,
+                                &mm,
+                                &tracked,
+                                &item_store,
+                                &hero_names,
+                                TacticalHudMode::Farm,
+                                true,
+                            );
+
+                            if !fi.is_multiple_of(sample_stride) {
+                                continue;
+                            }
+
+                            // Label 1: Pre-Gank (ally dies in zone z within `(clock, clock + 10]`)
+                            let mut pre_gank = [0u8; TacticalZoneId::COUNT];
+                            for &(dc, dz) in &ally_deaths {
+                                if dc > frame.clock_secs && dc <= frame.clock_secs + 10 {
+                                    pre_gank[dz] = 1;
+                                }
+                            }
+                            // Label 2: Victim-Unbiased Counterfactual Ambush Arrival in `(clock, clock + 10]`
+                            // (`>=2` enemies in non-base zone, OR `>=1` enemy invading ally/neutral zone).
+                            let mut ambush = [0u8; TacticalZoneId::COUNT];
+                            for &(fc, ref ec) in sample_enemy_counts.iter().skip(fi + 1) {
+                                if fc > frame.clock_secs + 10 {
+                                    break;
+                                }
+                                if fc <= frame.clock_secs {
+                                    continue;
+                                }
+                                for zi in 0..TacticalZoneId::COUNT {
+                                    let zid = TacticalZoneId::ALL[zi];
+                                    if zid == ally_base || zid == enemy_base {
+                                        continue;
+                                    }
+                                    if ec[zi] >= 2
+                                        || (ec[zi] >= 1 && zid.owner_side() != Some(enemy_side))
+                                    {
+                                        ambush[zi] = 1;
+                                    }
+                                }
+                            }
+
+                            let z_all = engine.last_zone_danger_features();
+                            local_frames += 1;
+                            for zi in 0..TacticalZoneId::COUNT {
+                                use std::fmt::Write as _;
+                                let _ = write!(
+                                    buf,
+                                    "{},{},{},{},{},{}",
+                                    dataset.match_id,
+                                    ally_team,
+                                    frame.clock_secs,
+                                    zi,
+                                    pre_gank[zi],
+                                    ambush[zi]
+                                );
+                                for &v in &z_all[zi] {
+                                    let _ = write!(buf, ",{v:.4}");
+                                }
+                                buf.push('\n');
+                            }
+                        }
+                    }
+                }
+                (local_matches, local_frames, buf)
+            }));
+        }
+        for h in handles {
+            if let Ok(res) = h.join() {
+                per_worker_rows.push(res);
+            }
+        }
+    });
+
+    let mut writer = BufWriter::new(File::create(&out_csv)?);
+    write!(
+        writer,
+        "match_id,side,clock,zone_idx,label_pre_gank,label_ambush"
+    )?;
+    for fname in ZONE_DANGER_FEATURE_NAMES {
+        write!(writer, ",{fname}")?;
+    }
+    writeln!(writer)?;
+
+    let mut total_matches = 0usize;
+    let mut total_frames = 0u64;
+    for (m, f, chunk_text) in per_worker_rows {
+        total_matches += m;
+        total_frames += f;
+        writer.write_all(chunk_text.as_bytes())?;
+    }
+    writer.flush()?;
+    println!(
+        "[export-zone-danger] 零偏差导出完成: {} 场 7.42a 录像 · {} 帧 ({} 行) -> {}",
+        total_matches,
+        total_frames,
+        total_frames * TacticalZoneId::COUNT as u64,
         out_csv.display()
     );
     Ok(())

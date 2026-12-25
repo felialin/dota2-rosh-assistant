@@ -1,5 +1,6 @@
 use super::*;
 use crate::gsi::{LiveMapClockState, SelfLiveHeroState};
+use crate::tactical_engine::TacticalEngine;
 use image::imageops::FilterType;
 
 #[test]

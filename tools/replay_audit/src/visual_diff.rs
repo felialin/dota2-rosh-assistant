@@ -1,8 +1,7 @@
 //! Microscope 2: Decision & Farming Map Visual-Diff (`visual-snapshot` + `visual-diff`).
 //!
-//! - `visual-snapshot`: Drives the EXACT live causal `rosh-core` pipeline (`TacticalEngine` +
-//!   `CampStateTracker` + `LaneWaveForecaster` + `FarmRoutePlanner`) over a `7.42a`
-//!   `GoldenFixture742a`, curating deterministic high-signal keyframes across 4 scenarios
+//! - `visual-snapshot`: Drives the EXACT live causal `rosh-core` `DecisionCore::step` facade
+//!   over a `7.42a` `GoldenFixture742a`, curating deterministic high-signal keyframes across 4 scenarios
 //!   (`pre_gank`, `stack_pull`, `core_farm`, `mid_late_pressure`) with strict zero fog leakage.
 //! - `visual-diff`: Pairs BEFORE vs AFTER snapshots by deterministic `keyframe_id`, computes
 //!   exact route/step-1/danger/gold/pre-gank diff metrics, auto-embeds `map_overview_7.42a.png`
@@ -18,17 +17,15 @@ use crate::{HeroSample, ReplayDataset, TickSample};
 use flate2::read::GzDecoder;
 use rosh_core::enemy_items::EnemyItemStore;
 use rosh_core::farm_graph::dist2d;
-use rosh_core::farm_planner::{FarmRoutePlanner, FarmStepKind};
-use rosh_core::farm_state::{CampStateTracker, CampStatus};
+use rosh_core::farm_planner::FarmStepKind;
 use rosh_core::farm_value_model::{FarmValueModels, PlannerWeights};
-use rosh_core::hero_farm_profile::{FarmRoleStyle, HeroFarmProfile};
-use rosh_core::lane_forecast::{LaneSplineSampler, LaneWaveForecaster};
+use rosh_core::hero_farm_profile::FarmRoleStyle;
+use rosh_core::lane_forecast::LaneSplineSampler;
 use rosh_core::map_data::{MapGeometry742a, TacticalZoneId};
-use rosh_core::tactical_engine::{
-    RiskLevel, TacticalEngine, TacticalPriorsCatalog, ZoneThreatSource,
-};
+use rosh_core::tactical_engine::{RiskLevel, TacticalPriorsCatalog, ZoneThreatSource};
 use rosh_core::types::{Position, SelfLiveHeroState, Side, TacticalHudMode, TARGET_DOTA_PATCH};
 use rosh_core::vision::TrackedEnemyMotion;
+use rosh_core::{CoreTickInput, DecisionCore};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -36,7 +33,6 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 const VISUAL_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
@@ -1199,15 +1195,12 @@ pub fn run_visual_snapshot(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             focal_lh_clocks.sort_unstable();
         }
 
-        let mut engine = TacticalEngine::new(p.ally_side, &p.enemy_roster, geom, priors.clone());
+        let mut core = DecisionCore::new(p.ally_side, &p.enemy_roster, geom, priors.clone(), 0);
         let item_store = EnemyItemStore::new(&priors.key_items);
-        let mut planner = FarmRoutePlanner::new(geom);
-        planner.set_use_value_models(use_value_models);
+        core.farm_planner.set_use_value_models(use_value_models);
         if cfg.baseline_weights {
-            planner.set_weights(PlannerWeights::baseline_b());
+            core.farm_planner.set_weights(PlannerWeights::baseline_b());
         }
-        let mut camp_tracker = CampStateTracker::new(geom.camps.len(), 0);
-        let mut lane_forecaster = LaneWaveForecaster::new(geom);
 
         let mut tracked: HashMap<u32, TrackedEnemyMotion> = p
             .enemy_roster
@@ -1340,87 +1333,68 @@ pub fn run_visual_snapshot(args: &[OsString]) -> Result<(), Box<dyn Error>> {
                 SelfLiveHeroState::default()
             };
 
-            let snap = engine.evaluate_tick(
-                geom,
-                &map_clock,
-                &self_hero,
-                &mm,
-                &tracked,
-                &item_store,
-                &hero_names,
-                TacticalHudMode::Farm,
-                true,
-            );
-
-            let mut plan_opt = None;
-            let mut solve_us = 0.0f32;
-            let mut gbdt_us = 0.0f32;
-            let mut waves = Vec::new();
-            let mut tower_alive: HashMap<String, bool> = HashMap::new();
-            let mut ally_others: Vec<[f32; 2]> = Vec::new();
-            let mut profile_opt: Option<HeroFarmProfile> = None;
-
-            if (300..=1560).contains(&frame.clock_secs) && self_hero.alive && self_hero.has_pos {
-                let newly_cleared =
-                    camp_tracker.update(geom, frame.clock_secs, false, &self_hero, None);
-                for &(vc, vci) in &focal_camp_visits {
-                    if vc + 4 == frame.clock_secs || vc + 5 == frame.clock_secs {
-                        camp_tracker.set_camp_status(vci, CampStatus::Cleared);
-                    }
-                }
-                tower_alive = map_clock
-                    .building_hp
-                    .iter()
-                    .map(|(k, &(hp, _))| (k.clone(), hp > 0))
-                    .collect();
-                lane_forecaster.update(
-                    geom,
-                    frame.clock_secs,
-                    false,
-                    &mm.creep_fronts,
-                    &tower_alive,
-                    &self_hero,
-                );
-                waves = lane_forecaster.forecast_farmable_waves(
-                    geom,
-                    p.ally_side,
-                    frame.clock_secs,
-                    60.0,
-                    &tower_alive,
-                );
-                ally_others = mm
-                    .ally_core_positions
-                    .iter()
-                    .filter(|&&(hid, _)| hid != p.focal_hid)
-                    .map(|&(_, w)| w)
-                    .collect();
-                let profile = HeroFarmProfile::build(
-                    Some(p.focal_hid),
-                    geom,
-                    &self_hero,
-                    camp_tracker.recent_observations(),
-                );
-                let t0 = Instant::now();
-                plan_opt = planner.update_with_context(
-                    geom,
-                    p.ally_side,
-                    frame.clock_secs,
-                    false,
-                    &self_hero,
-                    &profile,
-                    &camp_tracker,
-                    &newly_cleared,
-                    &waves,
-                    &snap.zones,
-                    snap.smoke_risk,
-                    &tower_alive,
-                    &ally_others,
-                    focal_pos_rates.as_ref(),
-                );
-                solve_us = (t0.elapsed().as_secs_f64() * 1e6) as f32;
-                gbdt_us = planner.last_gbdt_infer_us();
-                profile_opt = Some(profile);
-            }
+            let run_farm =
+                (300..=1560).contains(&frame.clock_secs) && self_hero.alive && self_hero.has_pos;
+            let (snap, plan_opt, solve_us, gbdt_us, waves, tower_alive, ally_others, profile_opt) =
+                if run_farm {
+                    let cleared_now: Vec<usize> = focal_camp_visits
+                        .iter()
+                        .filter(|&&(vc, _)| {
+                            vc + 4 == frame.clock_secs || vc + 5 == frame.clock_secs
+                        })
+                        .map(|&(_, vci)| vci)
+                        .collect();
+                    let out = core.step(&CoreTickInput {
+                        geom,
+                        map_clock: &map_clock,
+                        self_hero: &self_hero,
+                        minimap_frame: &mm,
+                        tracked_enemies: &tracked,
+                        item_store: &item_store,
+                        hero_names: &hero_names,
+                        mode: TacticalHudMode::Farm,
+                        click_through: true,
+                        pos_rates: focal_pos_rates.as_ref(),
+                        dt_secs: None,
+                        run_farm_planner: true,
+                        farm_side_override: None,
+                        wave_horizon_secs: None,
+                        ally_core_positions_override: None,
+                        neutralize_opposite_side_zones: false,
+                        cleared_camp_overrides: &cleared_now,
+                    });
+                    (
+                        out.snapshot,
+                        out.farm_route,
+                        out.planner_solve_us as f32,
+                        core.farm_planner.last_gbdt_infer_us(),
+                        out.lane_waves,
+                        out.tower_alive,
+                        out.ally_core_positions,
+                        Some(out.profile),
+                    )
+                } else {
+                    (
+                        core.engine.evaluate_tick(
+                            geom,
+                            &map_clock,
+                            &self_hero,
+                            &mm,
+                            &tracked,
+                            &item_store,
+                            &hero_names,
+                            TacticalHudMode::Farm,
+                            true,
+                        ),
+                        None,
+                        0.0f32,
+                        0.0f32,
+                        Vec::new(),
+                        HashMap::new(),
+                        Vec::new(),
+                        None,
+                    )
+                };
 
             let Some(&category) = target_map.get(&si) else {
                 continue;
@@ -1444,14 +1418,14 @@ pub fn run_visual_snapshot(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             let mut candidates: Vec<CandidateBreakdownVisual> = Vec::new();
             if let Some(base_profile) = profile_opt.as_ref() {
                 let eff_profile = base_profile.clone().with_role_style(role_style);
-                let past60_lh = planner.past60_last_hits(frame.clock_secs);
-                let raw_cands = planner.export_ltr_candidates(
+                let past60_lh = core.farm_planner.past60_last_hits(frame.clock_secs);
+                let raw_cands = core.farm_planner.export_ltr_candidates(
                     geom,
                     p.ally_side,
                     frame.clock_secs,
                     &self_hero,
                     &eff_profile,
-                    &camp_tracker,
+                    &core.camp_tracker,
                     &waves,
                     &snap.zones,
                     snap.smoke_risk,
@@ -1459,7 +1433,7 @@ pub fn run_visual_snapshot(args: &[OsString]) -> Result<(), Box<dyn Error>> {
                     &ally_others,
                     past60_lh,
                 );
-                let w = planner.weights();
+                let w = core.farm_planner.weights();
                 let mut scored: Vec<CandidateBreakdownVisual> = raw_cands
                     .into_iter()
                     .map(|c| {

@@ -15,21 +15,17 @@ use crate::config::{
 };
 use crate::diagnostics;
 use crate::enemy_items::{EnemyItemInspector, EnemyItemStore};
-use crate::farm_planner::FarmRoutePlanner;
-use crate::farm_state::CampStateTracker;
 use crate::gsi::{SharedGsi, SpectatorGroundTruth};
-use crate::hero_farm_profile::HeroFarmProfile;
 use crate::heroes::HeroDb;
-use crate::lane_forecast::LaneWaveForecaster;
 use crate::map_data::MapGeometry742a;
 use crate::matcher::{MatchOutcome, PortraitMatcher};
 use crate::minimap_tracker::{MinimapFrameResult, MinimapTracker};
 use crate::solver::{self, RolePriorData};
 use crate::tactical_engine::{
-    RiskLevel, TacticalEngine, TacticalPriorsCatalog, TacticalSnapshotPayload, ZoneDecisionState,
-    ZoneThreatSource, ZONE_RISK_CAUTION_MIN, ZONE_RISK_CRITICAL_MIN, ZONE_RISK_DANGER_MIN,
+    RiskLevel, TacticalPriorsCatalog, TacticalSnapshotPayload, ZoneThreatSource,
 };
 use crate::vpk;
+use rosh_core::{CoreTickInput, DecisionCore};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -71,10 +67,7 @@ struct LiveTacticalSession {
     tracker: MinimapTracker,
     inspector: EnemyItemInspector,
     item_store: EnemyItemStore,
-    engine: TacticalEngine,
-    camp_tracker: CampStateTracker,
-    lane_forecaster: LaneWaveForecaster,
-    farm_planner: FarmRoutePlanner,
+    core: DecisionCore,
     ally_roster: Vec<(u32, Position)>,
     enemy_roster: Vec<(u32, Position)>,
     enemy_ids: Vec<u32>,
@@ -279,10 +272,7 @@ impl LiveTacticalSession {
                 .unwrap_or(&[]);
             item_store.register_enemy(hid, pos, &prof.signature_items, d2pt);
         }
-        let engine = TacticalEngine::new(handoff.ally_side, &roster, &geom, priors);
-        let camp_tracker = CampStateTracker::new(geom.camps.len(), 0);
-        let lane_forecaster = LaneWaveForecaster::new(&geom);
-        let farm_planner = FarmRoutePlanner::new(&geom);
+        let core = DecisionCore::new(handoff.ally_side, &roster, &geom, priors, 0);
 
         let now = Instant::now();
         Ok(Self {
@@ -296,10 +286,7 @@ impl LiveTacticalSession {
             tracker,
             inspector,
             item_store,
-            engine,
-            camp_tracker,
-            lane_forecaster,
-            farm_planner,
+            core,
             ally_roster,
             enemy_roster: roster,
             enemy_ids,
@@ -793,47 +780,6 @@ fn merge_slot_bindings(
     out
 }
 
-fn build_spectator_neutral_zones(
-    preview_side: Side,
-    template: &[ZoneDecisionState],
-) -> Vec<ZoneDecisionState> {
-    let opp = preview_side.opposite();
-    let opp_base = match opp {
-        Side::Radiant => crate::map_data::TacticalZoneId::RadiantBase,
-        Side::Dire => crate::map_data::TacticalZoneId::DireBase,
-    };
-    template
-        .iter()
-        .map(|z| {
-            let mut copy = z.clone();
-            let d = if z.zone_id == opp_base {
-                0.95
-            } else if z.zone_id.owner_side() == Some(opp) {
-                0.55
-            } else if z.zone_id.owner_side() == Some(preview_side) {
-                0.15
-            } else {
-                0.26
-            };
-            copy.danger_score = d;
-            copy.risk_level = if d >= ZONE_RISK_CRITICAL_MIN {
-                RiskLevel::Critical
-            } else if d >= ZONE_RISK_DANGER_MIN {
-                RiskLevel::Danger
-            } else if d >= ZONE_RISK_CAUTION_MIN {
-                RiskLevel::Caution
-            } else {
-                RiskLevel::Safe
-            };
-            copy.top_threat_hero = None;
-            copy.threat_source = ZoneThreatSource::None;
-            copy.anchor_uv = None;
-            copy.map_tag_short.clear();
-            copy
-        })
-        .collect()
-}
-
 fn bounding_rect(rects: &[NormRect]) -> NormRect {
     let mut min_x = 1.0f32;
     let mut min_y = 1.0f32;
@@ -1314,9 +1260,9 @@ where
                             rebuilt.tracker.carry_over_tracks(&old_s.tracker);
                             rebuilt.prev_visible = old_s.prev_visible;
                             rebuilt.prev_alive = old_s.prev_alive;
-                            rebuilt.camp_tracker = old_s.camp_tracker;
-                            rebuilt.lane_forecaster = old_s.lane_forecaster;
-                            rebuilt.farm_planner = old_s.farm_planner;
+                            rebuilt.core.camp_tracker = old_s.core.camp_tracker;
+                            rebuilt.core.lane_forecaster = old_s.core.lane_forecaster;
+                            rebuilt.core.farm_planner = old_s.core.farm_planner;
                             rebuilt.spectator_focus_hero = old_s.spectator_focus_hero;
                             rebuilt.last_route_diag_state = old_s.last_route_diag_state;
                             rebuilt.last_minimap_frame = old_s.last_minimap_frame;
@@ -1441,9 +1387,9 @@ where
                                     rebuilt.tracker.carry_over_tracks(&old_s.tracker);
                                     rebuilt.prev_visible = old_s.prev_visible;
                                     rebuilt.prev_alive = old_s.prev_alive;
-                                    rebuilt.camp_tracker = old_s.camp_tracker;
-                                    rebuilt.lane_forecaster = old_s.lane_forecaster;
-                                    rebuilt.farm_planner = old_s.farm_planner;
+                                    rebuilt.core.camp_tracker = old_s.core.camp_tracker;
+                                    rebuilt.core.lane_forecaster = old_s.core.lane_forecaster;
+                                    rebuilt.core.farm_planner = old_s.core.farm_planner;
                                     rebuilt.spectator_focus_hero = old_s.spectator_focus_hero;
                                     rebuilt.last_route_diag_state = old_s.last_route_diag_state;
                                     rebuilt.last_minimap_frame = old_s.last_minimap_frame;
@@ -1741,9 +1687,13 @@ where
                     ) = if let Some((focus_hid, focus_side, focus_self)) = spectator_preview {
                         if s.spectator_focus_hero != Some(focus_hid) {
                             s.spectator_focus_hero = Some(focus_hid);
-                            s.farm_planner.reset();
-                            s.camp_tracker.reset_self_tracking(focus_self.last_hits);
-                            s.lane_forecaster.reset_self_tracking(focus_self.last_hits);
+                            s.core.farm_planner.reset();
+                            s.core
+                                .camp_tracker
+                                .reset_self_tracking(focus_self.last_hits);
+                            s.core
+                                .lane_forecaster
+                                .reset_self_tracking(focus_self.last_hits);
                             diagnostics::info(
                                 "观战打钱路线预览",
                                 format!(
@@ -1764,70 +1714,14 @@ where
                         (gsi_my_hero, s.ally_side, self_hero.clone(), None)
                     };
 
-                    let mut snap = s.engine.evaluate_tick_with_dt(
-                        &s.geom,
-                        &map_clock,
-                        &effective_self_hero,
-                        mm_frame,
-                        &s.tracker.enemies,
-                        &s.item_store,
-                        &hero_db,
-                        mode,
-                        click_through,
-                        Some(eval_dt_secs),
-                    );
-
-                    // Merge live GSI building HP + minimap outer towers for lane & camp tracking
-                    let mut tower_alive = mm_frame.outer_tower_alive.clone();
-                    for (bname, &(hp, _)) in &map_clock.building_hp {
-                        tower_alive.insert(bname.clone(), hp > 0);
-                    }
-
-                    // Keep camp availability & fused lane fronts warm continuously during match
-                    let newly_cleared = s.camp_tracker.update(
-                        &s.geom,
-                        clock,
-                        map_clock.paused,
-                        &effective_self_hero,
-                        Some(mm_frame),
-                    );
-                    s.lane_forecaster.update(
-                        &s.geom,
-                        clock,
-                        map_clock.paused,
-                        &mm_frame.creep_fronts,
-                        &tower_alive,
-                        &effective_self_hero,
-                    );
-
-                    // In Farm mode, automatically plan the 1-minute rolling 7.42a farming route
-                    // for the current hero (or focused hero in spectator preview mode).
-                    if mode == TacticalHudMode::Farm {
-                        let profile = HeroFarmProfile::build(
-                            effective_hero_id,
-                            &s.geom,
-                            &effective_self_hero,
-                            s.camp_tracker.recent_observations(),
-                        )
-                        .with_wave_clear_observations(s.lane_forecaster.recent_wave_clear_secs());
-                        let simulated_enemy_waves = s.lane_forecaster.simulate_enemy_waves(
-                            &s.geom,
-                            effective_farm_side,
-                            clock,
-                            &tower_alive,
-                        );
-                        snap.simulated_enemy_waves = simulated_enemy_waves;
-                        let lane_waves = s.lane_forecaster.forecast_farmable_waves(
-                            &s.geom,
-                            effective_farm_side,
-                            clock,
-                            75.0,
-                            &tower_alive,
-                        );
-                        // Collect allied Pos 1/2/3 core world positions (explicitly excluding Pos 4/5
-                        // supports who do not clear safe lane waves) so TP / wave routing avoids
-                        // overlapping with an allied core already farming that wave.
-                        let ally_core_positions: Vec<[f32; 2]> = if spectator_label.is_some() {
+                    // Collect allied Pos 1/2/3 core world positions (explicitly excluding Pos 4/5
+                    // supports who do not clear safe lane waves) so TP / wave routing avoids
+                    // overlapping with an allied core already farming that wave.
+                    let is_farm_mode = mode == TacticalHudMode::Farm;
+                    let is_opposite_spectator =
+                        spectator_label.is_some() && effective_farm_side != s.ally_side;
+                    let ally_core_positions_opt: Option<Vec<[f32; 2]>> = if is_farm_mode {
+                        Some(if spectator_label.is_some() {
                             let team_ids = spectator_truth.team_hero_ids(effective_farm_side);
                             let inferred = infer_roster_positions(&team_ids, &cfg, &hero_db);
                             inferred
@@ -1866,46 +1760,44 @@ where
                                 })
                                 .map(|&(_, world)| world)
                                 .collect()
-                        };
-                        let hero_pos_rates =
-                            effective_hero_id.and_then(|hid| hero_db.pos_rates.get(&hid).copied());
+                        })
+                    } else {
+                        None
+                    };
+                    let hero_pos_rates = is_farm_mode
+                        .then_some(effective_hero_id)
+                        .flatten()
+                        .and_then(|hid| hero_db.pos_rates.get(&hid).copied());
 
-                        // When spectating a hero on the opposite team from `s.ally_side`, avoid
-                        // feeding `snap.zones` (which treat their own teammates as red threats).
-                        let opposite_side_zones =
-                            if spectator_label.is_some() && effective_farm_side != s.ally_side {
-                                Some(build_spectator_neutral_zones(
-                                    effective_farm_side,
-                                    &snap.zones,
-                                ))
-                            } else {
-                                None
-                            };
-                        let planner_zones = opposite_side_zones.as_deref().unwrap_or(&snap.zones);
-                        let planner_smoke = if opposite_side_zones.is_some() {
-                            RiskLevel::Safe
-                        } else {
-                            snap.smoke_risk
-                        };
+                    let out = s.core.step(&CoreTickInput {
+                        geom: &s.geom,
+                        map_clock: &map_clock,
+                        self_hero: &effective_self_hero,
+                        minimap_frame: mm_frame,
+                        tracked_enemies: &s.tracker.enemies,
+                        item_store: &s.item_store,
+                        hero_names: &hero_db,
+                        mode,
+                        click_through,
+                        pos_rates: hero_pos_rates.as_ref(),
+                        dt_secs: Some(eval_dt_secs),
+                        run_farm_planner: is_farm_mode,
+                        farm_side_override: Some(effective_farm_side),
+                        wave_horizon_secs: Some(75.0),
+                        ally_core_positions_override: ally_core_positions_opt.as_deref(),
+                        neutralize_opposite_side_zones: is_opposite_spectator,
+                        cleared_camp_overrides: &[],
+                    });
+                    let mut snap = out.snapshot;
+                    if !is_farm_mode {
+                        snap.simulated_enemy_waves.clear();
+                    }
 
-                        let route_opt = s.farm_planner.update_with_context(
-                            &s.geom,
-                            effective_farm_side,
-                            clock,
-                            map_clock.paused,
-                            &effective_self_hero,
-                            &profile,
-                            &s.camp_tracker,
-                            &newly_cleared,
-                            &lane_waves,
-                            planner_zones,
-                            planner_smoke,
-                            &tower_alive,
-                            &ally_core_positions,
-                            hero_pos_rates.as_ref(),
-                        );
-
-                        let diag_state = match route_opt.as_ref() {
+                    // In Farm mode, automatically plan the 1-minute rolling 7.42a farming route
+                    // for the current hero (or focused hero in spectator preview mode).
+                    if is_farm_mode {
+                        let route_opt = out.farm_route.as_ref();
+                        let diag_state = match route_opt {
                             Some(r) if !r.steps.is_empty() => "active",
                             Some(_) => "empty_steps",
                             None if !effective_self_hero.has_pos => "no_pos",
@@ -1920,9 +1812,8 @@ where
                                 format!(
                                     "state={} steps={} role={} clock={}s paused={} spectator={} hero={:?}",
                                     diag_state,
-                                    route_opt.as_ref().map(|r| r.steps.len()).unwrap_or(0),
+                                    route_opt.map(|r| r.steps.len()).unwrap_or(0),
                                     route_opt
-                                        .as_ref()
                                         .map(|r| r.role_style.zh_short())
                                         .unwrap_or("-"),
                                     clock,
@@ -1933,7 +1824,7 @@ where
                             );
                         }
 
-                        if opposite_side_zones.is_some() {
+                        if is_opposite_spectator {
                             // Spectator is previewing a hero on the opposite team from `s.ally_side`:
                             // never draw opposite-team red "危" danger rings (which would mark that
                             // hero's own teammates as danger zones!).
@@ -1957,7 +1848,7 @@ where
                                 } else {
                                     route.summary_short.clone()
                                 };
-                                snap.summary_line = if opposite_side_zones.is_none() {
+                                snap.summary_line = if !is_opposite_spectator {
                                     if snap.evacuating {
                                         let evac_str = snap
                                             .evacuation_safe_zones
@@ -2009,7 +1900,6 @@ where
                                     base_summary
                                 };
                             }
-                            snap.farm_route = Some(route);
                         }
                     }
 

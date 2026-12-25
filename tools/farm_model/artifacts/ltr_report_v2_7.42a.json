@@ -1,0 +1,169 @@
+{
+  "patch": "7.42a",
+  "pinned_heldout_excluded": [
+    9162386948,
+    9162672550,
+    9162722117,
+    9163277319,
+    9163358442,
+    9163360440,
+    9163524088,
+    9163567813,
+    9163663819,
+    9163695501
+  ],
+  "exported_weights": {
+    "schema_version": 1,
+    "patch": "7.42a",
+    "calibration_stage": "c3_listwise_softmax_ltr_7.42a",
+    "alpha_c2_pos1": 0.0,
+    "alpha_c2_pos2": 0.0,
+    "lane_wave_bonus_pos1": -30.0,
+    "lane_wave_bonus_pos2": -30.0,
+    "camp_gold_mult_pos1": 1.4,
+    "camp_gold_mult_pos2": 1.4,
+    "mid_rune_mult": 0.6,
+    "danger_aversion_mult": 0.85,
+    "time_discount_tau_secs": 20.0
+  },
+  "roles": {
+    "pos1": {
+      "role": "pos1",
+      "selected_l2_reg": 0.0,
+      "val_nll": 1.6527,
+      "weights": {
+        "alpha_c2": 0.0,
+        "lane_wave_bonus": -30.0,
+        "camp_gold_mult": 1.4,
+        "mid_rune_mult": 1.0,
+        "danger_aversion_mult": 0.85,
+        "time_discount_tau_secs": 20.0,
+        "softmax_beta": 0.00929
+      },
+      "train_queries": 11738,
+      "val_queries": 2612,
+      "test_queries": 3490,
+      "unseen_test_metrics": {
+        "B_Baseline_heuristic": {
+          "queries": 3490,
+          "top1_exact_pct": 21.03,
+          "top2_exact_pct": 42.89,
+          "top1_zone_pct": 31.98,
+          "mrr": 0.466,
+          "ndcg3": 0.4639
+        },
+        "C2_GBDT_Only_0.35": {
+          "queries": 3490,
+          "top1_exact_pct": 20.4,
+          "top2_exact_pct": 42.64,
+          "top1_zone_pct": 31.4,
+          "mrr": 0.4624,
+          "ndcg3": 0.4605
+        },
+        "C2_plus_C3_Physical_LTR": {
+          "queries": 3490,
+          "top1_exact_pct": 30.54,
+          "top2_exact_pct": 54.15,
+          "top1_zone_pct": 45.33,
+          "mrr": 0.5448,
+          "ndcg3": 0.5576
+        },
+        "LambdaRank_Diagnostic_Ceiling": {
+          "queries": 3490,
+          "top1_exact_pct": 50.37,
+          "top2_exact_pct": 74.24,
+          "top1_zone_pct": 65.36,
+          "mrr": 0.6933,
+          "ndcg3": 0.7176
+        }
+      },
+      "pro_only_unseen_test_metrics": {
+        "B_Baseline_heuristic": {
+          "queries": 2360,
+          "top1_exact_pct": 20.55,
+          "top2_exact_pct": 42.88,
+          "top1_zone_pct": 31.69,
+          "mrr": 0.4643,
+          "ndcg3": 0.4657
+        },
+        "C2_plus_C3_Physical_LTR": {
+          "queries": 2360,
+          "top1_exact_pct": 30.51,
+          "top2_exact_pct": 54.41,
+          "top1_zone_pct": 45.68,
+          "mrr": 0.5467,
+          "ndcg3": 0.5626
+        }
+      }
+    },
+    "pos2": {
+      "role": "pos2",
+      "selected_l2_reg": 0.0002,
+      "val_nll": 1.4961,
+      "weights": {
+        "alpha_c2": 0.0,
+        "lane_wave_bonus": -30.0,
+        "camp_gold_mult": 1.4,
+        "mid_rune_mult": 0.6,
+        "danger_aversion_mult": 0.85,
+        "time_discount_tau_secs": 20.0,
+        "softmax_beta": 0.01046
+      },
+      "train_queries": 7830,
+      "val_queries": 1592,
+      "test_queries": 2483,
+      "unseen_test_metrics": {
+        "B_Baseline_heuristic": {
+          "queries": 2483,
+          "top1_exact_pct": 27.35,
+          "top2_exact_pct": 49.05,
+          "top1_zone_pct": 40.56,
+          "mrr": 0.5121,
+          "ndcg3": 0.5055
+        },
+        "C2_GBDT_Only_0.35": {
+          "queries": 2483,
+          "top1_exact_pct": 26.62,
+          "top2_exact_pct": 49.17,
+          "top1_zone_pct": 40.15,
+          "mrr": 0.5087,
+          "ndcg3": 0.5027
+        },
+        "C2_plus_C3_Physical_LTR": {
+          "queries": 2483,
+          "top1_exact_pct": 35.52,
+          "top2_exact_pct": 57.47,
+          "top1_zone_pct": 51.51,
+          "mrr": 0.5767,
+          "ndcg3": 0.5867
+        },
+        "LambdaRank_Diagnostic_Ceiling": {
+          "queries": 2483,
+          "top1_exact_pct": 47.28,
+          "top2_exact_pct": 72.86,
+          "top1_zone_pct": 59.57,
+          "mrr": 0.6744,
+          "ndcg3": 0.6992
+        }
+      },
+      "pro_only_unseen_test_metrics": {
+        "B_Baseline_heuristic": {
+          "queries": 1553,
+          "top1_exact_pct": 24.66,
+          "top2_exact_pct": 45.85,
+          "top1_zone_pct": 36.77,
+          "mrr": 0.4912,
+          "ndcg3": 0.4811
+        },
+        "C2_plus_C3_Physical_LTR": {
+          "queries": 1553,
+          "top1_exact_pct": 34.13,
+          "top2_exact_pct": 55.57,
+          "top1_zone_pct": 49.9,
+          "mrr": 0.5661,
+          "ndcg3": 0.5744
+        }
+      }
+    }
+  }
+}

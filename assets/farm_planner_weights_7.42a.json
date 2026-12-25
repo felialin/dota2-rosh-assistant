@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "patch": "7.42a",
+  "calibration_stage": "c2_c3_val_locked_tau45_alpha030",
+  "alpha_c2_pos1": 0.30,
+  "alpha_c2_pos2": 0.30,
+  "lane_wave_bonus_pos1": 0.0,
+  "lane_wave_bonus_pos2": 0.0,
+  "camp_gold_mult_pos1": 1.0,
+  "camp_gold_mult_pos2": 1.0,
+  "mid_rune_mult": 1.0,
+  "danger_aversion_mult": 1.0,
+  "time_discount_tau_secs": 45.0
+}

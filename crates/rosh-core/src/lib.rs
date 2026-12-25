@@ -8,11 +8,13 @@ pub mod enemy_items;
 pub mod farm_graph;
 pub mod farm_planner;
 pub mod farm_state;
+pub mod farm_value_model;
 pub mod fog_model;
 pub mod hero_farm_profile;
 pub mod lane_forecast;
 pub mod map_data;
 pub mod tactical_engine;
+pub mod threat_tracker;
 pub mod types;
 pub mod vision;
 

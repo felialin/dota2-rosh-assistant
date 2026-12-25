@@ -6,6 +6,7 @@
 
 use crate::farm_state::ClearTimeObservation;
 use crate::map_data::{CampTier, MapGeometry742a};
+use crate::tactical_engine::RiskLevel;
 use crate::types::SelfLiveHeroState;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -59,6 +60,23 @@ pub struct HeroFarmProfile {
     pub has_midas: bool,
     /// True if player owns Boots of Travel (shorter TP cooldown & lower TP opportunity cost).
     pub has_travel_boots: bool,
+    /// True if hero has strong AoE / cleave / illusion clear (makes clearing stacked camps faster).
+    pub has_aoe_clear: bool,
+    /// Defensive tools & physical death-economics for unified expected net gold (`B1`).
+    pub has_bkb: bool,
+    pub has_escape: bool,
+    pub has_dispel: bool,
+    pub tp_ready: bool,
+    /// Estimated farming GPM (gold/min), used for respawn downtime opportunity cost `t_respawn * GPM/60`.
+    pub estimated_gpm: f32,
+    /// `7.42a` hero respawn duration in seconds at current level.
+    pub respawn_secs: f32,
+    /// Expected unreliable gold lost upon death (`~NetWorth / 40`).
+    pub death_gold_loss: f32,
+    /// Level-calibrated gold-equivalent weight of 1 XP (`w_xp`).
+    pub xp_gold_weight: f32,
+    /// Multiplicative survival risk modifier from BKB / escape / dispel / TP / HP% (`[0.42..=2.10]`).
+    pub survival_risk_mult: f32,
     /// Active macro role style (auto-inferred from hero prior + `0:00..4:00` lane presence).
     pub role_style: FarmRoleStyle,
 }
@@ -373,6 +391,58 @@ impl HeroFarmProfile {
                 || (self_hero.level >= 8 && (has_aoe_farm_item || innate_ancient_farmer))
                 || clear_speed_factor >= 1.85);
 
+        // 7. Physical death-economics & defensive survival profile (Stage B1 unified gold dimension)
+        let has_bkb = self_hero.has_bkb || has_item("black_king_bar");
+        let has_escape = self_hero.has_escape_item
+            || can_cross_terrain
+            || has_any(&[
+                "invis_sword",
+                "silver_edge",
+                "force_staff",
+                "hurricane_pike",
+                "glimmer_cape",
+                "cyclone",
+                "wind_waker",
+            ]);
+        let has_dispel = self_hero.has_dispel
+            || has_any(&["manta", "lotus_orb", "satanic", "disperser", "guardian_greaves"]);
+        let tp_ready = self_hero.tp_ready;
+
+        let mut survival_risk_mult = 1.0f32;
+        if has_bkb {
+            survival_risk_mult *= 0.68;
+        }
+        if has_escape {
+            survival_risk_mult *= 0.78;
+        }
+        if has_dispel {
+            survival_risk_mult *= 0.88;
+        }
+        if tp_ready {
+            survival_risk_mult *= 0.88;
+        } else {
+            survival_risk_mult *= 1.12;
+        }
+        survival_risk_mult *= 1.0 + 0.85 * low_hp_caution;
+        survival_risk_mult = survival_risk_mult.clamp(0.42, 2.10);
+
+        let level_u8 = self_hero.level.max(1);
+        let respawn_secs = respawn_secs_for_level(level_u8);
+        let estimated_gpm = if self_hero.gpm >= 120 {
+            (self_hero.gpm as f32).clamp(250.0, 1200.0)
+        } else {
+            (280.0
+                + 24.0
+                    * (level_u8 as f32)
+                    * clear_speed_factor.sqrt().clamp(0.75, 1.45))
+            .clamp(300.0, 880.0)
+        };
+        let est_net_worth = (900.0 + 750.0 * (level_u8 as f32))
+            * (estimated_gpm / 500.0).clamp(0.75, 1.50);
+        let death_gold_loss = (est_net_worth / 40.0).clamp(45.0, 650.0);
+        let xp_gold_weight = xp_gold_weight_for_level(level_u8);
+        let has_aoe_clear = has_aoe_farm_item || hero_arch_mult >= 1.18 || farm_skill_bonus >= 1.14;
+
         Self {
             effective_move_speed,
             terrain_detour_factor,
@@ -385,6 +455,16 @@ impl HeroFarmProfile {
             is_spell_farmer,
             has_midas: has_item("hand_of_midas"),
             has_travel_boots: has_any(&["travel_boots", "travel_boots_2"]),
+            has_aoe_clear,
+            has_bkb,
+            has_escape,
+            has_dispel,
+            tp_ready,
+            estimated_gpm,
+            respawn_secs,
+            death_gold_loss,
+            xp_gold_weight,
+            survival_risk_mult,
             role_style: FarmRoleStyle::SafeCarry,
         }
     }
@@ -441,6 +521,95 @@ impl HeroFarmProfile {
                 }
             }
         }
+    }
+
+    /// Physical death cost in gold: `DeathGoldLoss + t_respawn * (GPM / 60)`.
+    #[inline]
+    pub fn death_cost_gold(&self) -> f32 {
+        self.death_gold_loss + self.respawn_secs * (self.estimated_gpm / 60.0)
+    }
+
+    /// TP scroll + cooldown opportunity cost in gold.
+    #[inline]
+    pub fn tp_opportunity_cost_gold(&self) -> f32 {
+        if self.has_travel_boots {
+            44.0
+        } else {
+            118.0
+        }
+    }
+
+    /// Converts calibrated zone danger, walking corridor risk, global smoke alert, exposure
+    /// duration, territory ownership, and hero defensive tools (BKB/escape/dispel/TP/HP) into
+    /// a physical probability of dying on this step `p_die in [0.0, 0.92]`.
+    pub fn estimate_death_prob(
+        &self,
+        dest_danger: f32,
+        path_risk: f32,
+        smoke_risk: RiskLevel,
+        travel_secs: f32,
+        clear_secs: f32,
+        is_enemy_territory: bool,
+    ) -> f32 {
+        let zd = dest_danger.clamp(0.0, 1.0);
+        let pr = path_risk.clamp(0.0, 1.0);
+        // Calibrated gank-lethality curve aligned to rosh-core danger thresholds:
+        // stays permissive in safe/mild-caution farm (d<=0.35) while ramping sharply
+        // across Danger (0.56) and Critical (0.72).
+        let zone_p = |d: f32| -> f32 { (0.72 * d.powf(2.25)).clamp(0.0, 0.86) };
+
+        let dwell_scale = (0.55 + 0.45 * (clear_secs / 7.0)).clamp(0.55, 1.45);
+        let p_dest = (zone_p(zd) * dwell_scale).min(0.86);
+
+        let transit_scale = (0.65 + 0.35 * (travel_secs / 6.0)).clamp(0.65, 1.45);
+        let p_corridor_extra = ((zone_p(pr) - zone_p(zd)).max(0.0) * transit_scale).min(0.86);
+
+        let p_base = 1.0 - (1.0 - p_dest) * (1.0 - p_corridor_extra);
+
+        let eff_d = zd.max(pr);
+        let smoke_ramp = ((eff_d - 0.18) / 0.36).clamp(0.0, 1.0).powf(1.25);
+        let p_smoke = match smoke_risk {
+            RiskLevel::Safe => 0.0,
+            RiskLevel::Caution => 0.025 * smoke_ramp,
+            RiskLevel::Danger => 0.075 * smoke_ramp,
+            RiskLevel::Critical => 0.160 * smoke_ramp,
+        };
+
+        let territory_mult = if is_enemy_territory { 1.45 } else { 1.0 };
+        ((p_base + p_smoke) * territory_mult * self.survival_risk_mult).clamp(0.0, 0.92)
+    }
+
+    /// Unified single-dimension expected net gold (`期望净金币`):
+    /// `U = (1 - p_die) * (Gold + w_xp * XP) - p_die * (DeathGoldLoss + t_respawn * GPM/60) - TpOppCost`.
+    #[inline]
+    pub fn expected_net_gold(&self, gold: f32, xp: f32, p_die: f32, tp_opp_cost: f32) -> f32 {
+        let p = p_die.clamp(0.0, 0.95);
+        let gross = gold + self.xp_gold_weight * xp;
+        (1.0 - p) * gross - p * self.death_cost_gold() - tp_opp_cost
+    }
+}
+
+/// Standard Dota 2 `7.42a` hero respawn time (seconds) by level `1..=30`.
+fn respawn_secs_for_level(level: u8) -> f32 {
+    const TABLE: [f32; 25] = [
+        12.0, 15.0, 18.0, 21.0, 24.0, 26.0, 28.0, 30.0, 32.0, 34.0, 36.0, 38.0, 40.0, 42.0, 44.0,
+        46.0, 48.0, 50.0, 52.0, 54.0, 56.0, 58.0, 60.0, 62.0, 75.0,
+    ];
+    let lvl = level.max(1) as usize;
+    if lvl <= TABLE.len() {
+        TABLE[lvl - 1]
+    } else {
+        (75.0 + 3.0 * (lvl - TABLE.len()) as f32).min(90.0)
+    }
+}
+
+/// Level-calibrated gold-equivalent weight of 1 XP (`w_xp`), highest before core power spikes
+/// and decaying toward late-game level cap.
+fn xp_gold_weight_for_level(level: u8) -> f32 {
+    if level >= 25 {
+        0.08
+    } else {
+        (0.44 - 0.012 * (level.max(1) as f32 - 1.0)).clamp(0.14, 0.44)
     }
 }
 
@@ -524,6 +693,7 @@ mod tests {
             lane_splines: [Vec::new(), Vec::new(), Vec::new()],
             zones,
             hero_move_speeds: HashMap::from([(1, 310.0), (18, 325.0), (94, 275.0)]),
+            grid_nav: None,
         }
     }
 
@@ -589,6 +759,67 @@ mod tests {
         assert!(
             slow_p.clear_secs_for_camp(CampTier::Large)
                 > base_p.clear_secs_for_camp(CampTier::Large)
+        );
+    }
+
+    #[test]
+    fn b1_survival_and_expected_net_gold_reflect_bkb_escape_tp_hp_and_level() {
+        let geom = minimal_geom();
+        let empty = VecDeque::new();
+
+        let fragile = SelfLiveHeroState {
+            level: 14,
+            alive: true,
+            health_percent: 32,
+            gpm: 600,
+            tp_ready: false,
+            inventory_slugs: vec!["power_treads".into()],
+            ..Default::default()
+        };
+        let tanky_escape = SelfLiveHeroState {
+            level: 14,
+            alive: true,
+            health_percent: 95,
+            gpm: 600,
+            has_bkb: true,
+            has_escape_item: true,
+            has_dispel: true,
+            tp_ready: true,
+            inventory_slugs: vec![
+                "power_treads".into(),
+                "black_king_bar".into(),
+                "manta".into(),
+            ],
+            ..Default::default()
+        };
+        let p_fragile = HeroFarmProfile::build(Some(94), &geom, &fragile, &empty);
+        let p_safe = HeroFarmProfile::build(Some(1), &geom, &tanky_escape, &empty);
+
+        // Same danger/corridor/smoke yields strictly lower p_die and higher expected net gold
+        // for a healthy BKB+Blink+Manta+TP hero than a 32% HP no-escape no-TP hero.
+        let p_die_fragile =
+            p_fragile.estimate_death_prob(0.42, 0.42, RiskLevel::Caution, 5.0, 6.0, false);
+        let p_die_safe =
+            p_safe.estimate_death_prob(0.42, 0.42, RiskLevel::Caution, 5.0, 6.0, false);
+        assert!(
+            p_die_safe < p_die_fragile * 0.45,
+            "BKB+escape+TP+full HP must slash p_die: safe={p_die_safe:.3}, fragile={p_die_fragile:.3}"
+        );
+
+        let u_fragile = p_fragile.expected_net_gold(210.0, 290.0, p_die_fragile, 0.0);
+        let u_safe = p_safe.expected_net_gold(210.0, 290.0, p_die_safe, 0.0);
+        assert!(
+            u_safe > u_fragile + 80.0,
+            "expected net gold must be higher for safe escape hero: safe={u_safe:.1}, fragile={u_fragile:.1}"
+        );
+
+        // Critical danger yields negative expected net gold even for a rich wave.
+        let p_die_crit =
+            p_fragile.estimate_death_prob(0.75, 0.75, RiskLevel::Critical, 5.0, 6.0, false);
+        let u_crit = p_fragile.expected_net_gold(220.0, 300.0, p_die_crit, 0.0);
+        assert!(
+            u_crit < 0.0,
+            "critical danger wave must yield negative expected net gold, got {u_crit:.1}"
         );
     }
 }

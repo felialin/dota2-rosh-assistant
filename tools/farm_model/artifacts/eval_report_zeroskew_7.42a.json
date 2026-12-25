@@ -1,0 +1,877 @@
+{
+  "patch": "7.42a",
+  "roles": {
+    "pos1": {
+      "role": "pos1",
+      "model_path": "assets\\farm_value_pos1_7.42a.json",
+      "overall_unseen_test": {
+        "n": 2323,
+        "y_mean": 540.6,
+        "pred_mean": 530.1,
+        "mae": 142.04,
+        "rmse": 185.18,
+        "r2": 0.1772,
+        "pearson": 0.432,
+        "spearman": 0.4466,
+        "within_2m_clock_spearman": 0.2997,
+        "within_trajectory_spearman": 0.3801,
+        "within_trajectory_count": 27
+      },
+      "pro_only_unseen_test": {
+        "n": 1626,
+        "y_mean": 537.5,
+        "pred_mean": 528.9,
+        "mae": 149.16,
+        "rmse": 193.08,
+        "r2": 0.1372,
+        "pearson": 0.3849,
+        "spearman": 0.3925,
+        "unique_pro_test_matches": 18,
+        "within_2m_clock_spearman": 0.1979,
+        "within_trajectory_spearman": 0.3539,
+        "within_trajectory_count": 18
+      },
+      "curated_pro_expert_unseen_test": {
+        "n": 190,
+        "y_mean": 564.1,
+        "pred_mean": 513.9,
+        "mae": 151.14,
+        "rmse": 196.35,
+        "r2": 0.0746,
+        "pearson": 0.3685,
+        "spearman": 0.388,
+        "unique_expert_test_matches": 2
+      },
+      "baselines": {
+        "constant_mean": {
+          "n": 2323,
+          "y_mean": 540.6,
+          "pred_mean": 508.0,
+          "mae": 160.41,
+          "rmse": 206.74,
+          "r2": -0.0255,
+          "pearson": 0.0,
+          "spearman": 0.0
+        },
+        "rust_heuristic_end_potential_linear": {
+          "n": 2323,
+          "y_mean": 540.6,
+          "pred_mean": 507.9,
+          "mae": 156.79,
+          "rmse": 202.11,
+          "r2": 0.0199,
+          "pearson": 0.22,
+          "spearman": 0.2102,
+          "within_2m_clock_spearman": 0.1519
+        },
+        "clock_level_linear": {
+          "n": 2323,
+          "y_mean": 540.6,
+          "pred_mean": 516.8,
+          "mae": 151.22,
+          "rmse": 197.45,
+          "r2": 0.0645,
+          "pearson": 0.3031,
+          "spearman": 0.3383,
+          "within_2m_clock_spearman": 0.1483
+        },
+        "clock_level_plus_heuristic": {
+          "n": 2323,
+          "y_mean": 540.6,
+          "pred_mean": 516.7,
+          "mae": 149.63,
+          "rmse": 195.0,
+          "r2": 0.0877,
+          "pearson": 0.3345,
+          "spearman": 0.3626,
+          "within_2m_clock_spearman": 0.1979
+        }
+      },
+      "hero_archetype_buckets": {
+        "ancient_stack": {
+          "n": 617,
+          "y_mean": 599.3,
+          "pred_mean": 596.1,
+          "mae": 151.1,
+          "rmse": 199.37,
+          "r2": 0.107,
+          "pearson": 0.3773,
+          "spearman": 0.3772,
+          "unique_heroes": 3,
+          "within_2m_clock_spearman": 0.193
+        },
+        "terrain_mobility": {
+          "n": 823,
+          "y_mean": 516.2,
+          "pred_mean": 511.5,
+          "mae": 139.93,
+          "rmse": 180.75,
+          "r2": 0.1687,
+          "pearson": 0.4122,
+          "spearman": 0.4253,
+          "unique_heroes": 4,
+          "within_2m_clock_spearman": 0.2377
+        },
+        "tempo_mid": {
+          "n": 268,
+          "y_mean": 539.1,
+          "pred_mean": 501.9,
+          "mae": 160.99,
+          "rmse": 208.58,
+          "r2": -0.0258,
+          "pearson": 0.1752,
+          "spearman": 0.1441,
+          "unique_heroes": 1,
+          "within_2m_clock_spearman": -0.0598
+        },
+        "other": {
+          "n": 615,
+          "y_mean": 515.2,
+          "pred_mean": 500.9,
+          "mae": 127.5,
+          "rmse": 164.23,
+          "r2": 0.2669,
+          "pearson": 0.5223,
+          "spearman": 0.5327,
+          "unique_heroes": 6,
+          "within_2m_clock_spearman": 0.2853
+        }
+      },
+      "isolated_illusion_multi_audit": {
+        "n": 95,
+        "y_mean": 499.6,
+        "pred_mean": 482.1,
+        "mae": 139.45,
+        "rmse": 175.13,
+        "r2": 0.0969,
+        "pearson": 0.3269,
+        "spearman": 0.2616,
+        "unique_matches": 1,
+        "unique_heroes": [
+          "Broodmother"
+        ],
+        "mean_remote_gold_ratio": 0.0,
+        "single_body_mean_remote_gold_ratio": 0.0033,
+        "bias_pred_minus_true": -17.5
+      },
+      "top_heroes_unseen_test": [
+        {
+          "n": 463,
+          "y_mean": 550.6,
+          "pred_mean": 539.6,
+          "mae": 155.05,
+          "rmse": 195.38,
+          "r2": 0.1115,
+          "pearson": 0.3476,
+          "spearman": 0.337,
+          "hero_id": 145,
+          "name": "Kez",
+          "archetype": "terrain_mobility",
+          "matches": 5
+        },
+        {
+          "n": 461,
+          "y_mean": 607.8,
+          "pred_mean": 606.4,
+          "mae": 153.64,
+          "rmse": 204.84,
+          "r2": 0.0621,
+          "pearson": 0.3388,
+          "spearman": 0.3472,
+          "hero_id": 18,
+          "name": "Sven",
+          "archetype": "ancient_stack",
+          "matches": 5
+        },
+        {
+          "n": 268,
+          "y_mean": 539.1,
+          "pred_mean": 501.9,
+          "mae": 160.99,
+          "rmse": 208.58,
+          "r2": -0.0258,
+          "pearson": 0.1752,
+          "spearman": 0.1441,
+          "hero_id": 19,
+          "name": "Tiny",
+          "archetype": "tempo_mid",
+          "matches": 3
+        },
+        {
+          "n": 222,
+          "y_mean": 469.9,
+          "pred_mean": 473.6,
+          "mae": 124.16,
+          "rmse": 164.47,
+          "r2": 0.1456,
+          "pearson": 0.3823,
+          "spearman": 0.4034,
+          "hero_id": 126,
+          "name": "Void Spirit",
+          "archetype": "terrain_mobility",
+          "matches": 3
+        },
+        {
+          "n": 157,
+          "y_mean": 522.3,
+          "pred_mean": 492.8,
+          "mae": 133.8,
+          "rmse": 165.76,
+          "r2": 0.0858,
+          "pearson": 0.3391,
+          "spearman": 0.3412,
+          "hero_id": 138,
+          "name": "Muerta",
+          "archetype": "other",
+          "matches": 2
+        },
+        {
+          "n": 103,
+          "y_mean": 608.3,
+          "pred_mean": 582.3,
+          "mae": 147.2,
+          "rmse": 201.27,
+          "r2": 0.2059,
+          "pearson": 0.471,
+          "spearman": 0.4757,
+          "hero_id": 97,
+          "name": "Magnus",
+          "archetype": "other",
+          "matches": 1
+        },
+        {
+          "n": 102,
+          "y_mean": 457.0,
+          "pred_mean": 477.1,
+          "mae": 126.64,
+          "rmse": 156.98,
+          "r2": 0.127,
+          "pearson": 0.3866,
+          "spearman": 0.3551,
+          "hero_id": 103,
+          "name": "Elder Titan",
+          "archetype": "other",
+          "matches": 1
+        },
+        {
+          "n": 101,
+          "y_mean": 465.5,
+          "pred_mean": 471.7,
+          "mae": 131.66,
+          "rmse": 166.57,
+          "r2": 0.3419,
+          "pearson": 0.5937,
+          "spearman": 0.6271,
+          "hero_id": 54,
+          "name": "Lifestealer",
+          "archetype": "other",
+          "matches": 1
+        },
+        {
+          "n": 94,
+          "y_mean": 531.9,
+          "pred_mean": 500.1,
+          "mae": 114.96,
+          "rmse": 149.87,
+          "r2": 0.3258,
+          "pearson": 0.6118,
+          "spearman": 0.6519,
+          "hero_id": 102,
+          "name": "Abaddon",
+          "archetype": "other",
+          "matches": 1
+        },
+        {
+          "n": 91,
+          "y_mean": 622.7,
+          "pred_mean": 625.4,
+          "mae": 176.15,
+          "rmse": 212.96,
+          "r2": 0.0888,
+          "pearson": 0.324,
+          "spearman": 0.315,
+          "hero_id": 46,
+          "name": "Templar Assassin",
+          "archetype": "ancient_stack",
+          "matches": 1
+        },
+        {
+          "n": 69,
+          "y_mean": 550.1,
+          "pred_mean": 489.7,
+          "mae": 119.56,
+          "rmse": 162.14,
+          "r2": 0.2176,
+          "pearson": 0.5794,
+          "spearman": 0.6095,
+          "hero_id": 1,
+          "name": "Anti-Mage",
+          "archetype": "terrain_mobility",
+          "matches": 1
+        },
+        {
+          "n": 69,
+          "y_mean": 399.8,
+          "pred_mean": 466.3,
+          "mae": 109.63,
+          "rmse": 142.17,
+          "r2": -0.3051,
+          "pearson": 0.1741,
+          "spearman": 0.2344,
+          "hero_id": 63,
+          "name": "Weaver",
+          "archetype": "terrain_mobility",
+          "matches": 1
+        },
+        {
+          "n": 65,
+          "y_mean": 506.2,
+          "pred_mean": 482.4,
+          "mae": 98.03,
+          "rmse": 127.49,
+          "r2": 0.3667,
+          "pearson": 0.7294,
+          "spearman": 0.5751,
+          "hero_id": 11,
+          "name": "Shadow Fiend",
+          "archetype": "ancient_stack",
+          "matches": 1
+        },
+        {
+          "n": 58,
+          "y_mean": 492.8,
+          "pred_mean": 472.1,
+          "mae": 90.02,
+          "rmse": 107.76,
+          "r2": 0.1882,
+          "pearson": 0.5274,
+          "spearman": 0.4488,
+          "hero_id": 6,
+          "name": "Drow Ranger",
+          "archetype": "other",
+          "matches": 1
+        }
+      ],
+      "top_features_gain_share": [
+        [
+          "hero_level_norm",
+          0.2198
+        ],
+        [
+          "hero_lh_per_min_norm",
+          0.201
+        ],
+        [
+          "clock_norm",
+          0.1543
+        ],
+        [
+          "hero_nw_per_min_norm",
+          0.0571
+        ],
+        [
+          "hero_base_ms_norm",
+          0.0502
+        ],
+        [
+          "hero_arch_mult",
+          0.0402
+        ],
+        [
+          "hero_level_vs_clock",
+          0.0316
+        ],
+        [
+          "enemy_towers_alive_norm",
+          0.0198
+        ],
+        [
+          "ally_nearby_competition",
+          0.0197
+        ],
+        [
+          "dist_nearest_enemy_wave_norm",
+          0.0156
+        ],
+        [
+          "nearest_ally_tower_dist_norm",
+          0.014
+        ],
+        [
+          "hero_hp_frac",
+          0.0129
+        ],
+        [
+          "hero_past60_gold_norm",
+          0.0123
+        ],
+        [
+          "hero_is_ancient_stack",
+          0.0104
+        ],
+        [
+          "local_enemy_pressure",
+          0.0102
+        ]
+      ]
+    },
+    "pos2": {
+      "role": "pos2",
+      "model_path": "assets\\farm_value_pos2_7.42a.json",
+      "overall_unseen_test": {
+        "n": 2044,
+        "y_mean": 418.5,
+        "pred_mean": 424.3,
+        "mae": 151.25,
+        "rmse": 191.82,
+        "r2": 0.0793,
+        "pearson": 0.2916,
+        "spearman": 0.2791,
+        "within_2m_clock_spearman": 0.1851,
+        "within_trajectory_spearman": 0.23,
+        "within_trajectory_count": 27
+      },
+      "pro_only_unseen_test": {
+        "n": 1388,
+        "y_mean": 434.3,
+        "pred_mean": 429.8,
+        "mae": 151.63,
+        "rmse": 193.47,
+        "r2": 0.0959,
+        "pearson": 0.313,
+        "spearman": 0.3092,
+        "unique_pro_test_matches": 17,
+        "within_2m_clock_spearman": 0.1797,
+        "within_trajectory_spearman": 0.2828,
+        "within_trajectory_count": 17
+      },
+      "curated_pro_expert_unseen_test": {
+        "n": 200,
+        "y_mean": 370.3,
+        "pred_mean": 398.8,
+        "mae": 129.85,
+        "rmse": 174.07,
+        "r2": -0.1009,
+        "pearson": 0.1588,
+        "spearman": 0.1269,
+        "unique_expert_test_matches": 3
+      },
+      "baselines": {
+        "constant_mean": {
+          "n": 2044,
+          "y_mean": 418.5,
+          "pred_mean": 413.5,
+          "mae": 157.73,
+          "rmse": 199.97,
+          "r2": -0.0006,
+          "pearson": 0.0,
+          "spearman": 0.0
+        },
+        "rust_heuristic_end_potential_linear": {
+          "n": 2044,
+          "y_mean": 418.5,
+          "pred_mean": 413.3,
+          "mae": 156.74,
+          "rmse": 198.44,
+          "r2": 0.0147,
+          "pearson": 0.1267,
+          "spearman": 0.1018,
+          "within_2m_clock_spearman": 0.1243
+        },
+        "clock_level_linear": {
+          "n": 2044,
+          "y_mean": 418.5,
+          "pred_mean": 422.2,
+          "mae": 151.72,
+          "rmse": 194.03,
+          "r2": 0.058,
+          "pearson": 0.2467,
+          "spearman": 0.2282,
+          "within_2m_clock_spearman": 0.0017
+        },
+        "clock_level_plus_heuristic": {
+          "n": 2044,
+          "y_mean": 418.5,
+          "pred_mean": 422.0,
+          "mae": 150.55,
+          "rmse": 192.0,
+          "r2": 0.0776,
+          "pearson": 0.2807,
+          "spearman": 0.2583,
+          "within_2m_clock_spearman": 0.1074
+        }
+      },
+      "hero_archetype_buckets": {
+        "ancient_stack": {
+          "n": 149,
+          "y_mean": 447.0,
+          "pred_mean": 453.0,
+          "mae": 147.09,
+          "rmse": 183.36,
+          "r2": 0.1406,
+          "pearson": 0.3804,
+          "spearman": 0.3728,
+          "unique_heroes": 1,
+          "within_2m_clock_spearman": -0.0611
+        },
+        "terrain_mobility": {
+          "n": 423,
+          "y_mean": 381.1,
+          "pred_mean": 390.0,
+          "mae": 129.7,
+          "rmse": 165.65,
+          "r2": 0.0818,
+          "pearson": 0.2956,
+          "spearman": 0.3288,
+          "unique_heroes": 4,
+          "within_2m_clock_spearman": 0.1835
+        },
+        "tempo_mid": {
+          "n": 420,
+          "y_mean": 457.7,
+          "pred_mean": 437.9,
+          "mae": 156.19,
+          "rmse": 202.99,
+          "r2": 0.18,
+          "pearson": 0.4561,
+          "spearman": 0.4694,
+          "unique_heroes": 5,
+          "within_2m_clock_spearman": 0.3115
+        },
+        "other": {
+          "n": 1052,
+          "y_mean": 413.8,
+          "pred_mean": 428.6,
+          "mae": 158.54,
+          "rmse": 198.11,
+          "r2": -0.0138,
+          "pearson": 0.1679,
+          "spearman": 0.1448,
+          "unique_heroes": 7,
+          "within_2m_clock_spearman": 0.0845
+        }
+      },
+      "isolated_illusion_multi_audit": {
+        "n": 147,
+        "y_mean": 623.1,
+        "pred_mean": 424.5,
+        "mae": 235.66,
+        "rmse": 330.22,
+        "r2": -0.3065,
+        "pearson": 0.4786,
+        "spearman": 0.489,
+        "unique_matches": 3,
+        "unique_heroes": [
+          "Broodmother",
+          "Meepo",
+          "Arc Warden"
+        ],
+        "mean_remote_gold_ratio": 0.0061,
+        "single_body_mean_remote_gold_ratio": 0.0065,
+        "bias_pred_minus_true": -198.58
+      },
+      "top_heroes_unseen_test": [
+        {
+          "n": 402,
+          "y_mean": 411.3,
+          "pred_mean": 433.7,
+          "mae": 169.26,
+          "rmse": 210.11,
+          "r2": -0.0442,
+          "pearson": 0.1378,
+          "spearman": 0.087,
+          "hero_id": 16,
+          "name": "Sand King",
+          "archetype": "other",
+          "matches": 5
+        },
+        {
+          "n": 311,
+          "y_mean": 403.2,
+          "pred_mean": 448.8,
+          "mae": 173.22,
+          "rmse": 214.24,
+          "r2": -0.0707,
+          "pearson": 0.1166,
+          "spearman": 0.1231,
+          "hero_id": 7,
+          "name": "Earthshaker",
+          "archetype": "other",
+          "matches": 4
+        },
+        {
+          "n": 234,
+          "y_mean": 399.5,
+          "pred_mean": 406.6,
+          "mae": 120.52,
+          "rmse": 160.24,
+          "r2": 0.1134,
+          "pearson": 0.3422,
+          "spearman": 0.4003,
+          "hero_id": 17,
+          "name": "Storm Spirit",
+          "archetype": "terrain_mobility",
+          "matches": 3
+        },
+        {
+          "n": 149,
+          "y_mean": 447.0,
+          "pred_mean": 453.0,
+          "mae": 147.09,
+          "rmse": 183.36,
+          "r2": 0.1406,
+          "pearson": 0.3804,
+          "spearman": 0.3728,
+          "hero_id": 11,
+          "name": "Shadow Fiend",
+          "archetype": "ancient_stack",
+          "matches": 2
+        },
+        {
+          "n": 103,
+          "y_mean": 676.1,
+          "pred_mean": 477.2,
+          "mae": 224.61,
+          "rmse": 274.65,
+          "r2": -0.9088,
+          "pearson": 0.3052,
+          "spearman": 0.3102,
+          "hero_id": 23,
+          "name": "Kunkka",
+          "archetype": "tempo_mid",
+          "matches": 1
+        },
+        {
+          "n": 99,
+          "y_mean": 477.9,
+          "pred_mean": 429.4,
+          "mae": 143.26,
+          "rmse": 174.51,
+          "r2": -0.1096,
+          "pearson": 0.1313,
+          "spearman": 0.1472,
+          "hero_id": 35,
+          "name": "Sniper",
+          "archetype": "other",
+          "matches": 1
+        },
+        {
+          "n": 98,
+          "y_mean": 406.5,
+          "pred_mean": 442.8,
+          "mae": 110.73,
+          "rmse": 143.98,
+          "r2": 0.1483,
+          "pearson": 0.4506,
+          "spearman": 0.4495,
+          "hero_id": 74,
+          "name": "Invoker",
+          "archetype": "tempo_mid",
+          "matches": 1
+        },
+        {
+          "n": 82,
+          "y_mean": 361.0,
+          "pred_mean": 388.9,
+          "mae": 139.06,
+          "rmse": 180.52,
+          "r2": 0.0048,
+          "pearson": 0.1823,
+          "spearman": 0.0814,
+          "hero_id": 25,
+          "name": "Lina",
+          "archetype": "tempo_mid",
+          "matches": 1
+        },
+        {
+          "n": 81,
+          "y_mean": 387.3,
+          "pred_mean": 451.3,
+          "mae": 151.52,
+          "rmse": 198.16,
+          "r2": 0.0029,
+          "pearson": 0.3292,
+          "spearman": 0.3235,
+          "hero_id": 19,
+          "name": "Tiny",
+          "archetype": "tempo_mid",
+          "matches": 1
+        },
+        {
+          "n": 75,
+          "y_mean": 479.1,
+          "pred_mean": 415.5,
+          "mae": 118.18,
+          "rmse": 151.1,
+          "r2": 0.2314,
+          "pearson": 0.6338,
+          "spearman": 0.6367,
+          "hero_id": 49,
+          "name": "Dragon Knight",
+          "archetype": "other",
+          "matches": 1
+        },
+        {
+          "n": 67,
+          "y_mean": 357.3,
+          "pred_mean": 364.1,
+          "mae": 149.92,
+          "rmse": 176.68,
+          "r2": 0.2103,
+          "pearson": 0.5735,
+          "spearman": 0.5854,
+          "hero_id": 126,
+          "name": "Void Spirit",
+          "archetype": "terrain_mobility",
+          "matches": 1
+        },
+        {
+          "n": 65,
+          "y_mean": 394.0,
+          "pred_mean": 355.8,
+          "mae": 127.46,
+          "rmse": 165.06,
+          "r2": -0.0108,
+          "pearson": 0.2159,
+          "spearman": 0.2886,
+          "hero_id": 43,
+          "name": "Death Prophet",
+          "archetype": "other",
+          "matches": 1
+        },
+        {
+          "n": 65,
+          "y_mean": 373.4,
+          "pred_mean": 401.4,
+          "mae": 140.03,
+          "rmse": 169.18,
+          "r2": 0.0412,
+          "pearson": 0.2676,
+          "spearman": 0.2837,
+          "hero_id": 77,
+          "name": "Lycan",
+          "archetype": "other",
+          "matches": 1
+        },
+        {
+          "n": 62,
+          "y_mean": 378.1,
+          "pred_mean": 334.5,
+          "mae": 117.95,
+          "rmse": 151.18,
+          "r2": -0.37,
+          "pearson": -0.0969,
+          "spearman": -0.0779,
+          "hero_id": 13,
+          "name": "Puck",
+          "archetype": "terrain_mobility",
+          "matches": 1
+        },
+        {
+          "n": 60,
+          "y_mean": 338.7,
+          "pred_mean": 411.5,
+          "mae": 155.03,
+          "rmse": 186.64,
+          "r2": -0.0687,
+          "pearson": 0.3141,
+          "spearman": 0.2969,
+          "hero_id": 106,
+          "name": "Ember Spirit",
+          "archetype": "terrain_mobility",
+          "matches": 1
+        },
+        {
+          "n": 56,
+          "y_mean": 389.2,
+          "pred_mean": 409.1,
+          "mae": 141.72,
+          "rmse": 171.7,
+          "r2": 0.24,
+          "pearson": 0.5531,
+          "spearman": 0.4333,
+          "hero_id": 76,
+          "name": "Outworld Destroyer",
+          "archetype": "tempo_mid",
+          "matches": 1
+        },
+        {
+          "n": 35,
+          "y_mean": 327.7,
+          "pred_mean": 403.0,
+          "mae": 126.77,
+          "rmse": 161.27,
+          "r2": -0.4925,
+          "pearson": -0.101,
+          "spearman": -0.1621,
+          "hero_id": 57,
+          "name": "Omniknight",
+          "archetype": "other",
+          "matches": 1
+        }
+      ],
+      "top_features_gain_share": [
+        [
+          "hero_lh_per_min_norm",
+          0.2604
+        ],
+        [
+          "hero_level_norm",
+          0.0942
+        ],
+        [
+          "clock_norm",
+          0.0784
+        ],
+        [
+          "hero_nw_per_min_norm",
+          0.0572
+        ],
+        [
+          "hero_base_ms_norm",
+          0.0455
+        ],
+        [
+          "hero_past60_gold_norm",
+          0.0418
+        ],
+        [
+          "ally_nearby_competition",
+          0.0372
+        ],
+        [
+          "hero_level_vs_clock",
+          0.0327
+        ],
+        [
+          "hero_is_tempo_mid",
+          0.0222
+        ],
+        [
+          "hero_hp_frac",
+          0.0195
+        ],
+        [
+          "dist_nearest_ancient_norm",
+          0.0195
+        ],
+        [
+          "enemy_towers_alive_norm",
+          0.0187
+        ],
+        [
+          "ally_towers_alive_norm",
+          0.0181
+        ],
+        [
+          "wing_pos",
+          0.0165
+        ],
+        [
+          "dist_own_base_norm",
+          0.0157
+        ]
+      ]
+    }
+  }
+}

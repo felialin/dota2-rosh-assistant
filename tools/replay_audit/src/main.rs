@@ -1,13 +1,17 @@
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use source2_demo::prelude::*;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod ci_gate;
 mod core_replay_eval;
+mod farm_eval;
 mod forecast_eval;
 mod intent_eval;
 mod resource_eval;
@@ -516,6 +520,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|arg| arg == "export-features") {
         return core_replay_eval::run_export_features(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "export-zone-danger") {
+        return core_replay_eval::run_export_zone_danger(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "export-farm-experts") {
+        return farm_eval::run_export_farm_experts(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "export-farm-ltr") {
+        return farm_eval::run_export_farm_ltr(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "eval-farm-pro") {
+        return farm_eval::run_eval_farm_pro(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "sweep-farm-val") {
+        return farm_eval::run_sweep_farm_val(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "eval-core") {
         return ci_gate::run_eval_core(&args[1..]);
     }
@@ -525,10 +544,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|arg| arg == "ci-gate") {
         return ci_gate::run_ci_gate(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "compress-dir") {
+        return run_compress_dir(&args[1..]);
+    }
     let mut args = args.into_iter();
     let Some(replay_path) = args.next().map(PathBuf::from) else {
         eprintln!(
-            "用法:\n  单局解析: rosh-replay-audit <录像.dem> [输出.json]\n  批量解析 7.42a: rosh-replay-audit batch-export <dem目录> <输出目录> [min_build=7045]"
+            "用法:\n  单局解析: rosh-replay-audit <录像.dem> [输出.json|.json.gz]\n  批量解析 7.42a: rosh-replay-audit batch-export <dem目录> <输出目录> [min_build=7045]\n  目录无损压缩: rosh-replay-audit compress-dir <replay_v4目录>"
         );
         std::process::exit(2);
     };
@@ -558,6 +580,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Returns true for `.json` or `.json.gz` replay dataset files (excluding CSV/NPZ/aux files).
+pub fn is_replay_dataset_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.ends_with(".json") || name.ends_with(".json.gz")
+}
+
+/// Lists replay dataset files in `dir` sorted by name, preferring `.json.gz` if both exist.
+pub fn list_replay_dataset_files(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let mut by_stem: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for ent in fs::read_dir(dir)? {
+        let p = ent?.path();
+        if !p.is_file() || !is_replay_dataset_file(&p) {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let stem = name
+            .strip_suffix(".json.gz")
+            .or_else(|| name.strip_suffix(".json"))
+            .unwrap_or(name)
+            .to_string();
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let is_gz = name.ends_with(".json.gz");
+        by_stem
+            .entry(stem)
+            .and_modify(|cur| {
+                if is_gz {
+                    *cur = p.clone();
+                }
+            })
+            .or_insert(p);
+    }
+    Ok(by_stem.into_values().collect())
+}
+
+/// Transparently reads raw JSON bytes from either `.json` or gzip-compressed `.json.gz`.
+pub fn read_replay_bytes(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let is_gz = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+    if is_gz {
+        let f = File::open(path)?;
+        let mut dec = GzDecoder::new(BufReader::new(f));
+        let mut buf = Vec::new();
+        dec.read_to_end(&mut buf)?;
+        Ok(buf)
+    } else {
+        Ok(fs::read(path)?)
+    }
+}
+
+/// Transparently loads a `ReplayDataset` from either `.json` or `.json.gz`.
+pub fn load_replay_dataset(path: &Path) -> Result<ReplayDataset, Box<dyn std::error::Error>> {
+    let bytes = read_replay_bytes(path)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 fn write_dataset_json(
     dataset: &ReplayDataset,
     output_path: &Path,
@@ -565,11 +650,79 @@ fn write_dataset_json(
     if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
+    let is_gz = output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
     let file = File::create(output_path)?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, dataset)?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
+    if is_gz {
+        let mut enc = GzEncoder::new(BufWriter::new(file), Compression::fast());
+        serde_json::to_writer(&mut enc, dataset)?;
+        enc.write_all(b"\n")?;
+        enc.finish()?.flush()?;
+    } else {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, dataset)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+/// Losslessly compresses all plain `.json` replay datasets in `dir` to `.json.gz` and removes
+/// the uncompressed originals after verifying gzip decode integrity.
+fn run_compress_dir(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() != 1 {
+        eprintln!("用法: rosh-replay-audit compress-dir <replay_v4目录>");
+        std::process::exit(2);
+    }
+    let dir = PathBuf::from(&args[0]);
+    let mut plain_files: Vec<PathBuf> = fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.ends_with(".json"))
+        })
+        .collect();
+    plain_files.sort();
+    let mut raw_total = 0u64;
+    let mut gz_total = 0u64;
+    let mut count = 0usize;
+    for p in &plain_files {
+        let raw = fs::read(p)?;
+        raw_total += raw.len() as u64;
+        let gz_path = PathBuf::from(format!("{}.gz", p.display()));
+        let tmp_path = PathBuf::from(format!("{}.gz.part", p.display()));
+        {
+            let mut enc = GzEncoder::new(BufWriter::new(File::create(&tmp_path)?), Compression::fast());
+            enc.write_all(&raw)?;
+            enc.finish()?.flush()?;
+        }
+        // Verify round-trip byte length before removing plain JSON
+        let verify_len = {
+            let mut dec = GzDecoder::new(BufReader::new(File::open(&tmp_path)?));
+            let mut chk = Vec::with_capacity(raw.len());
+            dec.read_to_end(&mut chk)?;
+            chk.len()
+        };
+        if verify_len != raw.len() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("压缩校验失败: {}", p.display()).into());
+        }
+        fs::rename(&tmp_path, &gz_path)?;
+        gz_total += fs::metadata(&gz_path)?.len();
+        fs::remove_file(p)?;
+        count += 1;
+    }
+    println!(
+        "无损压缩完成: {} 个录像 JSON · {:.1} MB -> {:.1} MB (压缩比 {:.1}x)",
+        count,
+        raw_total as f64 / (1024.0 * 1024.0),
+        gz_total as f64 / (1024.0 * 1024.0),
+        raw_total as f64 / gz_total.max(1) as f64,
+    );
     Ok(())
 }
 
@@ -599,10 +752,18 @@ fn run_batch_export(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::erro
 
     for dem in &dems {
         let stem = dem.file_stem().and_then(|s| s.to_str()).unwrap_or("replay");
-        // Fast filename heuristic for obvious pre-2026 match IDs (< 9000000000) still verified via header
-        let out_path = out_dir.join(format!("{stem}.json"));
-        if out_path.exists() {
-            if let Ok(raw) = fs::read(&out_path) {
+        // Write compact gzip-compressed `.json.gz` by default; skip if `.json.gz` or `.json` exists
+        let out_path = out_dir.join(format!("{stem}.json.gz"));
+        let legacy_plain = out_dir.join(format!("{stem}.json"));
+        let existing = if out_path.exists() {
+            Some(&out_path)
+        } else if legacy_plain.exists() {
+            Some(&legacy_plain)
+        } else {
+            None
+        };
+        if let Some(ep) = existing {
+            if let Ok(raw) = read_replay_bytes(ep) {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
                     if val.get("schema_version").and_then(|v| v.as_u64())
                         == Some(SCHEMA_VERSION as u64)

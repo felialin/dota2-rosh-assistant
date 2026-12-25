@@ -22,7 +22,10 @@ use crate::capture;
 use crate::config::{AppConfig, TacticalHudMode};
 use crate::farm_planner::{FarmRoutePlan, FarmStepKind};
 use crate::map_data::MapOverviewBounds;
-use crate::tactical_engine::{RiskLevel, TacticalSnapshotPayload, ZoneDecisionState};
+use crate::tactical_engine::{
+    RiskLevel, TacticalSnapshotPayload, ThreatTrackKind, ZoneDecisionState,
+    ZONE_RISK_CAUTION_MIN, ZONE_RISK_CRITICAL_MIN, ZONE_RISK_DANGER_MIN,
+};
 use crate::vpk;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -470,6 +473,7 @@ struct D2dResources {
     strokes: D2dStrokeCache,
     text_formats: HashMap<(u16, bool, u8), IDWriteTextFormat>,
     gpu_icons: HashMap<u32, GpuHeroBitmaps>,
+    risk_cloud_bmp: Option<ID2D1Bitmap>,
 }
 
 impl D2dResources {
@@ -544,6 +548,7 @@ impl D2dResources {
             strokes,
             text_formats: HashMap::new(),
             gpu_icons: HashMap::new(),
+            risk_cloud_bmp: None,
         })
     }
 
@@ -615,6 +620,96 @@ impl D2dResources {
                     self.gpu_icons.insert(hid, gpu_ic);
                 }
             }
+        }
+    }
+
+    /// Uploads a quantized 32x32 overview-UV threat risk field into a reusable GPU bitmap and
+    /// renders it with hardware bilinear filtering aligned 1:1 to `#minimap_block`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_risk_field_cloud(
+        &mut self,
+        field_32: &[u8],
+        map_x0: f32,
+        map_y0: f32,
+        map_w: f32,
+        map_h: f32,
+        alpha_mul: f32,
+        pulse: f32,
+    ) {
+        if field_32.len() != 32 * 32 {
+            return;
+        }
+        let mut pargb = [0u8; 32 * 32 * 4];
+        let mut any_lit = false;
+        for (i, &q) in field_32.iter().enumerate() {
+            let v = q as f32 / 255.0;
+            if v < 0.44 {
+                continue;
+            }
+            any_lit = true;
+            let (r, g, b, a) = if v >= ZONE_RISK_DANGER_MIN {
+                let t = ((v - ZONE_RISK_DANGER_MIN) / (1.0 - ZONE_RISK_DANGER_MIN)).clamp(0.0, 1.0);
+                let a_base = (0.12 + 0.14 * t + if v >= ZONE_RISK_CRITICAL_MIN { 0.05 * pulse } else { 0.0 })
+                    * alpha_mul;
+                (239.0f32, 68.0f32, 68.0f32, a_base.clamp(0.0, 0.34))
+            } else {
+                let t = ((v - 0.44) / (ZONE_RISK_DANGER_MIN - 0.44)).clamp(0.0, 1.0);
+                let a_base = (0.04 + 0.08 * t) * alpha_mul;
+                (245.0f32, 158.0f32, 11.0f32, a_base.clamp(0.0, 0.16))
+            };
+            let off = i * 4;
+            pargb[off] = (b * a).round().clamp(0.0, 255.0) as u8;
+            pargb[off + 1] = (g * a).round().clamp(0.0, 255.0) as u8;
+            pargb[off + 2] = (r * a).round().clamp(0.0, 255.0) as u8;
+            pargb[off + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        if !any_lit {
+            return;
+        }
+        if self.risk_cloud_bmp.is_none() {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            if let Ok(bmp) = self.d2d_ctx.CreateBitmap(
+                D2D_SIZE_U {
+                    width: 32,
+                    height: 32,
+                },
+                Some(pargb.as_ptr() as *const _),
+                32 * 4,
+                &props,
+            ) {
+                self.risk_cloud_bmp = Some(bmp.into());
+            }
+        } else if let Some(bmp) = self.risk_cloud_bmp.as_ref() {
+            let _ = bmp.CopyFromMemory(None, pargb.as_ptr() as *const _, 32 * 4);
+        }
+
+        if let Some(bmp) = self.risk_cloud_bmp.as_ref() {
+            let clip_rect = d2d_rect(map_x0, map_y0, map_w, map_h);
+            let dst_rect = d2d_rect(
+                map_x0 + MapOverviewBounds::MINIMAP_BLOCK_OFFSET_U * map_w,
+                map_y0 + MapOverviewBounds::MINIMAP_BLOCK_OFFSET_V * map_h,
+                MapOverviewBounds::MINIMAP_BLOCK_INNER_SCALE * map_w,
+                MapOverviewBounds::MINIMAP_BLOCK_INNER_SCALE * map_h,
+            );
+            self.d2d_ctx
+                .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.d2d_ctx.DrawBitmap(
+                bmp,
+                Some(&dst_rect),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            self.d2d_ctx.PopAxisAlignedClip();
         }
     }
 }
@@ -976,12 +1071,18 @@ impl TacticalOverlayWindow {
             }
         });
 
+        let has_critical_danger = snap.threat_tracks.iter().any(|tr| {
+            tr.confirmed
+                && (tr.risk_level == RiskLevel::Critical || (tr.opacity > 0.02 && tr.opacity < 0.99))
+        });
         let has_active_beacon = snap.mode != TacticalHudMode::Hidden
             && (snap
                 .farm_route
                 .as_ref()
                 .is_some_and(|r| !r.steps.is_empty())
                 || matches!(snap.smoke_risk, RiskLevel::Danger | RiskLevel::Critical)
+                || snap.evacuating
+                || has_critical_danger
                 || snap
                     .enemies
                     .iter()
@@ -1612,6 +1713,9 @@ unsafe fn draw_short_horizon_farm_route(
             rgba(56, 189, 248, seg_alpha)
         } else if is_anchor {
             rgba(125, 211, 252, seg_alpha)
+        } else if step.risk_score >= ZONE_RISK_CAUTION_MIN {
+            // Edge-of-safe caution step: warm amber tint signals "farmable, stay alert"
+            rgba(245, 158, 11, seg_alpha)
         } else if step.kind == FarmStepKind::LaneWave {
             rgba(251, 191, 36, seg_alpha)
         } else if matches!(
@@ -1721,6 +1825,95 @@ unsafe fn draw_short_horizon_farm_route(
                         Some(&res.strokes.dash_gate),
                         true,
                         s,
+                    );
+                }
+            } else if !is_anchor && !step.waypoints_uv.is_empty() {
+                // Stage B3: draw real `7.42a` GridNav polyline along highground ramps and tree
+                // corridors (shadow casing pass -> rounded color pass -> single mid-arc chevron).
+                let mut poly: Vec<(f32, f32)> = Vec::with_capacity(step.waypoints_uv.len() + 2);
+                poly.push((px, py));
+                for &wp_uv in &step.waypoints_uv {
+                    let wp = uv_to_px(wp_uv);
+                    let last = *poly.last().unwrap();
+                    let d2 = (wp.0 - last.0).powi(2) + (wp.1 - last.1).powi(2);
+                    if d2 >= 9.0 {
+                        poly.push(wp);
+                    }
+                }
+                let last = *poly.last().unwrap();
+                if ((dst.0 - last.0).powi(2) + (dst.1 - last.1).powi(2)) >= 4.0 {
+                    poly.push(dst);
+                }
+
+                if poly.len() >= 3 {
+                    let casing_w = seg_w + (2.0 * s).max(1.5);
+                    if let Ok(sbr) = res.d2d_ctx.CreateSolidColorBrush(&seg_shadow, None) {
+                        for seg in poly.windows(2) {
+                            res.d2d_ctx.DrawLine(
+                                pt(seg[0].0, seg[0].1),
+                                pt(seg[1].0, seg[1].1),
+                                &sbr,
+                                casing_w,
+                                Some(&res.strokes.solid_round),
+                            );
+                        }
+                    }
+                    if let Ok(br) = res.d2d_ctx.CreateSolidColorBrush(&seg_col, None) {
+                        let mut total_len = 0.0f32;
+                        for seg in poly.windows(2) {
+                            res.d2d_ctx.DrawLine(
+                                pt(seg[0].0, seg[0].1),
+                                pt(seg[1].0, seg[1].1),
+                                &br,
+                                seg_w,
+                                Some(&res.strokes.solid_round),
+                            );
+                            total_len +=
+                                ((seg[1].0 - seg[0].0).powi(2) + (seg[1].1 - seg[0].1).powi(2))
+                                    .sqrt();
+                        }
+                        if total_len >= 18.0 * s {
+                            let target_arc = total_len * 0.56;
+                            let mut acc = 0.0f32;
+                            for seg in poly.windows(2) {
+                                let dx = seg[1].0 - seg[0].0;
+                                let dy = seg[1].1 - seg[0].1;
+                                let slen = (dx * dx + dy * dy).sqrt();
+                                if slen >= 1e-3 && acc + slen >= target_arc {
+                                    let frac = ((target_arc - acc) / slen).clamp(0.0, 1.0);
+                                    let ux = dx / slen;
+                                    let uy = dy / slen;
+                                    let mx = seg[0].0 + dx * frac;
+                                    let my = seg[0].1 + dy * frac;
+                                    let ah = (5.2 * s).clamp(4.0, 9.0);
+                                    let aw = (3.4 * s).clamp(2.8, 6.2);
+                                    let bx = mx - ux * ah;
+                                    let by = my - uy * ah;
+                                    let px_v = -uy * aw;
+                                    let py_v = ux * aw;
+                                    res.d2d_ctx.DrawLine(
+                                        pt(bx + px_v, by + py_v),
+                                        pt(mx, my),
+                                        &br,
+                                        seg_w,
+                                        Some(&res.strokes.solid_round),
+                                    );
+                                    res.d2d_ctx.DrawLine(
+                                        pt(bx - px_v, by - py_v),
+                                        pt(mx, my),
+                                        &br,
+                                        seg_w,
+                                        Some(&res.strokes.solid_round),
+                                    );
+                                    break;
+                                }
+                                acc += slen;
+                            }
+                        }
+                    }
+                } else {
+                    draw_route_segment(
+                        res, px, py, dst.0, dst.1, seg_col, seg_shadow, seg_w, None, true, s,
                     );
                 }
             } else {
@@ -2237,14 +2430,14 @@ unsafe fn draw_overlay_d2d(
         let summary_w = (right_x - cur_x - 3.0 * s).max(20.0);
         let summary_str = if has_smoke_alert {
             snap.global_alerts[0].detail.as_str()
+        } else if !snap.summary_line.is_empty() {
+            snap.summary_line.as_str()
         } else if let Some(route) = snap
             .farm_route
             .as_ref()
             .filter(|r| !r.summary_short.is_empty())
         {
             route.summary_short.as_str()
-        } else if !snap.summary_line.is_empty() {
-            snap.summary_line.as_str()
         } else {
             "7.42a 局内态势监控中"
         };
@@ -2485,6 +2678,20 @@ unsafe fn draw_overlay_d2d(
 
     match snap.mode {
         TacticalHudMode::Farm => {
+            // 3a. Terrain-carved continuous 32x32 GPU risk cloud (drawn first underneath routes)
+            let has_risk_cloud = snap.risk_field_32.len() == 32 * 32;
+            if has_risk_cloud {
+                res.draw_risk_field_cloud(
+                    &snap.risk_field_32,
+                    map_x0,
+                    map_y0,
+                    map_w,
+                    map_h,
+                    alpha_mul,
+                    pulse,
+                );
+            }
+
             draw_simulated_enemy_waves(
                 res,
                 &snap.simulated_enemy_waves,
@@ -2520,7 +2727,7 @@ unsafe fn draw_overlay_d2d(
                         MapOverviewBounds::overview_uv_to_block_uv(z.center_uv[0], z.center_uv[1]);
                     let cx = map_x0 + bu.clamp(0.04, 0.96) * map_w;
                     let cy = map_y0 + bv.clamp(0.04, 0.96) * map_h;
-                    let r = (z.radius_uv * map_w * 0.74).clamp(11.0 * s, 22.0 * s);
+                    let r = (z.radius_uv * map_w * 0.74).clamp(9.5 * s, 19.0 * s);
                     draw_radial_glow(
                         &res.d2d_ctx,
                         cx,
@@ -2554,32 +2761,175 @@ unsafe fn draw_overlay_d2d(
                 }
             }
 
-            // Calibrated High-Confidence Danger Zones ONLY (soft GPU radial wash + thin dashed ring)
-            for zid in snap.top_danger_zones.iter().take(2) {
-                let Some(z) = zones_by_id.get(zid) else {
-                    continue;
-                };
-                if z.danger_score < 0.42 {
+            // Egocentric Evacuation Mode: when local player is in high immediate danger or under
+            // Critical smoke alert, surface reachable safe pockets + a pulsing self-retreat cue
+            // (stays 100% quiet during safe farming so it never clutters the active route!).
+            if snap.evacuating || snap.smoke_risk == RiskLevel::Critical {
+                let first_evac_zone = snap.evacuation_safe_zones.first().copied();
+                let route_already_enters_evac = snap
+                    .farm_route
+                    .as_ref()
+                    .and_then(|r| r.steps.first())
+                    .is_some_and(|st| Some(st.zone_id) == first_evac_zone);
+                for (ei, zid) in snap.evacuation_safe_zones.iter().take(2).enumerate() {
+                    let Some(z) = zones_by_id.get(zid) else {
+                        continue;
+                    };
+                    let [bu, bv] =
+                        MapOverviewBounds::overview_uv_to_block_uv(z.center_uv[0], z.center_uv[1]);
+                    let cx = map_x0 + bu.clamp(0.04, 0.96) * map_w;
+                    let cy = map_y0 + bv.clamp(0.04, 0.96) * map_h;
+                    let r = (z.radius_uv * map_w * if ei == 0 { 0.72 } else { 0.62 })
+                        .clamp(9.0 * s, 18.0 * s);
+                    let glow_a = if ei == 0 {
+                        (0.16 + 0.06 * pulse) * alpha_mul
+                    } else {
+                        0.10 * alpha_mul
+                    };
+                    draw_radial_glow(
+                        &res.d2d_ctx,
+                        cx,
+                        cy,
+                        r,
+                        rgba(16, 185, 129, glow_a),
+                        rgba(16, 185, 129, glow_a * 0.35),
+                    );
+                    draw_ring(
+                        &res.d2d_ctx,
+                        cx,
+                        cy,
+                        r,
+                        rgba(0, 0, 0, 0.0),
+                        rgba(52, 211, 153, (if ei == 0 { 0.88 } else { 0.62 }) * alpha_mul),
+                        if ei == 0 { ring_stroke } else { ring_stroke * 0.8 },
+                        None,
+                    );
+                    if ei == 0 {
+                        if let Some(suv) = snap.self_uv {
+                            if !route_already_enters_evac {
+                                let [sbu, sbv] =
+                                    MapOverviewBounds::overview_uv_to_block_uv(suv[0], suv[1]);
+                                let sx = map_x0 + sbu.clamp(0.03, 0.97) * map_w;
+                                let sy = map_y0 + sbv.clamp(0.03, 0.97) * map_h;
+                                draw_route_segment(
+                                    res,
+                                    sx,
+                                    sy,
+                                    cx,
+                                    cy,
+                                    rgba(52, 211, 153, 0.82 * alpha_mul),
+                                    rgba(6, 10, 18, 0.72 * alpha_mul),
+                                    (1.8 * s).max(1.4),
+                                    Some(&res.strokes.dash_next_min),
+                                    true,
+                                    s,
+                                );
+                            }
+                        }
+                        let lbl_h = label_size * 1.35;
+                        let lbl_w = 50.0 * s;
+                        let lbl_x = (cx - lbl_w * 0.5)
+                            .clamp(map_x0 + 1.0, (map_x0 + map_w - lbl_w - 1.0).max(map_x0));
+                        let lbl_y = (cy - r - lbl_h).max(map_y0 + 1.0);
+                        draw_outlined_map_label(
+                            res,
+                            "安全撤",
+                            label_size * 0.92,
+                            rgba(110, 231, 183, 0.96 * alpha_mul),
+                            outline_col,
+                            1.35 * s,
+                            d2d_rect(lbl_x, lbl_y, lbl_w, lbl_h),
+                            1,
+                        );
+                    }
+                }
+                if snap.evacuating {
+                    if let Some(suv) = snap.self_uv {
+                        let [sbu, sbv] =
+                            MapOverviewBounds::overview_uv_to_block_uv(suv[0], suv[1]);
+                        let sx = map_x0 + sbu.clamp(0.04, 0.96) * map_w;
+                        let sy = map_y0 + sbv.clamp(0.04, 0.96) * map_h;
+                        let sr = (9.0 + 3.0 * pulse) * s;
+                        draw_ring(
+                            &res.d2d_ctx,
+                            sx,
+                            sy,
+                            sr,
+                            rgba(239, 68, 68, (0.14 + 0.08 * pulse) * alpha_mul),
+                            rgba(248, 113, 113, (0.78 + 0.20 * pulse) * alpha_mul),
+                            (1.8 * s).max(1.5),
+                            None,
+                        );
+                        let lbl_h = label_size * 1.30;
+                        draw_outlined_map_label(
+                            res,
+                            "撤",
+                            label_size * 0.92,
+                            rgba(254, 202, 202, 0.98 * alpha_mul),
+                            outline_col,
+                            1.4 * s,
+                            d2d_rect(
+                                (sx - 14.0 * s).max(map_x0),
+                                (sy - sr - lbl_h).max(map_y0 + 1.0),
+                                28.0 * s,
+                                lbl_h,
+                            ),
+                            1,
+                        );
+                    }
+                }
+            }
+
+            // Decoupled Persistent Fog/Smoke Threat Rings (`ThreatTrack` + One-Euro Filter):
+            // - Visible enemies drive ONLY the continuous risk cloud (`draw_risk_field_cloud`).
+            // - Dashed warning rings render ONLY confirmed persistent fog/smoke `ThreatTrack`s
+            //   with independent fade-in (>= 1.2s) and smooth fade-out TTL opacity.
+            // - Never fall back to discrete `top_danger_zones` when `threat_tracks` is empty
+            //   (which occurs intentionally during the < 1.2s confirmation warmup!).
+            for tr in snap.threat_tracks.iter().take(3) {
+                if !tr.confirmed || tr.opacity <= 0.02 {
                     continue;
                 }
-                let [bu, bv] =
-                    MapOverviewBounds::overview_uv_to_block_uv(z.center_uv[0], z.center_uv[1]);
+                let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(tr.uv[0], tr.uv[1]);
                 let cx = map_x0 + bu.clamp(0.04, 0.96) * map_w;
                 let cy = map_y0 + bv.clamp(0.04, 0.96) * map_h;
-                let r = (z.radius_uv * map_w * 0.80).clamp(12.0 * s, 24.0 * s);
-                let is_crit = z.danger_score >= 0.72 || snap.smoke_risk == RiskLevel::Critical;
-                let wash_a = if is_crit {
-                    (0.20 + 0.08 * pulse) * alpha_mul
+                let is_smoke_fog = tr.kind == ThreatTrackKind::SmokeFog;
+                let is_danger = matches!(tr.risk_level, RiskLevel::Danger | RiskLevel::Critical)
+                    || (is_smoke_fog && snap.smoke_risk == RiskLevel::Critical);
+                let is_crit = tr.risk_level == RiskLevel::Critical
+                    || (snap.smoke_risk == RiskLevel::Critical && is_smoke_fog);
+                let track_alpha = alpha_mul * tr.opacity.clamp(0.0, 1.0);
+                let r = (tr.radius_uv * map_w * if is_danger { 0.78 } else { 0.70 })
+                    .clamp(9.5 * s, 20.0 * s);
+                let (wash_rgb, ring_rgb, lbl_rgb, wash_a, ring_a) = if is_danger {
+                    let wa = if is_crit {
+                        (0.20 + 0.08 * pulse) * track_alpha
+                    } else {
+                        0.15 * track_alpha
+                    };
+                    let ra = if is_crit {
+                        (0.76 + 0.20 * pulse) * track_alpha
+                    } else {
+                        0.84 * track_alpha
+                    };
+                    ((239, 68, 68), (248, 113, 113), (252, 165, 165), wa, ra)
                 } else {
-                    0.15 * alpha_mul
+                    (
+                        (245, 158, 11),
+                        (251, 191, 36),
+                        (253, 230, 138),
+                        0.11 * track_alpha,
+                        0.76 * track_alpha,
+                    )
                 };
+                let glow_scale = if has_risk_cloud { 0.55 } else { 1.0 };
                 draw_radial_glow(
                     &res.d2d_ctx,
                     cx,
                     cy,
                     r * 1.08,
-                    rgba(239, 68, 68, wash_a),
-                    rgba(239, 68, 68, wash_a * 0.40),
+                    rgba(wash_rgb.0, wash_rgb.1, wash_rgb.2, wash_a * glow_scale),
+                    rgba(wash_rgb.0, wash_rgb.1, wash_rgb.2, wash_a * 0.40 * glow_scale),
                 );
                 draw_ring(
                     &res.d2d_ctx,
@@ -2587,34 +2937,130 @@ unsafe fn draw_overlay_d2d(
                     cy,
                     r,
                     rgba(0, 0, 0, 0.0),
-                    rgba(
-                        248,
-                        113,
-                        113,
-                        if is_crit {
-                            (0.76 + 0.20 * pulse) * alpha_mul
-                        } else {
-                            0.84 * alpha_mul
-                        },
-                    ),
+                    rgba(ring_rgb.0, ring_rgb.1, ring_rgb.2, ring_a),
                     ring_stroke,
                     Some(&res.strokes.dash_danger),
                 );
+                let tag = if !tr.label.is_empty() {
+                    tr.label.as_str()
+                } else if is_danger {
+                    "疑抓"
+                } else {
+                    "疑敌"
+                };
                 let lbl_h = label_size * 1.35;
+                let lbl_w = ((tag.chars().count() as f32) * 9.5 * s + 10.0 * s)
+                    .clamp(32.0 * s, 68.0 * s);
+                let lbl_x = (cx - lbl_w * 0.5)
+                    .clamp(map_x0 + 1.0, (map_x0 + map_w - lbl_w - 1.0).max(map_x0));
                 let lbl_y = (cy - r - lbl_h).max(map_y0 + 1.0);
+                let track_outline = rgba(6, 10, 18, 0.92 * track_alpha);
                 draw_outlined_map_label(
                     res,
-                    "危",
-                    label_size,
-                    rgba(252, 165, 165, 0.96 * alpha_mul),
-                    outline_col,
+                    tag,
+                    label_size * 0.94,
+                    rgba(lbl_rgb.0, lbl_rgb.1, lbl_rgb.2, 0.96 * track_alpha),
+                    track_outline,
                     1.4 * s,
-                    d2d_rect((cx - 18.0 * s).max(map_x0), lbl_y, 36.0 * s, lbl_h),
+                    d2d_rect(lbl_x, lbl_y, lbl_w, lbl_h),
                     1,
                 );
             }
         }
         TacticalHudMode::Hunt => {
+            // Render enemy counter-gank / backup warning zones first so Hunt reticles stay on top
+            let target_px: Vec<(f32, f32)> = snap
+                .hunt_targets
+                .iter()
+                .take(2)
+                .map(|t| {
+                    let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(
+                        t.primary_uv[0],
+                        t.primary_uv[1],
+                    );
+                    (
+                        map_x0 + bu.clamp(0.05, 0.95) * map_w,
+                        map_y0 + bv.clamp(0.05, 0.95) * map_h,
+                    )
+                })
+                .collect();
+
+            for cg in snap.hunt_counter_gank_zones.iter().take(2) {
+                let [bu, bv] =
+                    MapOverviewBounds::overview_uv_to_block_uv(cg.anchor_uv[0], cg.anchor_uv[1]);
+                let cx = map_x0 + bu.clamp(0.05, 0.95) * map_w;
+                let cy = map_y0 + bv.clamp(0.05, 0.95) * map_h;
+                let is_high = matches!(cg.risk_level, RiskLevel::Danger | RiskLevel::Critical);
+                let (cr, cg_c, cb) = if is_high {
+                    (244, 63, 94)
+                } else {
+                    (249, 115, 22)
+                };
+                let r = (if is_high { 14.0 } else { 12.0 }) * s;
+                // Subtle dashed warning connector toward nearest Hunt target when spatially distinct
+                if let Some(&(tx, ty)) = target_px.iter().min_by(|a, b| {
+                    let da = (a.0 - cx).powi(2) + (a.1 - cy).powi(2);
+                    let db = (b.0 - cx).powi(2) + (b.1 - cy).powi(2);
+                    da.total_cmp(&db)
+                }) {
+                    let d = ((tx - cx).powi(2) + (ty - cy).powi(2)).sqrt();
+                    if d >= 22.0 * s {
+                        draw_route_segment(
+                            res,
+                            cx,
+                            cy,
+                            tx,
+                            ty,
+                            rgba(cr, cg_c, cb, 0.56 * alpha_mul),
+                            rgba(6, 10, 18, 0.60 * alpha_mul),
+                            (1.25 * s).max(1.0),
+                            Some(&res.strokes.dash_danger),
+                            true,
+                            s,
+                        );
+                    }
+                }
+                draw_radial_glow(
+                    &res.d2d_ctx,
+                    cx,
+                    cy,
+                    r * 1.05,
+                    rgba(cr, cg_c, cb, (if is_high { 0.16 } else { 0.11 }) * alpha_mul),
+                    rgba(cr, cg_c, cb, 0.04 * alpha_mul),
+                );
+                draw_ring(
+                    &res.d2d_ctx,
+                    cx,
+                    cy,
+                    r,
+                    rgba(0, 0, 0, 0.0),
+                    rgba(cr, cg_c, cb, (if is_high { 0.86 } else { 0.72 }) * alpha_mul),
+                    (1.5 * s).max(1.2),
+                    Some(&res.strokes.dash_danger),
+                );
+                let lbl = if !cg.label_short.is_empty() {
+                    cg.label_short.as_str()
+                } else {
+                    "反蹲"
+                };
+                let lbl_h = label_size * 1.30;
+                let lbl_w =
+                    ((lbl.chars().count() as f32) * 9.0 * s + 8.0 * s).clamp(32.0 * s, 66.0 * s);
+                let lbl_x =
+                    (cx - lbl_w * 0.5).clamp(map_x0 + 1.0, (map_x0 + map_w - lbl_w - 1.0).max(map_x0));
+                let lbl_y = (cy + r + 1.5 * s).min(map_y0 + map_h - lbl_h - 1.0);
+                draw_outlined_map_label(
+                    res,
+                    lbl,
+                    label_size * 0.88,
+                    rgba(254, 205, 211, 0.94 * alpha_mul),
+                    outline_col,
+                    1.3 * s,
+                    d2d_rect(lbl_x, lbl_y, lbl_w, lbl_h),
+                    1,
+                );
+            }
+
             for target in snap.hunt_targets.iter().take(2) {
                 let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(
                     target.primary_uv[0],
@@ -2990,7 +3436,7 @@ mod tests {
     use super::*;
     use crate::config::{Side, TARGET_DOTA_PATCH};
     use crate::map_data::TacticalZoneId;
-    use crate::tactical_engine::{EnemyCardSummary, EnemyItemBadge};
+    use crate::tactical_engine::{EnemyCardSummary, EnemyItemBadge, ThreatTrack, ZoneThreatSource};
 
     fn test_layout() -> OverlayLayout {
         OverlayLayout {
@@ -3036,6 +3482,11 @@ mod tests {
                     has_ally_tower: true,
                     has_ally_vision: true,
                     reason_short: "安全".to_string(),
+                    threat_source: ZoneThreatSource::None,
+                    anchor_uv: None,
+                    map_tag_short: String::new(),
+                    barrier_vision: 0.0,
+                    ally_backup_count: 0,
                 },
                 ZoneDecisionState {
                     zone_id: TacticalZoneId::DireTriangle,
@@ -3051,6 +3502,11 @@ mod tests {
                     has_ally_tower: false,
                     has_ally_vision: false,
                     reason_short: "高危".to_string(),
+                    threat_source: ZoneThreatSource::FogAmbush,
+                    anchor_uv: None,
+                    map_tag_short: "疑抓".to_string(),
+                    barrier_vision: 0.0,
+                    ally_backup_count: 0,
                 },
             ],
             top_safe_farm: vec![TacticalZoneId::RadiantMainJungle],
@@ -3081,6 +3537,26 @@ mod tests {
             summary_line: "安全发育: 天辉下野 · 警惕: 夜魇三角".to_string(),
             farm_route: None,
             simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Safe,
+            self_danger_score: 0.0,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            threat_tracks: vec![ThreatTrack {
+                track_id: 1,
+                uv: [0.68, 0.34],
+                radius_uv: 0.11,
+                score: 0.82,
+                risk_level: RiskLevel::Critical,
+                kind: ThreatTrackKind::FogAmbush,
+                zone_id: TacticalZoneId::DireTriangle,
+                label: "疑抓".to_string(),
+                opacity: 1.0,
+                confirmed: true,
+                age_secs: 3.0,
+                missing_ttl_secs: 2.4,
+            }],
+            hunt_counter_gank_zones: Vec::new(),
         };
 
         let mut icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
@@ -3148,6 +3624,7 @@ mod tests {
                     twin_gate_uvs: None,
                     via_tp: false,
                     tp_tower_uv: None,
+                    waypoints_uv: Vec::new(),
                     expected_gold: 215.0,
                     expected_xp: 297.0,
                     risk_score: 0.14,
@@ -3168,6 +3645,7 @@ mod tests {
                     twin_gate_uvs: None,
                     via_tp: false,
                     tp_tower_uv: None,
+                    waypoints_uv: Vec::new(),
                     expected_gold: 112.0,
                     expected_xp: 175.0,
                     risk_score: 0.12,
@@ -3188,6 +3666,7 @@ mod tests {
                     twin_gate_uvs: None,
                     via_tp: false,
                     tp_tower_uv: None,
+                    waypoints_uv: Vec::new(),
                     expected_gold: 220.0,
                     expected_xp: 310.0,
                     risk_score: 0.10,
@@ -3222,6 +3701,11 @@ mod tests {
                 has_ally_tower: false,
                 has_ally_vision: false,
                 reason_short: "高危".to_string(),
+                threat_source: ZoneThreatSource::FogAmbush,
+                anchor_uv: None,
+                map_tag_short: "疑抓".to_string(),
+                barrier_vision: 0.0,
+                ally_backup_count: 0,
             }],
             top_safe_farm: vec![TacticalZoneId::RadiantMainJungle],
             top_danger_zones: vec![TacticalZoneId::DireTriangle],
@@ -3230,6 +3714,13 @@ mod tests {
             summary_line: route.summary_short.clone(),
             farm_route: Some(route),
             simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Safe,
+            self_danger_score: 0.0,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            threat_tracks: Vec::new(),
+            hunt_counter_gank_zones: Vec::new(),
         };
 
         let icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
@@ -3259,6 +3750,107 @@ mod tests {
         assert!(
             map_drawn > 1200,
             "expected Step 1 glow beacon, Step 2, anchor diamond, and danger wash drawn, got {map_drawn} px"
+        );
+    }
+
+    #[test]
+    fn b3_farm_route_polyline_renders_bent_waypoints_without_straight_line_shortcut() {
+        let layout = test_layout();
+        // Self at (0.28, 0.72), Step 1 at (0.64, 0.72), bent north via ramp corner (0.46, 0.44).
+        let route = FarmRoutePlan {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            minute_bucket: 15,
+            secs_left_in_minute: 35,
+            planned_at_clock: 925,
+            total_expected_gold: 115,
+            total_expected_xp: 175,
+            steps: vec![crate::farm_planner::FarmRouteStep {
+                step_index: 1,
+                kind: FarmStepKind::NeutralCamp,
+                node_key: "camp:5".to_string(),
+                label_zh: "内野大野".to_string(),
+                world_pos: [1200.0, -3500.0],
+                uv: [0.64, 0.72],
+                zone_id: TacticalZoneId::RadiantMainJungle,
+                eta_secs: 4.5,
+                clear_secs: 4.5,
+                is_next_minute: false,
+                via_twin_gate: false,
+                twin_gate_uvs: None,
+                via_tp: false,
+                tp_tower_uv: None,
+                waypoints_uv: vec![[0.46, 0.44]],
+                expected_gold: 115.0,
+                expected_xp: 175.0,
+                risk_score: 0.12,
+                stack_second: None,
+            }],
+            summary_short: "剩35s +115g · 内野大野".to_string(),
+            replan_reason: "初始化路线".to_string(),
+            role_style: crate::hero_farm_profile::FarmRoleStyle::SafeCarry,
+        };
+        let snap = TacticalSnapshotPayload {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            clock_time: 925,
+            daytime: true,
+            mode: TacticalHudMode::Farm,
+            click_through: true,
+            ally_side: Side::Radiant,
+            self_uv: Some([0.28, 0.72]),
+            smoke_risk: RiskLevel::Safe,
+            global_alerts: Vec::new(),
+            zones: Vec::new(),
+            top_safe_farm: Vec::new(),
+            top_danger_zones: Vec::new(),
+            hunt_targets: Vec::new(),
+            enemies: Vec::new(),
+            summary_line: route.summary_short.clone(),
+            farm_route: Some(route),
+            simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Safe,
+            self_danger_score: 0.0,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            threat_tracks: Vec::new(),
+            hunt_counter_gank_zones: Vec::new(),
+        };
+        let icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
+        let mut buf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
+        let _ = render_into_pargb_buffer_d2d(&mut buf, layout, &snap, 0.85, None, &icons);
+
+        let sample_box_max_alpha = |ov_u: f32, ov_v: f32, r_px: i32| -> u8 {
+            let [bu, bv] = MapOverviewBounds::overview_uv_to_block_uv(ov_u, ov_v);
+            let cx = (bu.clamp(0.03, 0.97) * layout.map_w as f32).round() as i32;
+            let cy = (layout.strip_h as f32 + bv.clamp(0.03, 0.97) * layout.map_h as f32).round()
+                as i32;
+            let mut max_a = 0u8;
+            for dy in -r_px..=r_px {
+                for dx in -r_px..=r_px {
+                    let x = cx + dx;
+                    let y = cy + dy;
+                    if x >= 0
+                        && y >= layout.strip_h as i32
+                        && (x as u32) < layout.win_w
+                        && (y as u32) < layout.win_h
+                    {
+                        let a = buf[((y as u32 * layout.win_w + x as u32) * 4 + 3) as usize];
+                        max_a = max_a.max(a);
+                    }
+                }
+            }
+            max_a
+        };
+
+        let corner_alpha = sample_box_max_alpha(0.46, 0.44, 4);
+        let wall_shortcut_alpha = sample_box_max_alpha(0.46, 0.72, 3);
+        assert!(
+            corner_alpha >= 120,
+            "B3 polyline must paint the bent GridNav corner waypoint (alpha={corner_alpha})"
+        );
+        assert_eq!(
+            wall_shortcut_alpha, 0,
+            "B3 polyline must NOT cut straight through the wall midpoint between self and Step 1"
         );
     }
 
@@ -3343,6 +3935,13 @@ mod tests {
             summary_line: "测试虚化头像".to_string(),
             farm_route: None,
             simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Safe,
+            self_danger_score: 0.0,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            threat_tracks: Vec::new(),
+            hunt_counter_gank_zones: Vec::new(),
         };
 
         let mut icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
@@ -3444,6 +4043,13 @@ mod tests {
             summary_line: "瞬间露头虚影测试".to_string(),
             farm_route: None,
             simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Safe,
+            self_danger_score: 0.0,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            threat_tracks: Vec::new(),
+            hunt_counter_gank_zones: Vec::new(),
         };
 
         let mut icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
@@ -3509,6 +4115,11 @@ mod tests {
                 has_ally_tower: false,
                 has_ally_vision: false,
                 reason_short: "安全".to_string(),
+                threat_source: ZoneThreatSource::None,
+                anchor_uv: None,
+                map_tag_short: String::new(),
+                barrier_vision: 0.0,
+                ally_backup_count: 0,
             }],
             top_safe_farm: Vec::new(),
             top_danger_zones: vec![TacticalZoneId::MidRiver],
@@ -3517,6 +4128,13 @@ mod tests {
             summary_line: "安全发育".to_string(),
             farm_route: None,
             simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Safe,
+            self_danger_score: 0.0,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            threat_tracks: Vec::new(),
+            hunt_counter_gank_zones: Vec::new(),
         };
 
         let icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
@@ -3567,6 +4185,7 @@ mod tests {
                     twin_gate_uvs: None,
                     via_tp: false,
                     tp_tower_uv: None,
+                    waypoints_uv: Vec::new(),
                     expected_gold: 215.0,
                     expected_xp: 297.0,
                     risk_score: 0.14,
@@ -3587,6 +4206,7 @@ mod tests {
                     twin_gate_uvs: None,
                     via_tp: false,
                     tp_tower_uv: None,
+                    waypoints_uv: Vec::new(),
                     expected_gold: 112.0,
                     expected_xp: 175.0,
                     risk_score: 0.12,
@@ -3607,6 +4227,7 @@ mod tests {
                     twin_gate_uvs: None,
                     via_tp: false,
                     tp_tower_uv: None,
+                    waypoints_uv: Vec::new(),
                     expected_gold: 220.0,
                     expected_xp: 310.0,
                     risk_score: 0.10,
@@ -3641,6 +4262,11 @@ mod tests {
                 has_ally_tower: false,
                 has_ally_vision: false,
                 reason_short: "高危".to_string(),
+                threat_source: ZoneThreatSource::FogAmbush,
+                anchor_uv: None,
+                map_tag_short: "疑抓".to_string(),
+                barrier_vision: 0.0,
+                ally_backup_count: 0,
             }],
             top_safe_farm: vec![TacticalZoneId::RadiantMainJungle],
             top_danger_zones: vec![TacticalZoneId::DireTriangle],
@@ -3666,6 +4292,13 @@ mod tests {
             summary_line: route.summary_short.clone(),
             farm_route: Some(route),
             simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Safe,
+            self_danger_score: 0.0,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            threat_tracks: Vec::new(),
+            hunt_counter_gank_zones: Vec::new(),
         };
 
         let mut icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
@@ -3767,6 +4400,13 @@ mod tests {
             summary_line: "穿透验证".to_string(),
             farm_route: None,
             simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Safe,
+            self_danger_score: 0.0,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            threat_tracks: Vec::new(),
+            hunt_counter_gank_zones: Vec::new(),
         };
 
         let query_xproc = |sx: i32, sy: i32| -> usize {
@@ -3840,6 +4480,271 @@ mod tests {
         );
         println!(
             "PASS: locked(map_ok, strip_pass_through) + unlocked(map_100%_pass_through, strip_btn_clickable)"
+        );
+    }
+
+    #[test]
+    fn render_p2_risk_cloud_evacuation_and_hunt_counter_gank_keep_transparency_clean() {
+        let layout = test_layout();
+        let mut field = vec![0u8; 32 * 32];
+        // Paint a localized high-risk blob centered around (22, 10) in overview space
+        for gy in 7..=13 {
+            for gx in 19..=25 {
+                let d2 = ((gx as f32 - 22.0).powi(2) + (gy as f32 - 10.0).powi(2)).sqrt();
+                let v = (0.85 * (-d2 * d2 / 8.0).exp()).clamp(0.0, 1.0);
+                field[gy * 32 + gx] = (v * 255.0).round() as u8;
+            }
+        }
+        let farm_snap = TacticalSnapshotPayload {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            clock_time: 1020,
+            daytime: true,
+            mode: TacticalHudMode::Farm,
+            click_through: true,
+            ally_side: Side::Radiant,
+            self_uv: Some([0.48, 0.52]),
+            smoke_risk: RiskLevel::Critical,
+            global_alerts: Vec::new(),
+            zones: vec![
+                ZoneDecisionState {
+                    zone_id: TacticalZoneId::RadiantTriangle,
+                    zh_name: "天辉三角区".to_string(),
+                    center_uv: [0.28, 0.56],
+                    radius_uv: 0.10,
+                    danger_score: 0.14,
+                    farm_yield_score: 0.85,
+                    farm_rec_score: 0.78,
+                    risk_level: RiskLevel::Safe,
+                    expected_enemies: 0.05,
+                    top_threat_hero: None,
+                    has_ally_tower: true,
+                    has_ally_vision: false,
+                    reason_short: "入口有眼".to_string(),
+                    threat_source: ZoneThreatSource::None,
+                    anchor_uv: None,
+                    map_tag_short: String::new(),
+                    barrier_vision: 0.80,
+                    ally_backup_count: 1,
+                },
+                ZoneDecisionState {
+                    zone_id: TacticalZoneId::DireTriangle,
+                    zh_name: "夜魇三角区".to_string(),
+                    center_uv: [0.68, 0.34],
+                    radius_uv: 0.11,
+                    danger_score: 0.78,
+                    farm_yield_score: 0.70,
+                    farm_rec_score: 0.0,
+                    risk_level: RiskLevel::Critical,
+                    expected_enemies: 2.1,
+                    top_threat_hero: Some(2),
+                    has_ally_tower: false,
+                    has_ally_vision: false,
+                    reason_short: "斧王疑抓12s".to_string(),
+                    threat_source: ZoneThreatSource::SmokeFog,
+                    anchor_uv: Some([0.70, 0.31]),
+                    map_tag_short: "雾危".to_string(),
+                    barrier_vision: 0.0,
+                    ally_backup_count: 0,
+                },
+            ],
+            top_safe_farm: vec![TacticalZoneId::RadiantTriangle],
+            top_danger_zones: vec![TacticalZoneId::DireTriangle],
+            hunt_targets: Vec::new(),
+            enemies: Vec::new(),
+            summary_line: "⚠撤退→天辉三角区 · 危:夜魇三角区(雾危)".to_string(),
+            farm_route: None,
+            simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Danger,
+            self_danger_score: 0.66,
+            evacuating: true,
+            evacuation_safe_zones: vec![TacticalZoneId::RadiantTriangle],
+            risk_field_32: field,
+            threat_tracks: vec![ThreatTrack {
+                track_id: 1,
+                uv: [0.70, 0.31],
+                radius_uv: 0.11,
+                score: 0.78,
+                risk_level: RiskLevel::Critical,
+                kind: ThreatTrackKind::SmokeFog,
+                zone_id: TacticalZoneId::DireTriangle,
+                label: "雾危".to_string(),
+                opacity: 0.95,
+                confirmed: true,
+                age_secs: 2.8,
+                missing_ttl_secs: 2.4,
+            }],
+            hunt_counter_gank_zones: Vec::new(),
+        };
+
+        let icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
+        let mut buf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
+        let _ = render_into_pargb_buffer_d2d(&mut buf, layout, &farm_snap, 0.80, None, &icons);
+
+        let mut map_total = 0usize;
+        let mut map_transparent = 0usize;
+        let mut map_drawn = 0usize;
+        for y in layout.strip_h..layout.win_h {
+            for x in 0..layout.win_w {
+                let a = buf[((y * layout.win_w + x) * 4 + 3) as usize];
+                map_total += 1;
+                if a == 0 {
+                    map_transparent += 1;
+                } else {
+                    map_drawn += 1;
+                }
+            }
+        }
+        let trans_ratio = map_transparent as f32 / map_total as f32;
+        assert!(
+            trans_ratio > 0.78,
+            "P2 risk cloud + evacuation must keep minimap mostly transparent, got {:.2}%",
+            trans_ratio * 100.0
+        );
+        assert!(
+            map_drawn > 1500,
+            "expected GPU risk cloud, danger ring, evacuation pocket, and self retreat cue, got {map_drawn} px"
+        );
+
+        // Hunt mode counter-gank overlay rendering verification
+        let hunt_snap = TacticalSnapshotPayload {
+            mode: TacticalHudMode::Hunt,
+            smoke_risk: RiskLevel::Safe,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            hunt_targets: vec![crate::tactical_engine::HuntTargetRec {
+                hero_id: 18,
+                hero_name: "斯温".to_string(),
+                assigned_pos: 1,
+                visible_now: true,
+                missing_secs: 0,
+                primary_zone: TacticalZoneId::DireTriangle,
+                primary_zone_name: "夜魇三角区".to_string(),
+                primary_uv: [0.68, 0.34],
+                primary_prob: 0.92,
+                secondary_zone: None,
+                isolation_score: 0.52,
+                counter_gank_risk: RiskLevel::Danger,
+                gank_window_score: 0.65,
+                approach_secs: 10.0,
+                defensive_items: Vec::new(),
+                reason_short: "谨防反蹲/抱团".to_string(),
+            }],
+            threat_tracks: Vec::new(),
+            hunt_counter_gank_zones: vec![crate::tactical_engine::HuntCounterGankZone {
+                zone_id: TacticalZoneId::MidRiver,
+                anchor_uv: [0.50, 0.50],
+                risk_level: RiskLevel::Danger,
+                expected_backup: 1.5,
+                label_short: "疑2援".to_string(),
+            }],
+            ..farm_snap
+        };
+        let mut hbuf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
+        let _ = render_into_pargb_buffer_d2d(&mut hbuf, layout, &hunt_snap, 0.80, None, &icons);
+        let mut hunt_drawn = 0usize;
+        for y in layout.strip_h..layout.win_h {
+            for x in 0..layout.win_w {
+                if hbuf[((y * layout.win_w + x) * 4 + 3) as usize] > 0 {
+                    hunt_drawn += 1;
+                }
+            }
+        }
+        assert!(
+            hunt_drawn > 800,
+            "Hunt mode must render target reticle + counter-gank warning + connector, got {hunt_drawn} px"
+        );
+    }
+
+    #[test]
+    fn empty_or_unconfirmed_threat_tracks_never_fallback_to_discrete_danger_rings() {
+        let layout = test_layout();
+        let base_snap = TacticalSnapshotPayload {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            clock_time: 720,
+            daytime: true,
+            mode: TacticalHudMode::Farm,
+            click_through: true,
+            ally_side: Side::Radiant,
+            self_uv: None,
+            smoke_risk: RiskLevel::Safe,
+            global_alerts: Vec::new(),
+            zones: vec![ZoneDecisionState {
+                zone_id: TacticalZoneId::DireTriangle,
+                zh_name: "夜魇三角".to_string(),
+                center_uv: [0.68, 0.34],
+                radius_uv: 0.11,
+                danger_score: 0.85,
+                farm_yield_score: 0.70,
+                farm_rec_score: 0.0,
+                risk_level: RiskLevel::Critical,
+                expected_enemies: 1.8,
+                top_threat_hero: Some(2),
+                has_ally_tower: false,
+                has_ally_vision: false,
+                reason_short: "高危".to_string(),
+                threat_source: ZoneThreatSource::FogAmbush,
+                anchor_uv: Some([0.68, 0.34]),
+                map_tag_short: "疑抓".to_string(),
+                barrier_vision: 0.0,
+                ally_backup_count: 0,
+            }],
+            top_safe_farm: Vec::new(),
+            top_danger_zones: vec![TacticalZoneId::DireTriangle],
+            hunt_targets: Vec::new(),
+            enemies: Vec::new(),
+            summary_line: String::new(),
+            farm_route: None,
+            simulated_enemy_waves: Vec::new(),
+            self_danger_level: RiskLevel::Safe,
+            self_danger_score: 0.0,
+            evacuating: false,
+            evacuation_safe_zones: Vec::new(),
+            risk_field_32: Vec::new(),
+            threat_tracks: Vec::new(),
+            hunt_counter_gank_zones: Vec::new(),
+        };
+        let icons: HashMap<u32, Option<CachedHeroIcon>> = HashMap::new();
+        let count_map_px = |snap: &TacticalSnapshotPayload| -> usize {
+            let mut buf = vec![0xFFu8; (layout.win_w * layout.win_h * 4) as usize];
+            let _ = render_into_pargb_buffer_d2d(&mut buf, layout, snap, 0.80, None, &icons);
+            let mut drawn = 0usize;
+            for y in layout.strip_h..layout.win_h {
+                for x in 0..layout.win_w {
+                    if buf[((y * layout.win_w + x) * 4 + 3) as usize] > 0 {
+                        drawn += 1;
+                    }
+                }
+            }
+            drawn
+        };
+        // Empty `threat_tracks` (e.g. during < 1.2s confirmation warmup) MUST draw 0 ring pixels
+        assert_eq!(
+            count_map_px(&base_snap),
+            0,
+            "empty threat_tracks must never fall back to discrete top_danger_zones rings"
+        );
+        // Confirmed ThreatTrack draws ring + label cleanly
+        let confirmed_snap = TacticalSnapshotPayload {
+            threat_tracks: vec![ThreatTrack {
+                track_id: 7,
+                uv: [0.68, 0.34],
+                radius_uv: 0.11,
+                score: 0.85,
+                risk_level: RiskLevel::Critical,
+                kind: ThreatTrackKind::FogAmbush,
+                zone_id: TacticalZoneId::DireTriangle,
+                label: "疑抓".to_string(),
+                opacity: 0.90,
+                confirmed: true,
+                age_secs: 2.0,
+                missing_ttl_secs: 2.4,
+            }],
+            ..base_snap
+        };
+        assert!(
+            count_map_px(&confirmed_snap) > 300,
+            "confirmed ThreatTrack must render dashed ring and label"
         );
     }
 }

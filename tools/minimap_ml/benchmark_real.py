@@ -22,7 +22,7 @@ import math
 import random
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -34,17 +34,115 @@ from scipy.optimize import linear_sum_assignment
 from synth import (
     CROP_SIZE,
     IMG_SIZE,
+    STRIDE,
     VpkAssetBank,
     composite_vpk_template_rgb,
     crop_overview_to_block,
     default_data_dir,
     extract_minimap_crop_rgb,
+    overview_uv_to_block_uv,
     synthesize_minimap_scene,
 )
 from train import decode_detector_output
 
 
 TARGET_DOTA_PATCH = "7.42a"
+
+
+class MapGeometry742a:
+    """7.42a static minimap geometry in 256x256 #minimap_block pixel space for D1 error attribution."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.towers: List[Tuple[float, float, bool]] = []
+        self.camps: List[Tuple[float, float]] = []
+        self.objectives: List[Tuple[str, float, float]] = []
+        self.lane_pts: List[Tuple[float, float]] = []
+        self.base_centers: List[Tuple[float, float]] = []
+
+        geom_path = data_dir / "cache" / f"map_geometry_{TARGET_DOTA_PATCH}.json"
+        if not geom_path.exists():
+            return
+        g = json.loads(geom_path.read_text(encoding="utf-8"))
+        if g.get("patch") != TARGET_DOTA_PATCH:
+            raise ValueError(
+                f"Map geometry patch mismatch: expected {TARGET_DOTA_PATCH}, got {g.get('patch')}"
+            )
+
+        ov = g["overview"]
+        pos_x = float(ov["pos_x"])
+        pos_y = float(ov["pos_y"])
+        span = float(ov["scale"]) * float(ov["overview_res"])
+
+        rad_base_pts: List[Tuple[float, float]] = []
+        dire_base_pts: List[Tuple[float, float]] = []
+        for t in g.get("towers", []):
+            u, v = t["uv"]
+            bu, bv = overview_uv_to_block_uv(float(u), float(v))
+            px, py = bu * IMG_SIZE, bv * IMG_SIZE
+            is_rad = t.get("side") == "radiant"
+            self.towers.append((px, py, is_rad))
+            tier = int(t.get("tier", 0))
+            if tier >= 3:
+                (rad_base_pts if is_rad else dire_base_pts).append((px, py))
+
+        # Derive Radiant / Dire base cluster centers directly from 7.42a T3/T4 tower coordinates
+        for pts in (rad_base_pts, dire_base_pts):
+            if pts:
+                self.base_centers.append(
+                    (
+                        float(np.mean([p[0] for p in pts])),
+                        float(np.mean([p[1] for p in pts])),
+                    )
+                )
+
+        for c in g.get("camps", []):
+            u, v = c["uv"]
+            bu, bv = overview_uv_to_block_uv(float(u), float(v))
+            self.camps.append((bu * IMG_SIZE, bv * IMG_SIZE))
+
+        for obj in g.get("objectives", []):
+            u, v = obj["uv"]
+            bu, bv = overview_uv_to_block_uv(float(u), float(v))
+            self.objectives.append((str(obj.get("kind", "")), bu * IMG_SIZE, bv * IMG_SIZE))
+
+        for spline in g.get("lane_splines", []):
+            for wx, wy in spline:
+                u = max(0.0, min(1.0, (float(wx) - pos_x) / span))
+                v = max(0.0, min(1.0, (pos_y - float(wy)) / span))
+                bu, bv = overview_uv_to_block_uv(u, v)
+                self.lane_pts.append((bu * IMG_SIZE, bv * IMG_SIZE))
+
+    def nearest_info(self, x: float, y: float) -> Dict[str, Any]:
+        d_tower = min((math.hypot(x - tx, y - ty) for tx, ty, _ in self.towers), default=999.0)
+        d_camp = min((math.hypot(x - cx, y - cy) for cx, cy in self.camps), default=999.0)
+        d_obj, obj_kind = min(
+            ((math.hypot(x - ox, y - oy), k) for k, ox, oy in self.objectives),
+            default=(999.0, ""),
+        )
+        d_lane = min((math.hypot(x - lx, y - ly) for lx, ly in self.lane_pts), default=999.0)
+        d_base = min((math.hypot(x - bx, y - by) for bx, by in self.base_centers), default=999.0)
+        return {
+            "d_tower": d_tower,
+            "d_camp": d_camp,
+            "d_obj": d_obj,
+            "obj_kind": obj_kind,
+            "d_lane": d_lane,
+            "d_base": d_base,
+        }
+
+    def describe_point(self, x: float, y: float) -> str:
+        info = self.nearest_info(x, y)
+        if info["d_obj"] <= 14.0:
+            return f"{info['obj_kind']}({info['d_obj']:.0f}px)"
+        if info["d_base"] <= 34.0:
+            return f"base_buildings({info['d_base']:.0f}px)"
+        if info["d_tower"] <= 12.0:
+            return f"tower({info['d_tower']:.0f}px)"
+        if info["d_camp"] <= 10.0:
+            return f"neutral_camp({info['d_camp']:.0f}px)"
+        if info["d_lane"] <= 12.0:
+            return f"lane({info['d_lane']:.0f}px)"
+        return "jungle/river"
 
 
 class OnnxMinimapRunner:
@@ -92,7 +190,7 @@ class OnnxMinimapRunner:
         self._bg_cache[simple_bg] = arr
         return arr
 
-    def predict_frame(
+    def predict_frame_detailed(
         self,
         frame_rgb_256: np.ndarray,
         roster_ids: Sequence[int],
@@ -101,8 +199,8 @@ class OnnxMinimapRunner:
         cos_thresh: float = 0.47,
         joint_thresh: float = 0.48,
         residual_override_u8: Optional[np.ndarray] = None,
-    ) -> Tuple[List[Tuple[float, float, float, float]], List[Dict[str, Any]]]:
-        """Returns `(raw_peaks, matched_heroes)` matching Rust `match_roster_peaks`."""
+    ) -> Tuple[List[Tuple[float, float, float, float]], List[Dict[str, Any]], np.ndarray]:
+        """Returns `(raw_peaks, matched_heroes, raw_detector_output[4,64,64])`."""
         fr = frame_rgb_256.astype(np.float32)
         if residual_override_u8 is not None:
             res = residual_override_u8.astype(np.float32) / 255.0
@@ -118,7 +216,7 @@ class OnnxMinimapRunner:
 
         valid_roster = [int(h) for h in roster_ids if int(h) > 0 and self.hero_embeddings(int(h)) is not None]
         if not peaks or not valid_roster:
-            return peaks, []
+            return peaks, [], out
 
         peak_embs = [
             self.encode_crop(np.transpose(extract_minimap_crop_rgb(fr, cx, cy, sz), (2, 0, 1)))
@@ -154,6 +252,28 @@ class OnnxMinimapRunner:
                         "joint": round(joint, 4),
                     }
                 )
+        return peaks, matched, out
+
+    def predict_frame(
+        self,
+        frame_rgb_256: np.ndarray,
+        roster_ids: Sequence[int],
+        simple_bg: bool = True,
+        det_thresh: float = 0.045,
+        cos_thresh: float = 0.47,
+        joint_thresh: float = 0.48,
+        residual_override_u8: Optional[np.ndarray] = None,
+    ) -> Tuple[List[Tuple[float, float, float, float]], List[Dict[str, Any]]]:
+        """Returns `(raw_peaks, matched_heroes)` matching Rust `match_roster_peaks`."""
+        peaks, matched, _ = self.predict_frame_detailed(
+            frame_rgb_256,
+            roster_ids,
+            simple_bg=simple_bg,
+            det_thresh=det_thresh,
+            cos_thresh=cos_thresh,
+            joint_thresh=joint_thresh,
+            residual_override_u8=residual_override_u8,
+        )
         return peaks, matched
 
 
@@ -369,6 +489,324 @@ def accumulate(bucket: Dict[str, Any], s: Dict[str, Any]) -> None:
     bucket["id_errs"].extend(s["id_errs"])
 
 
+def classify_fp_peak(
+    frame_rgb: np.ndarray,
+    backdrop_rgb: Optional[np.ndarray],
+    geom: MapGeometry742a,
+    gt_items: Sequence[Dict[str, Any]],
+    pcx: float,
+    pcy: float,
+) -> Tuple[str, Dict[str, Any]]:
+    """Attributes a detector false-positive peak to its 7.42a visual/geometric cause."""
+    x0, x1 = max(0, int(round(pcx)) - 5), min(IMG_SIZE, int(round(pcx)) + 6)
+    y0, y1 = max(0, int(round(pcy)) - 5), min(IMG_SIZE, int(round(pcy)) + 6)
+    patch = frame_rgb[y0:y1, x0:x1]
+    if patch.size == 0:
+        return "camera_box_or_bg", {"d_hero": 999.0, "diff": 0.0, "landmark": "edge"}
+
+    if backdrop_rgb is not None:
+        bpatch = backdrop_rgb[y0:y1, x0:x1]
+        diff = float(np.abs(patch - bpatch).mean())
+    else:
+        diff = 0.0
+
+    r = patch[..., 0]
+    g = patch[..., 1]
+    b = patch[..., 2]
+    max_c = np.maximum(np.maximum(r, g), b)
+    min_c = np.minimum(np.minimum(r, g), b)
+    sat = (max_c - min_c) / np.maximum(1.0, max_c)
+    bright_cyan_frac = float(np.mean((b >= 150.0) & (g >= 145.0) & (r <= 130.0)))
+    bright_blue_purple_frac = float(np.mean((b >= 155.0) & ((b - r) >= 35.0) & (max_c >= 155.0)))
+    bright_warm_glow_frac = float(np.mean((r >= 200.0) & (g >= 145.0) & (sat >= 0.35)))
+    bright_white_frac = float(np.mean((r >= 175.0) & (g >= 175.0) & (b >= 175.0) & (sat <= 0.16)))
+    green_eye_frac = float(np.mean((g >= 150.0) & ((g - b) >= 65.0) & (r >= 90.0)))
+    team_red_frac = float(np.mean((r >= 165.0) & ((r - g) >= 75.0) & ((r - b) >= 65.0)))
+    team_green_frac = float(np.mean((g >= 165.0) & ((g - r) >= 65.0) & ((g - b) >= 65.0)))
+    team_color_frac = team_red_frac + team_green_frac
+
+    d_hero = min(
+        (math.hypot(pcx - float(gt["cx"]), pcy - float(gt["cy"])) for gt in gt_items),
+        default=999.0,
+    )
+    info = geom.nearest_info(pcx, pcy)
+    landmark = geom.describe_point(pcx, pcy)
+
+    # Priority attribution matching D1 hard-negative taxonomy
+    if d_hero < 16.0:
+        # Check if bright spell/TP aura surrounds the hero or if it's arrow/clump bridge halo
+        if (bright_cyan_frac >= 0.08 or bright_blue_purple_frac >= 0.12) and diff >= 35.0:
+            cat = "spell_or_tp_effect"
+        else:
+            cat = "hero_clump_halo"
+    elif info["d_base"] <= 34.0 and (team_color_frac >= 0.08 or bright_white_frac >= 0.05):
+        cat = "tower_or_base"
+    elif info["d_obj"] <= 11.5 and info["obj_kind"] in (
+        "roshan_pit",
+        "twin_gate",
+        "lotus_pool",
+        "outpost",
+        "wisdom_shrine",
+        "tormentor",
+    ):
+        cat = "map_landmark"
+    elif info["d_obj"] <= 10.5 and info["obj_kind"] in ("power_rune", "bounty_rune"):
+        cat = "ward_or_courier"
+    elif (bright_cyan_frac >= 0.08 or bright_blue_purple_frac >= 0.10 or bright_warm_glow_frac >= 0.12) and diff >= 34.0:
+        cat = "spell_or_tp_effect"
+    elif green_eye_frac >= 0.07 or (bright_white_frac >= 0.08 and diff >= 35.0 and info["d_obj"] > 12.0):
+        cat = "ward_or_courier"
+    elif info["d_tower"] <= 9.5:
+        cat = "tower_or_base"
+    elif info["d_lane"] <= 12.0 and (team_color_frac >= 0.05 or diff >= 28.0):
+        cat = "lane_creep_overlap"
+    elif info["d_camp"] <= 8.5:
+        cat = "map_landmark"
+    elif diff >= 32.0 and (sat.mean() >= 0.22):
+        cat = "ward_or_courier"
+    else:
+        cat = "camera_box_or_bg"
+
+    meta = {
+        "d_hero": round(d_hero, 1),
+        "diff": round(diff, 1),
+        "landmark": landmark,
+    }
+    return cat, meta
+
+
+def new_instance_bucket() -> Dict[str, Any]:
+    return {
+        "gt_count": 0,
+        "det_tp": 0,
+        "e2e_tp": 0,
+        "det_errs": [],
+        "e2e_errs": [],
+        "miss_low_hm": 0,
+        "miss_clump_merge": 0,
+        "miss_offset_reid": 0,
+        "miss_misloc": 0,
+    }
+
+
+def summarize_instance_bucket(b: Dict[str, Any]) -> Dict[str, Any]:
+    n = max(1, b["gt_count"])
+    return {
+        "gt_count": b["gt_count"],
+        "det_recall": round(b["det_tp"] / n * 100.0, 2),
+        "e2e_recall": round(b["e2e_tp"] / n * 100.0, 2),
+        "det_px_err": round(float(np.mean(b["det_errs"])) if b["det_errs"] else 0.0, 2),
+        "e2e_px_err": round(float(np.mean(b["e2e_errs"])) if b["e2e_errs"] else 0.0, 2),
+        "miss_low_hm": b["miss_low_hm"],
+        "miss_clump_merge": b["miss_clump_merge"],
+        "miss_offset_reid": b["miss_offset_reid"],
+        "miss_misloc": b["miss_misloc"],
+    }
+
+
+def analyze_frame_diagnostics(
+    image_name: str,
+    frame_rgb: np.ndarray,
+    backdrop_rgb: Optional[np.ndarray],
+    geom: MapGeometry742a,
+    runner: OnnxMinimapRunner,
+    gt_items: Sequence[Dict[str, Any]],
+    peaks: Sequence[Tuple[float, float, float, float]],
+    preds: Sequence[Dict[str, Any]],
+    raw_out: np.ndarray,
+    match_radius_px: float,
+    det_thresh: float,
+    instance_buckets: Dict[str, Dict[str, Any]],
+    fp_records: List[Dict[str, Any]],
+    miss_records: List[Dict[str, Any]],
+) -> None:
+    """Computes dota2-vis-style per-instance occlusion groups, miss root causes, and FP attribution."""
+    hm = 1.0 / (1.0 + np.exp(-np.clip(raw_out[0], -20.0, 20.0)))
+
+    # 1. Greedy peak-to-GT matching (exact mirror of score_predictions)
+    used_gt_det: Dict[int, Tuple[int, float]] = {}
+    for pi, (pcx, pcy, psz, ds) in enumerate(peaks):
+        best_i = -1
+        best_d = match_radius_px
+        for gi, gt in enumerate(gt_items):
+            if gi in used_gt_det:
+                continue
+            d = math.hypot(pcx - float(gt["cx"]), pcy - float(gt["cy"]))
+            if d <= best_d:
+                best_d = d
+                best_i = gi
+        if best_i >= 0:
+            used_gt_det[best_i] = (pi, best_d)
+        else:
+            cat, meta = classify_fp_peak(frame_rgb, backdrop_rgb, geom, gt_items, pcx, pcy)
+            fp_records.append(
+                {
+                    "image": image_name,
+                    "cx": round(float(pcx), 1),
+                    "cy": round(float(pcy), 1),
+                    "icon_px": round(float(psz), 1),
+                    "det_score": round(float(ds), 4),
+                    "category": cat,
+                    **meta,
+                }
+            )
+
+    # 2. Per-instance occlusion grouping & miss attribution
+    pred_by_hid = {int(p["hero_id"]): p for p in preds}
+    for gi, gt in enumerate(gt_items):
+        hid = int(gt["hero_id"])
+        gx, gy = float(gt["cx"]), float(gt["cy"])
+        gsz = float(gt.get("icon_px", 22.0))
+        occ = bool(gt.get("occluded", False))
+        d_other = min(
+            (math.hypot(gx - float(o["cx"]), gy - float(o["cy"])) for oi, o in enumerate(gt_items) if oi != gi),
+            default=999.0,
+        )
+        info = geom.nearest_info(gx, gy)
+
+        # Mutually exclusive primary occlusion group (dota2-vis style) + auxiliary slices
+        if d_other < 15.0 or (occ and d_other < 26.0):
+            primary_group = "tight_clump"
+        elif not occ and d_other < 26.0:
+            primary_group = "near_clump"
+        elif occ:
+            primary_group = "occluded_solo"
+        else:
+            primary_group = "isolated"
+
+        slice_names = [primary_group]
+        if occ:
+            slice_names.append("occluded_gt")
+        if info["d_lane"] <= 12.0:
+            slice_names.append("lane_creep_zone")
+
+        det_match = used_gt_det.get(gi)
+        det_hit = det_match is not None
+        pr = pred_by_hid.get(hid)
+        e2e_d = math.hypot(float(pr["cx"]) - gx, float(pr["cy"]) - gy) if pr is not None else 999.0
+        e2e_hit = pr is not None and e2e_d <= match_radius_px
+
+        cell_x = int(np.clip(math.floor(gx / STRIDE), 0, hm.shape[1] - 1))
+        cell_y = int(np.clip(math.floor(gy / STRIDE), 0, hm.shape[0] - 1))
+        hm_3x3 = float(hm[max(0, cell_y - 1) : cell_y + 2, max(0, cell_x - 1) : cell_x + 2].max())
+
+        root_cause = ""
+        if not e2e_hit:
+            if pr is not None and e2e_d > match_radius_px:
+                root_cause = "misloc"
+            elif det_hit:
+                root_cause = "offset_or_reid"
+            elif hm_3x3 < det_thresh:
+                root_cause = "low_hm"
+            else:
+                root_cause = "clump_merge_nms"
+
+        for sn in slice_names:
+            b = instance_buckets[sn]
+            b["gt_count"] += 1
+            if det_hit:
+                b["det_tp"] += 1
+                b["det_errs"].append(det_match[1])
+            if e2e_hit:
+                b["e2e_tp"] += 1
+                b["e2e_errs"].append(e2e_d)
+            if root_cause == "low_hm":
+                b["miss_low_hm"] += 1
+            elif root_cause == "clump_merge_nms":
+                b["miss_clump_merge"] += 1
+            elif root_cause == "offset_or_reid":
+                b["miss_offset_reid"] += 1
+            elif root_cause == "misloc":
+                b["miss_misloc"] += 1
+
+        if not e2e_hit or not det_hit:
+            if peaks:
+                npk = min(peaks, key=lambda p: math.hypot(p[0] - gx, p[1] - gy))
+                near_pk_d = math.hypot(npk[0] - gx, npk[1] - gy)
+                near_pk_ds = float(npk[3])
+                pk_sz = float(npk[2])
+            else:
+                npk = None
+                near_pk_d, near_pk_ds, pk_sz = 999.0, 0.0, gsz
+
+            em = runner.hero_embeddings(hid)
+            gt_cos = -1.0
+            pk_cos = -1.0
+            if em is not None:
+                gt_emb = runner.encode_crop(np.transpose(extract_minimap_crop_rgb(frame_rgb, gx, gy, gsz), (2, 0, 1)))
+                gt_cos = float(np.max(em @ gt_emb))
+                if npk is not None:
+                    pk_emb = runner.encode_crop(
+                        np.transpose(extract_minimap_crop_rgb(frame_rgb, npk[0], npk[1], pk_sz), (2, 0, 1))
+                    )
+                    pk_cos = float(np.max(em @ pk_emb))
+
+            miss_records.append(
+                {
+                    "image": image_name,
+                    "hero_id": hid,
+                    "cx": round(gx, 1),
+                    "cy": round(gy, 1),
+                    "occluded": occ,
+                    "d_other": round(d_other, 1),
+                    "group": primary_group,
+                    "hm_3x3": round(hm_3x3, 4),
+                    "det_hit": det_hit,
+                    "e2e_hit": e2e_hit,
+                    "near_pk_d": round(near_pk_d, 1),
+                    "near_pk_ds": round(near_pk_ds, 4),
+                    "gt_cos": round(gt_cos, 3),
+                    "pk_cos": round(pk_cos, 3),
+                    "root_cause": root_cause or "det_miss_recovered",
+                }
+            )
+
+
+def summarize_fp_diagnostics(
+    fp_records: Sequence[Dict[str, Any]],
+    n_frames: int,
+    geom: MapGeometry742a,
+) -> Dict[str, Any]:
+    total = len(fp_records)
+    by_cat_raw: Dict[str, List[float]] = defaultdict(list)
+    grid_counts: Counter = Counter()
+    for rec in fp_records:
+        by_cat_raw[rec["category"]].append(float(rec["det_score"]))
+        gx = int(rec["cx"] // 16) * 16 + 8
+        gy = int(rec["cy"] // 16) * 16 + 8
+        grid_counts[(gx, gy)] += 1
+
+    by_category: Dict[str, Dict[str, Any]] = {}
+    for cat, scores in sorted(by_cat_raw.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        by_category[cat] = {
+            "count": len(scores),
+            "share_pct": round(len(scores) / max(1, total) * 100.0, 1),
+            "high_ge_015": sum(1 for s in scores if s >= 0.15),
+            "high_ge_030": sum(1 for s in scores if s >= 0.30),
+            "mean_ds": round(float(np.mean(scores)), 3),
+            "max_ds": round(float(np.max(scores)), 3),
+        }
+
+    top_hotspots = [
+        {
+            "bin_center": [gx, gy],
+            "count": cnt,
+            "landmark": geom.describe_point(float(gx), float(gy)),
+        }
+        for (gx, gy), cnt in grid_counts.most_common(10)
+    ]
+    top_high_score = sorted(fp_records, key=lambda r: float(r["det_score"]), reverse=True)[:15]
+    return {
+        "total_fps": total,
+        "fps_per_frame": round(total / max(1, n_frames), 2),
+        "fps_ge_015": sum(1 for r in fp_records if float(r["det_score"]) >= 0.15),
+        "fps_ge_030": sum(1 for r in fp_records if float(r["det_score"]) >= 0.30),
+        "by_category": by_category,
+        "top_spatial_hotspots": top_hotspots,
+        "top_high_score_fps": top_high_score,
+    }
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     manifest_path: Path = args.manifest
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -377,8 +815,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     base_dir = manifest_path.parent
     runner = OnnxMinimapRunner(args.det_onnx, args.enc_onnx)
+    geom = MapGeometry742a(runner.data_dir)
     overall = new_bucket()
     by_tag: Dict[str, Dict[str, Any]] = defaultdict(new_bucket)
+    instance_buckets: Dict[str, Dict[str, Any]] = defaultdict(new_instance_bucket)
+    fp_records: List[Dict[str, Any]] = []
+    miss_records: List[Dict[str, Any]] = []
     all_failures: List[Tuple[str, List[str]]] = []
     t0 = time.perf_counter()
 
@@ -390,15 +832,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
             print(f"[WARN] Missing frame image: {img_path}", file=sys.stderr)
             continue
         img = Image.open(img_path).convert("RGB").resize((IMG_SIZE, IMG_SIZE), Image.Resampling.BILINEAR)
+        img_arr = np.asarray(img, dtype=np.float32)
         roster = list(dict.fromkeys([int(h) for h in entry.get("enemy_ids", []) + entry.get("ally_ids", []) if int(h) > 0]))
         gt = entry.get("annotations", [])
         if not roster:
             roster = list(dict.fromkeys(int(a["hero_id"]) for a in gt))
+        simple_bg = bool(entry.get("simple_bg", True))
 
-        peaks, preds = runner.predict_frame(
-            np.asarray(img, dtype=np.float32),
+        peaks, preds, raw_out = runner.predict_frame_detailed(
+            img_arr,
             roster,
-            simple_bg=bool(entry.get("simple_bg", True)),
+            simple_bg=simple_bg,
             det_thresh=args.det_thresh,
             cos_thresh=args.cos_thresh,
             joint_thresh=args.joint_thresh,
@@ -410,12 +854,35 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if sc["failures"]:
             all_failures.append((entry["image"], sc["failures"]))
 
+        analyze_frame_diagnostics(
+            image_name=entry["image"],
+            frame_rgb=img_arr,
+            backdrop_rgb=runner.backdrop_256(simple_bg),
+            geom=geom,
+            runner=runner,
+            gt_items=gt,
+            peaks=peaks,
+            preds=preds,
+            raw_out=raw_out,
+            match_radius_px=args.match_radius,
+            det_thresh=args.det_thresh,
+            instance_buckets=instance_buckets,
+            fp_records=fp_records,
+            miss_records=miss_records,
+        )
+
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    fp_diag = summarize_fp_diagnostics(fp_records, overall["frames"], geom)
+    inst_slices = {k: summarize_instance_bucket(v) for k, v in sorted(instance_buckets.items())}
+
     report = {
         "patch": TARGET_DOTA_PATCH,
         "overall": summarize_bucket(overall),
         "avg_ms_per_frame": round(elapsed_ms / max(1, overall["frames"]), 2),
         "slices": {k: summarize_bucket(v) for k, v in sorted(by_tag.items())},
+        "instance_slices": inst_slices,
+        "fp_diagnostics": fp_diag,
+        "miss_diagnostics": miss_records,
         "failure_samples": all_failures[:20],
     }
 
@@ -429,8 +896,46 @@ def cmd_eval(args: argparse.Namespace) -> int:
     )
     for tag, sl in report["slices"].items():
         print(
-            f"  [{tag:14s}] n={sl['frames']:3d} | Det F1={sl['det_f1']:5.1f}% | E2E P={sl['e2e_precision']:5.1f}% R={sl['e2e_recall']:5.1f}% F1={sl['e2e_f1']:5.1f}%"
+            f"  [{tag:14s}] n={sl['frames']:3d} | Det P={sl['det_precision']:5.1f}% R={sl['det_recall']:5.1f}% F1={sl['det_f1']:5.1f}% "
+            f"| E2E P={sl['e2e_precision']:5.1f}% R={sl['e2e_recall']:5.1f}% F1={sl['e2e_f1']:5.1f}%"
         )
+
+    print("\n--- D1 Instance Occlusion Slices (dota2-vis grouping) ---")
+    for gname, isl in inst_slices.items():
+        print(
+            f"  ({gname:15s}) gt={isl['gt_count']:3d} | DetR={isl['det_recall']:5.1f}% (err={isl['det_px_err']:.2f}px) "
+            f"| E2ER={isl['e2e_recall']:5.1f}% | misses[low_hm={isl['miss_low_hm']} merge={isl['miss_clump_merge']} "
+            f"off/reid={isl['miss_offset_reid']} misloc={isl['miss_misloc']}]"
+        )
+
+    print(
+        f"\n--- D1 Detector FP Attribution ({fp_diag['total_fps']} FPs = {fp_diag['fps_per_frame']:.1f}/frame | "
+        f">=0.15: {fp_diag['fps_ge_015']}, >=0.30: {fp_diag['fps_ge_030']}) ---"
+    )
+    for cat, st in fp_diag["by_category"].items():
+        print(
+            f"  {cat:20s}: {st['count']:3d} ({st['share_pct']:4.1f}%) | >=0.15:{st['high_ge_015']:3d} "
+            f">=0.30:{st['high_ge_030']:2d} | mean={st['mean_ds']:.3f} max={st['max_ds']:.3f}"
+        )
+    if args.diagnose:
+        print("\n  Top Spatial FP Hotspots (16x16 bins):")
+        for h in fp_diag["top_spatial_hotspots"][:8]:
+            print(f"    bin={h['bin_center']} count={h['count']:2d} near={h['landmark']}")
+        print("\n  Top High-Score FPs:")
+        for r in fp_diag["top_high_score_fps"][:10]:
+            print(
+                f"    ds={r['det_score']:.3f} {r['image']} ({r['cx']:5.1f},{r['cy']:5.1f}) "
+                f"cat={r['category']:18s} d_hero={r['d_hero']:4.1f} diff={r['diff']:4.1f} near={r['landmark']}"
+            )
+        if miss_records:
+            print(f"\n  Detailed Miss Diagnostics ({len(miss_records)}):")
+            for m in miss_records[:15]:
+                print(
+                    f"    {m['image']} hero={m['hero_id']:3d} ({m['cx']:5.1f},{m['cy']:5.1f}) grp={m['group']:12s} "
+                    f"occ={str(m['occluded']):5s} d_nn={m['d_other']:4.1f} hm={m['hm_3x3']:.3f} "
+                    f"pk_d={m['near_pk_d']:4.1f}(ds={m['near_pk_ds']:.2f}) gt_cos={m['gt_cos']:.2f} pk_cos={m['pk_cos']:.2f} cause={m['root_cause']}"
+                )
+
     if all_failures:
         print(f"\nTop failure frames ({len(all_failures)} total):")
         for fname, fails in all_failures[:8]:
@@ -472,7 +977,8 @@ def cmd_self_test(args: argparse.Namespace) -> int:
     ov = summarize_bucket(overall)
     print(
         f"[SELF-TEST] {ov['frames']} unseen-hero 7.42a scenes ({elapsed_ms / max(1, ov['frames']):.1f} ms/frame) | "
-        f"Det F1={ov['det_f1']:.1f}% | E2E P={ov['e2e_precision']:.1f}% R={ov['e2e_recall']:.1f}% F1={ov['e2e_f1']:.1f}% err={ov['e2e_px_err']:.2f}px"
+        f"Det P={ov['det_precision']:.1f}% R={ov['det_recall']:.1f}% F1={ov['det_f1']:.1f}% err={ov['det_px_err']:.2f}px | "
+        f"E2E P={ov['e2e_precision']:.1f}% R={ov['e2e_recall']:.1f}% F1={ov['e2e_f1']:.1f}% err={ov['e2e_px_err']:.2f}px"
     )
     return 0 if ov["e2e_f1"] >= 70.0 else 1
 
@@ -500,6 +1006,7 @@ def main() -> int:
     p_eval.add_argument("--match-radius", type=float, default=7.0)
     p_eval.add_argument("--min-f1", type=float, default=0.0)
     p_eval.add_argument("--verified-only", action="store_true")
+    p_eval.add_argument("--diagnose", action="store_true", help="Print detailed D1 FP hotspots & miss diagnostics")
 
     p_st = sub.add_parser("self-test", help="Verify ONNX benchmark harness on unseen 7.42a synthetic scenes")
     p_st.add_argument("--scenes", type=int, default=30)

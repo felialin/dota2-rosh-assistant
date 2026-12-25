@@ -113,6 +113,21 @@ FEATURE_NAMES = [
     "map_tower_balance",
 ]
 
+SPLITS_PATH = Path(__file__).resolve().parent.parent.parent / "benchmarks" / "splits_7.42a.json"
+
+
+def load_pinned_heldout_match_ids() -> list[int]:
+    data = json.loads(SPLITS_PATH.read_text(encoding="utf-8"))
+    if data.get("patch") != TARGET_PATCH:
+        raise ValueError(
+            f"splits_7.42a.json patch mismatch: expected {TARGET_PATCH}, got {data.get('patch')}"
+        )
+    ids = [int(x) for x in data["pinned_held_out_match_ids"]]
+    if not ids:
+        raise ValueError("splits_7.42a.json has empty pinned_held_out_match_ids")
+    return ids
+
+
 STAGE2_FEATURE_NAMES = [
     "stage1_logit_rel",
     "stage1_prob",
@@ -911,7 +926,7 @@ def main() -> None:
     ap.add_argument(
         "--pin-test-matches",
         type=str,
-        default="9162386948,9162672550,9162722117,9163277319,9163358442,9163360440,9163524088,9163567813,9163663819,9163695501",
+        default=",".join(str(m) for m in load_pinned_heldout_match_ids()),
     )
     ap.add_argument("--model-version", type=str, default="gbdt-v4-124m-68d")
     ap.add_argument("--ablate-to-44", action="store_true", help="Zero features 44..67 for A/B ablation.")

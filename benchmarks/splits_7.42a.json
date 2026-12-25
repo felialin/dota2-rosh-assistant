@@ -1,0 +1,16 @@
+{
+  "patch": "7.42a",
+  "description": "Single source of truth for the 10 strictly unseen held-out 7.42a pro matches pinned out of all GBDT/LTR training.",
+  "pinned_held_out_match_ids": [
+    9162386948,
+    9162672550,
+    9162722117,
+    9163277319,
+    9163358442,
+    9163360440,
+    9163524088,
+    9163567813,
+    9163663819,
+    9163695501
+  ]
+}

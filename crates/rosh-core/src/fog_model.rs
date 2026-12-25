@@ -9,9 +9,9 @@
 //! `EnemyTrajectoryMemory::update()`, and `extract_all_zone_features()` functions so
 //! train-serve feature skew is structurally impossible.
 
+use crate::contracts::GlobalReachKind;
 use crate::lane_forecast::LaneSplineSampler;
 use crate::map_data::{MapGeometry742a, TacticalZoneId};
-use crate::tactical_engine::GlobalReachKind;
 use crate::types::{LiveMapClockState, Position, Side, TARGET_DOTA_PATCH};
 use crate::vision::{MinimapFrameResult, TrackedEnemyMotion};
 use serde::{Deserialize, Serialize};
@@ -1864,6 +1864,53 @@ mod tests {
             zone_ambush_bias: 0.0,
         };
         assert!(model.validate().is_err());
+    }
+
+    #[test]
+    fn model_validation_rejects_bad_feature_dim_or_names() {
+        let base_model = || FogGbdtModel {
+            patch: TARGET_DOTA_PATCH.to_string(),
+            model_version: "test-features".to_string(),
+            zone_count: Some(TacticalZoneId::COUNT),
+            feature_names: FOG_FEATURE_NAMES.iter().map(|s| s.to_string()).collect(),
+            base_score: 0.0,
+            temperature: 1.0,
+            bucket_temperatures: None,
+            neg_vision_strength: 1.5,
+            reach_gate_log_weight: 0.55,
+            trees: vec![GbdtTree {
+                nodes: vec![GbdtNode {
+                    f: -1,
+                    v: 0.0,
+                    l: 0,
+                    r: 0,
+                }],
+            }],
+            long_trees: Vec::new(),
+            split_blend_range: None,
+            stage2_trees: Vec::new(),
+            stage2_temperature: 1.0,
+            zone_danger_trees: Vec::new(),
+            zone_danger_base_score: 0.0,
+            zone_danger_temp: 1.0,
+            zone_danger_bias: 0.0,
+            zone_ambush_trees: Vec::new(),
+            zone_ambush_base_score: 0.0,
+            zone_ambush_temp: 1.0,
+            zone_ambush_bias: 0.0,
+        };
+
+        let mut wrong_dim = base_model();
+        wrong_dim.feature_names.pop();
+        let err_dim = wrong_dim.validate().expect_err("must reject 67-dim model");
+        assert!(err_dim.contains("68") && err_dim.contains("67"));
+
+        let mut swapped = base_model();
+        swapped.feature_names.swap(0, 1);
+        let err_name = swapped
+            .validate()
+            .expect_err("must reject swapped feature names");
+        assert!(err_name.contains("第 0 维"));
     }
 
     #[test]

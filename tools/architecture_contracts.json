@@ -7,6 +7,7 @@
       "title": "Layer 1: Pure Core Types & 7.42a Map Geometry",
       "rank": 1,
       "modules": [
+        "crates/rosh-core/src/contracts.rs",
         "crates/rosh-core/src/types.rs",
         "crates/rosh-core/src/map_data.rs",
         "crates/rosh-core/src/vision.rs",
@@ -199,7 +200,7 @@
         "assets/farm_value_pos1_7.42a.json",
         "assets/farm_value_pos2_7.42a.json",
         "assets/farm_planner_weights_7.42a.json",
-        "tools/farm_model/artifacts/parity_vectors_zeroskew_7.42a.json"
+        "crates/rosh-core/tests/fixtures/parity_vectors_zeroskew_7.42a.json"
       ],
       "consumers": [
         "crates/rosh-core/src/farm_value_model.rs",
@@ -326,15 +327,6 @@
   ],
   "known_prod_sccs": [
     [
-      "crates/rosh-core/src/farm_graph.rs",
-      "crates/rosh-core/src/farm_planner.rs",
-      "crates/rosh-core/src/farm_value_model.rs",
-      "crates/rosh-core/src/fog_model.rs",
-      "crates/rosh-core/src/hero_farm_profile.rs",
-      "crates/rosh-core/src/tactical_engine.rs",
-      "crates/rosh-core/src/threat_tracker.rs"
-    ],
-    [
       "src/builds.rs",
       "src/config.rs",
       "src/diagnostics.rs",
@@ -346,23 +338,12 @@
       "src/main.rs"
     ]
   ],
+  "held_out_splits_file": "benchmarks/splits_7.42a.json",
   "held_out_match_id_sources": [
     "tools/replay_audit/src/ci_gate.rs",
     "tools/replay_audit/src/farm_eval.rs",
     "tools/farm_model/common.py",
     "tools/fog_model/train_fog_gbdt.py",
     "tools/fog_model/diagnose_fog_gbdt.py"
-  ],
-  "pinned_held_out_match_ids": [
-    9162386948,
-    9162672550,
-    9162722117,
-    9163277319,
-    9163358442,
-    9163360440,
-    9163524088,
-    9163567813,
-    9163663819,
-    9163695501
   ]
 }

@@ -5,12 +5,12 @@
 //! Strictly decoupled from visible enemies: visible enemies drive only the continuous risk cloud
 //! (`risk_field_32`), while dashed alert rings render only persistent fog/smoke `ThreatTrack`s.
 
-use crate::map_data::{MapGeometry742a, TacticalZoneId};
-use crate::tactical_engine::{
+use crate::contracts::{
     RiskLevel, ZoneDecisionState, ZoneThreatSource, OVERLAY_CAUTION_DISPLAY_MIN,
     ZONE_RISK_CRITICAL_MIN, ZONE_RISK_DANGER_MIN,
 };
-use serde::{Deserialize, Serialize};
+pub use crate::contracts::{ThreatTrack, ThreatTrackKind};
+use crate::map_data::{MapGeometry742a, TacticalZoneId};
 use std::f32::consts::TAU;
 
 /// Maximum number of concurrent persistent fog/smoke threat tracks.
@@ -119,34 +119,7 @@ impl OneEuroFilter2D {
 // ============================================================================
 // Public Snapshot Schema
 // ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThreatTrackKind {
-    #[default]
-    FogAmbush,
-    SmokeFog,
-}
-
-/// Persistent, One-Euro-filtered fog/smoke threat alert rendered as a dashed ring on the minimap.
-/// Visible enemies never produce a `ThreatTrack` (they drive only the continuous risk cloud).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ThreatTrack {
-    pub track_id: u32,
-    pub uv: [f32; 2],
-    pub radius_uv: f32,
-    pub score: f32,
-    pub risk_level: RiskLevel,
-    pub kind: ThreatTrackKind,
-    pub zone_id: TacticalZoneId,
-    pub label: String,
-    /// Smooth fade-in / fade-out opacity `[0.0..=1.0]`.
-    pub opacity: f32,
-    /// True once the track has persisted continuously for >= `THREAT_CONFIRM_SECS` (1.2s).
-    pub confirmed: bool,
-    pub age_secs: f32,
-    pub missing_ttl_secs: f32,
-}
+// (`ThreatTrack` and `ThreatTrackKind` are defined in `crate::contracts` and re-exported above.)
 
 // ============================================================================
 // Internal Tracker State & Peak Extraction

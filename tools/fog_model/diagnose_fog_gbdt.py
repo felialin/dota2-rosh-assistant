@@ -23,10 +23,20 @@ from train_fog_gbdt import (
     load_walk_adjacency,
 )
 
-PINNED_GOLDEN = {
-    9162386948, 9162672550, 9162722117, 9163277319, 9163358442,
-    9163360440, 9163524088, 9163567813, 9163663819, 9163695501,
-}
+SPLITS_PATH = Path(__file__).resolve().parent.parent.parent / "benchmarks" / "splits_7.42a.json"
+
+
+def _load_pinned_golden() -> set[int]:
+    data = json.loads(SPLITS_PATH.read_text(encoding="utf-8"))
+    if data.get("patch") != "7.42a":
+        raise ValueError(f"splits_7.42a.json patch mismatch: expected 7.42a, got {data.get('patch')}")
+    ids = {int(x) for x in data["pinned_held_out_match_ids"]}
+    if not ids:
+        raise ValueError("splits_7.42a.json has empty pinned_held_out_match_ids")
+    return ids
+
+
+PINNED_GOLDEN = _load_pinned_golden()
 
 
 def eval_trees_fast(trees: list[dict], X: np.ndarray) -> np.ndarray:

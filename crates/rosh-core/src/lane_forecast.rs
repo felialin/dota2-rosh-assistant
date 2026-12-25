@@ -7,11 +7,11 @@
 //!    alive states (`building_hp` + minimap outer towers) to anchor where waves actually meet.
 //! 3. Smooth occlusion fallback when hero icons or pings temporarily obscure a lane on the minimap.
 
+pub use crate::contracts::SimulatedEnemyWave;
 use crate::map_data::{lane_wave_expected_gold_742a, MapGeometry742a, TacticalZoneId};
 use crate::types::SelfLiveHeroState;
 use crate::types::Side;
 use crate::vision::CreepFrontState;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 /// Standard Dota 2 lane creep base movement speed (world units per second).
@@ -120,33 +120,7 @@ pub fn lane_wave_expected_xp_742a(clock_secs: i32) -> f32 {
     melee_cnt * 57.0 + 69.0
 }
 
-/// Deterministic `7.42a` enemy creep wave marching down from enemy highground along the exact
-/// extracted `path_corner` spline at `325 u/s` (pure clock + spline physics, zero fog peeking).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SimulatedEnemyWave {
-    /// 0 = top, 1 = mid, 2 = bot
-    pub lane: u8,
-    /// Stable wave spawn timestamp (`0, 30, 60, ...`).
-    pub wave_spawn_clock: i32,
-    /// Current progress along the `7.42a` spline (`0.0` = Radiant base, `1.0` = Dire base).
-    pub progress_rad_to_dire: f32,
-    /// Predicted clash/stop progress where this wave meets allied creeps or surviving tower.
-    pub stop_progress_rad_to_dire: f32,
-    pub world_pos: [f32; 2],
-    pub uv: [f32; 2],
-    /// Predicted clash/stop point UV on the minimap.
-    pub meet_uv: [f32; 2],
-    /// Curved `7.42a` march trajectory from current `uv` down to `meet_uv` (empty if clashing).
-    pub march_path_uvs: Vec<[f32; 2]>,
-    /// Seconds until this wave reaches `meet_uv` (`0.0` if already clashing).
-    pub eta_to_meet_secs: f32,
-    /// True if this wave has already reached the active clash front or allied tower.
-    pub is_clashing: bool,
-    /// True if this wave carries a Flagbearer creep.
-    pub is_flagbearer: bool,
-    /// True if this wave is simulated marching in fog from deterministic clock + spline physics.
-    pub is_simulated_fog: bool,
-}
+// (`SimulatedEnemyWave` is defined in `crate::contracts` and re-exported above.)
 
 #[derive(Debug, Clone)]
 pub struct LaneWaveWindow {

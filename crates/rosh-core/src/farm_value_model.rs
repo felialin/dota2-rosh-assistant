@@ -14,10 +14,11 @@
 //!   (`rosh-replay-audit export-farm-experts`) execute the exact same `FarmValueTickCache` and
 //!   `extract_features()` routine, structurally eliminating train-serve skew.
 
+use crate::contracts::FarmRoleStyle;
 use crate::farm_graph::dist2d;
 use crate::farm_state::CampStateTracker;
 use crate::fog_model::{GbdtNode, GbdtTree};
-use crate::hero_farm_profile::{FarmRoleStyle, HeroFarmProfile};
+use crate::hero_farm_profile::HeroFarmProfile;
 use crate::lane_forecast::{LaneSplineSampler, LaneWaveWindow};
 use crate::map_data::{CampTier, MapGeometry742a, TacticalZoneId};
 use crate::types::{SelfLiveHeroState, Side, TARGET_DOTA_PATCH};
@@ -1180,8 +1181,7 @@ mod tests {
             patch: String,
             roles: ParityRoles,
         }
-        let raw =
-            include_str!("../../../tools/farm_model/artifacts/parity_vectors_zeroskew_7.42a.json");
+        let raw = include_str!("../tests/fixtures/parity_vectors_zeroskew_7.42a.json");
         let fx: ParityFixture = serde_json::from_str(raw).expect("parse parity fixture");
         assert_eq!(fx.patch, TARGET_DOTA_PATCH);
         let models = FarmValueModels::global();

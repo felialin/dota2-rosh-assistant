@@ -4,6 +4,7 @@
 //! execute the exact same pure decision functions from this crate, ensuring zero drift
 //! between offline evaluation and live gameplay.
 
+pub mod contracts;
 pub mod enemy_items;
 pub mod farm_graph;
 pub mod farm_planner;

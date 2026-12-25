@@ -38,14 +38,31 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// 10 pinned CI golden held-out matches — strictly forbidden in C2/C3 export, training, & calibration.
-const HELD_OUT_TEST_MATCH_IDS: [u64; 10] = [
-    9162386948, 9162672550, 9162722117, 9163277319, 9163358442, 9163360440, 9163524088, 9163567813,
-    9163663819, 9163695501,
-];
+/// 10 pinned CI golden held-out matches loaded from `benchmarks/splits_7.42a.json`.
+fn held_out_test_match_ids() -> &'static [u64] {
+    static IDS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        #[derive(Deserialize)]
+        struct SplitsFile {
+            patch: String,
+            pinned_held_out_match_ids: Vec<u64>,
+        }
+        let raw = include_str!("../../../benchmarks/splits_7.42a.json");
+        let parsed: SplitsFile = serde_json::from_str(raw).expect("parse splits_7.42a.json");
+        assert_eq!(
+            parsed.patch, TARGET_DOTA_PATCH,
+            "splits_7.42a.json patch mismatch"
+        );
+        assert!(
+            !parsed.pinned_held_out_match_ids.is_empty(),
+            "empty held-out match list"
+        );
+        parsed.pinned_held_out_match_ids
+    })
+}
 
 fn is_heldout(mid: u64) -> bool {
-    HELD_OUT_TEST_MATCH_IDS.contains(&mid)
+    held_out_test_match_ids().contains(&mid)
 }
 
 fn load_pos_rates_742a() -> HashMap<u32, [f32; 5]> {
@@ -1512,7 +1529,7 @@ pub fn run_eval_farm_pro(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Erro
     report_root.insert("patch".into(), serde_json::json!(TARGET_DOTA_PATCH));
     report_root.insert(
         "pinned_heldout_excluded".into(),
-        serde_json::json!(HELD_OUT_TEST_MATCH_IDS),
+        serde_json::json!(held_out_test_match_ids()),
     );
     report_root.insert(
         "embedded_weights".into(),

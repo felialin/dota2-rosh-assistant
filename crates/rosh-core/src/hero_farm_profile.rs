@@ -4,37 +4,12 @@
 //! move speed from `MapGeometry742a`, live GSI level / inventory / ability levels / HP%, and
 //! online clear-time observations from `CampStateTracker`.
 
+pub use crate::contracts::FarmRoleStyle;
+use crate::contracts::RiskLevel;
 use crate::farm_state::ClearTimeObservation;
 use crate::map_data::{CampTier, MapGeometry742a};
-use crate::tactical_engine::RiskLevel;
 use crate::types::SelfLiveHeroState;
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-
-/// Macro farming role style inferred from hero prior + live `0:00..4:00` lane presence.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FarmRoleStyle {
-    /// Pos 2 Mid: protect mid waves, contest 2:00/4:00 Water Runes & 6:00+ Power Runes,
-    /// and weave nearby mid-jungle / triangle camps between 30s waves.
-    MidTempo,
-    /// Pos 1 Safelane Carry: maximize safe wave + main/outer/triangle/flooded loops,
-    /// stack pulls, Twin Gate & TP-to-safe-wave cross-map rotations.
-    #[default]
-    SafeCarry,
-    /// Pos 3 Offlane/Side Core: balance offlane outer camps, flooded camps, triangle, and shoving.
-    OfflaneCore,
-}
-
-impl FarmRoleStyle {
-    pub fn zh_short(self) -> &'static str {
-        match self {
-            Self::MidTempo => "中单",
-            Self::SafeCarry => "一号位",
-            Self::OfflaneCore => "三号位",
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct HeroFarmProfile {

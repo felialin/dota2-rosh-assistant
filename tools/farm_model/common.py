@@ -21,21 +21,23 @@ TARGET_PATCH = "7.42a"
 MIN_GAME_BUILD = 7045
 N_ZONES = 29
 
-# 10 pinned unseen 7.42a CI golden test matches — ALWAYS strictly excluded from Train/Val/Test!
-PINNED_HELDOUT_MATCH_IDS = frozenset(
-    {
-        9162386948,
-        9162672550,
-        9162722117,
-        9163277319,
-        9163358442,
-        9163360440,
-        9163524088,
-        9163567813,
-        9163663819,
-        9163695501,
-    }
-)
+# Single source of truth for the 10 pinned unseen 7.42a CI golden test matches.
+SPLITS_PATH = Path(__file__).resolve().parent.parent.parent / "benchmarks" / "splits_7.42a.json"
+
+
+def _load_pinned_heldout_match_ids() -> frozenset[int]:
+    data = json.loads(SPLITS_PATH.read_text(encoding="utf-8"))
+    if data.get("patch") != TARGET_PATCH:
+        raise ValueError(
+            f"splits_7.42a.json patch mismatch: expected {TARGET_PATCH}, got {data.get('patch')}"
+        )
+    ids = frozenset(int(x) for x in data["pinned_held_out_match_ids"])
+    if not ids:
+        raise ValueError("splits_7.42a.json has empty pinned_held_out_match_ids")
+    return ids
+
+
+PINNED_HELDOUT_MATCH_IDS = _load_pinned_heldout_match_ids()
 
 # Canonical 58-dim zero-skew terminal value feature vector (all computable in <0.05ms in rosh-core)
 FARM_VALUE_FEATURE_NAMES: List[str] = [

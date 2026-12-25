@@ -32,11 +32,28 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// 10 strictly unseen held-out 7.42a test matches (zero train/val leakage; pinned out of GBDT training).
-const HELD_OUT_TEST_MATCH_IDS: [u64; 10] = [
-    9162386948, 9162672550, 9162722117, 9163277319, 9163358442, 9163360440, 9163524088, 9163567813,
-    9163663819, 9163695501,
-];
+/// 10 strictly unseen held-out 7.42a test matches loaded from `benchmarks/splits_7.42a.json`.
+fn held_out_test_match_ids() -> &'static [u64] {
+    static IDS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        #[derive(Deserialize)]
+        struct SplitsFile {
+            patch: String,
+            pinned_held_out_match_ids: Vec<u64>,
+        }
+        let raw = include_str!("../../../benchmarks/splits_7.42a.json");
+        let parsed: SplitsFile = serde_json::from_str(raw).expect("parse splits_7.42a.json");
+        assert_eq!(
+            parsed.patch, TARGET_DOTA_PATCH,
+            "splits_7.42a.json patch mismatch"
+        );
+        assert!(
+            !parsed.pinned_held_out_match_ids.is_empty(),
+            "empty held-out match list"
+        );
+        parsed.pinned_held_out_match_ids
+    })
+}
 
 // ============================================================================
 // Metrics Accumulators (Fog Spatiotemporal + Pre-Gank + Short-Horizon Planner)
@@ -1425,7 +1442,7 @@ pub fn run_eval_core(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> 
         if ds.game_build < 7045 || ds.schema_version < 4 {
             continue;
         }
-        if split == "heldout" && !HELD_OUT_TEST_MATCH_IDS.contains(&ds.match_id) {
+        if split == "heldout" && !held_out_test_match_ids().contains(&ds.match_id) {
             continue;
         }
         datasets.push(ds);
@@ -1463,7 +1480,7 @@ pub fn run_build_golden(args: &[std::ffi::OsString]) -> Result<(), Box<dyn Error
     let geom = MapGeometry742a::load_from_file(&geom_path)?;
     let mut slices = Vec::new();
 
-    for &mid in &HELD_OUT_TEST_MATCH_IDS {
+    for &mid in held_out_test_match_ids() {
         let p_gz = replay_dir.join(format!("{mid}.json.gz"));
         let p_plain = replay_dir.join(format!("{mid}.json"));
         let p = if p_gz.exists() {

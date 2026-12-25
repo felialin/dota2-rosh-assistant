@@ -18,15 +18,16 @@
 //! - `HeroFarmProfile` (`7.42a` move speed, clear speed, survival risk, death economics).
 //! - `TacticalEngine` calibrated spatiotemporal `danger_score` and `smoke_risk`.
 
+use crate::contracts::{
+    FarmRoleStyle, RiskLevel, ZoneDecisionState, ZONE_RISK_CRITICAL_MIN, ZONE_RISK_DANGER_MIN,
+};
+pub use crate::contracts::{FarmRoutePlan, FarmRouteStep, FarmStepKind};
 use crate::farm_graph::{camp_short_label, dist2d, FarmNavGraph, TpEstimate};
 use crate::farm_state::{CampStateTracker, CampStatus};
 use crate::farm_value_model::{FarmValueModels, FarmValueTickCache, PlannerWeights};
-use crate::hero_farm_profile::{FarmRoleStyle, HeroFarmProfile};
+use crate::hero_farm_profile::HeroFarmProfile;
 use crate::lane_forecast::{lane_zh_name, LaneSplineSampler, LaneWaveWindow};
 use crate::map_data::{CampTier, MapGeometry742a, TacticalZoneId};
-use crate::tactical_engine::{
-    RiskLevel, ZoneDecisionState, ZONE_RISK_CRITICAL_MIN, ZONE_RISK_DANGER_MIN,
-};
 use crate::types::{SelfLiveHeroState, Side, TARGET_DOTA_PATCH};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -54,64 +55,8 @@ const HEADING_REPLAN_HOLD_SECS: f32 = 1.7;
 /// Hold duration before adopting a strictly higher-value alternative route (~1.8s hysteresis).
 const BETTER_PLAN_HOLD_SECS: f32 = 1.8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FarmStepKind {
-    LaneWave,
-    NeutralCamp,
-    AncientCamp,
-    StackCamp,
-    Objective,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FarmRouteStep {
-    pub step_index: u8,
-    pub kind: FarmStepKind,
-    /// Stable node key (`"camp:5"`, `"camp_next:5"`, `"lane:2:630"`, `"obj:lotus:0"`).
-    pub node_key: String,
-    pub label_zh: String,
-    pub world_pos: [f32; 2],
-    pub uv: [f32; 2],
-    pub zone_id: TacticalZoneId,
-    pub eta_secs: f32,
-    pub clear_secs: f32,
-    /// True when this step occurs after the next `:00` neutral respawn boundary (rendered dashed).
-    pub is_next_minute: bool,
-    pub via_twin_gate: bool,
-    pub twin_gate_uvs: Option<([f32; 2], [f32; 2])>,
-    /// True when this step recommends teleporting (TP Scroll / BoT) to a safe cross-map wave.
-    #[serde(default)]
-    pub via_tp: bool,
-    /// Allied tower / outpost minimap UV for drawing the TP leg.
-    #[serde(default)]
-    pub tp_tower_uv: Option<[f32; 2]>,
-    /// Simplified `7.42a` GridNav turning waypoints (0..=4 intermediate overview UVs) for walking
-    /// legs so the overlay curves around cliffs/ramps/trees instead of cutting straight through walls.
-    #[serde(default)]
-    pub waypoints_uv: Vec<[f32; 2]>,
-    pub expected_gold: f32,
-    pub expected_xp: f32,
-    pub risk_score: f32,
-    /// Present when this step is a `:52..:55` stack pull recommendation.
-    pub stack_second: Option<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FarmRoutePlan {
-    pub patch: String,
-    pub minute_bucket: i32,
-    pub secs_left_in_minute: u8,
-    pub planned_at_clock: i32,
-    pub total_expected_gold: u32,
-    pub total_expected_xp: u32,
-    pub steps: Vec<FarmRouteStep>,
-    pub summary_short: String,
-    pub replan_reason: String,
-    /// Auto-detected farming role archetype (`MidTempo` / `SafeCarry` / `OfflaneCore`).
-    #[serde(default)]
-    pub role_style: FarmRoleStyle,
-}
+// (`FarmStepKind`, `FarmRouteStep`, and `FarmRoutePlan` are defined in `crate::contracts`
+// and re-exported above.)
 
 /// Core foot-side start radius (~4-5s walk): if safe, farmable resources exist inside this
 /// radius, Step 1 anchors here first instead of skipping past foot-side farm to chase far nodes.

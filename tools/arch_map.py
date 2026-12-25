@@ -534,19 +534,43 @@ def check_ipc_alignment() -> Tuple[List[str], int, int]:
     return errors, len(rust_types), len(html_types)
 
 
-def check_held_out_match_ids(contracts: dict) -> List[str]:
+def check_held_out_match_ids(contracts: dict) -> Tuple[List[str], int]:
     errors: List[str] = []
-    expected = sorted(str(x) for x in contracts["pinned_held_out_match_ids"])
+    splits_rel = contracts.get("held_out_splits_file", "benchmarks/splits_7.42a.json")
+    splits_path = REPO_ROOT / splits_rel
+    if not splits_path.exists():
+        return [f"Single-source-of-truth splits file missing: {splits_rel}"], 0
+    try:
+        data = json.loads(splits_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"Invalid JSON in {splits_rel}: {exc}"], 0
+    expected_patch = contracts.get("patch", "7.42a")
+    if data.get("patch") != expected_patch:
+        errors.append(
+            f"{splits_rel} patch mismatch: expected {expected_patch}, got {data.get('patch')}"
+        )
+    ids = data.get("pinned_held_out_match_ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(x, int) for x in ids):
+        errors.append(
+            f"{splits_rel} must contain a non-empty integer list `pinned_held_out_match_ids`"
+        )
+        return errors, 0
+    if len(set(ids)) != len(ids):
+        errors.append(f"{splits_rel} contains duplicate match IDs in `pinned_held_out_match_ids`")
     for rel in contracts["held_out_match_id_sources"]:
         p = REPO_ROOT / rel
         if not p.exists():
             errors.append(f"Held-out match ID source missing: {rel}")
             continue
-        found = sorted(set(RE_MATCH_ID.findall(p.read_text(encoding="utf-8", errors="replace"))))
-        missing = sorted(set(expected) - set(found))
-        if missing:
-            errors.append(f"{rel} is missing pinned held-out match IDs: {missing}")
-    return errors
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if "splits_7.42a.json" not in txt:
+            errors.append(f"{rel} does not reference splits_7.42a.json")
+        hardcoded = sorted(set(RE_MATCH_ID.findall(txt)))
+        if hardcoded:
+            errors.append(
+                f"{rel} still hardcodes match IDs instead of loading {splits_rel}: {hardcoded}"
+            )
+    return errors, len(ids)
 
 
 def build_architecture_markdown(contracts: dict, modules: Dict[str, ModuleInfo]) -> str:
@@ -592,7 +616,7 @@ def build_architecture_markdown(contracts: dict, modules: Dict[str, ModuleInfo])
         "    farm[\"farm_planner + farm_value_model + farm_graph + farm_state + lane_forecast + hero_farm_profile\"]",
         "  end",
         "  subgraph L1[\"Layer 1: Shared Types, Map & Infra\"]",
-        "    core_base[\"rosh-core: types / map_data / vision / enemy_items\"]",
+        "    core_base[\"rosh-core: contracts / types / map_data / vision / enemy_items\"]",
         "    infra[\"Desktop Infra: config / storage / diagnostics / vpk / map_data / gsi\"]",
         "  end",
         "  subgraph OFFLINE[\"Offline Audit & ML Pipelines\"]",
@@ -735,8 +759,9 @@ def cmd_check(strict_doc: bool) -> int:
     ipc_errors, rust_ipc_n, html_ipc_n = check_ipc_alignment()
     errors.extend(ipc_errors)
 
-    # 4. Verify 10 pinned CI held-out match IDs are synchronized across Rust & Python
-    errors.extend(check_held_out_match_ids(contracts))
+    # 4. Verify 10 pinned CI held-out match IDs are sourced from splits_7.42a.json
+    split_errors, held_out_count = check_held_out_match_ids(contracts)
+    errors.extend(split_errors)
 
     # 5. Check docs/ARCHITECTURE.md presence (and freshness in strict mode)
     if not DEFAULT_DOC_PATH.exists():
@@ -757,7 +782,7 @@ def cmd_check(strict_doc: bool) -> int:
         f"[PASS] arch_map check: {len(modules)} Rust files scanned | "
         f"SCCs={len(actual_sccs)}/{len(baseline_sccs)} baseline (0 new/expanded) | "
         f"IPC aligned ({rust_ipc_n} Rust / {html_ipc_n} HTML) | "
-        f"10 held-out IDs synced across {len(contracts['held_out_match_id_sources'])} files"
+        f"{held_out_count} held-out IDs via splits_7.42a.json across {len(contracts['held_out_match_id_sources'])} files"
     )
     if resolved_sccs or shrunk_sccs:
         print("  [TIP] Production dependency cycles shrank! Tighten `known_prod_sccs` in tools/architecture_contracts.json:")

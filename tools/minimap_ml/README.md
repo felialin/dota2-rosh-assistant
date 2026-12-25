@@ -49,3 +49,24 @@ tools\minimap_ml\.venv\Scripts\python.exe tools\minimap_ml\finetune_real.py `
   --init-dir tools\minimap_ml\runs\v1 --out-dir tools\minimap_ml\runs\v2_det_only `
   --export-dir assets\models
 ```
+
+## 5. Visual Lab ③: Interactive A/B Diff Workbench (`visual_diff.py`)
+
+Generates a self-contained single-file interactive HTML report (`minimap_diff.html`, zero external CDN) comparing two ONNX detector/encoder configurations side-by-side with synchronized pan/zoom/crosshair, independent GT/TP/FN/FP/Det-FP layer toggles, tooltips, keyboard navigation (`←`/`→`), and per-object diffs (`Fixed FN` / `New FN` / `Fixed FP` / `New FP`).
+
+```powershell
+# Self-test on unseen 7.42a synthetic scenes (no real captures required)
+tools\minimap_ml\.venv\Scripts\python.exe tools\minimap_ml\visual_diff.py self-test `
+  --scenes 12 --out data\visual_lab\minimap_demo\self_test_diff.html
+
+# Compare two detector models on a verified 7.42a manifest
+tools\minimap_ml\.venv\Scripts\python.exe tools\minimap_ml\visual_diff.py eval-diff `
+  --manifest data\live_spectator_742a\manifest_val.json `
+  --before-det data\live_spectator_742a\staged_v2\minimap_detector.onnx `
+  --after-det assets\models\minimap_detector.onnx `
+  --before-label "staged_v2" --after-label "assets_v5" `
+  --verified-only `
+  --out data\visual_lab\minimap_demo\minimap_diff.html
+```
+
+Optional threshold overrides (`--det-thresh`, `--cos-thresh`, `--joint-thresh`, or per-side `--before-det-thresh` / `--after-det-thresh`, `--before-enc` / `--after-enc`, `--match-radius`, `--out-json`) are also supported. Both `manifest["patch"]` and `MapGeometry742a` are strictly checked against `7.42a`.

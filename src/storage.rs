@@ -93,6 +93,19 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Returns the local application data directory, creating it if needed.
+pub fn app_data_dir() -> PathBuf {
+    if let Some(proj) = directories::ProjectDirs::from("local", "dota2rosh", "dota2-rosh-assistant")
+    {
+        let dir = proj.data_local_dir().to_path_buf();
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
+    let fallback = PathBuf::from("data");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
 /// Writes bytes through a temporary sibling and replaces the target atomically.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_inner(path, bytes, false)

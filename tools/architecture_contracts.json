@@ -61,7 +61,8 @@
         "src/heroes.rs",
         "src/builds.rs",
         "src/meta_snapshot.rs",
-        "src/solver.rs"
+        "src/solver.rs",
+        "src/draft_lab.rs"
       ],
       "verify": [
         "cargo test --bin dota2-rosh-assistant"
@@ -141,6 +142,7 @@
         "tools/minimap_ml/eval_and_export.py",
         "tools/minimap_ml/benchmark_real.py",
         "tools/minimap_ml/audit_real_ab.py",
+        "tools/minimap_ml/visual_diff.py",
         "tools/meta_snapshot/build_snapshot.py"
       ],
       "verify": [
@@ -326,13 +328,6 @@
     }
   ],
   "known_prod_sccs": [
-    [
-      "src/builds.rs",
-      "src/config.rs",
-      "src/diagnostics.rs",
-      "src/heroes.rs",
-      "src/meta_snapshot.rs"
-    ],
     [
       "src/ipc_handlers.rs",
       "src/main.rs"

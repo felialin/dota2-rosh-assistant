@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+pub const DEFAULT_SNAPSHOT_URL: &str = "https://github.com/felialin/dota2-rosh-assistant/releases/download/meta-snapshot-7.42a/meta_snapshot_7.42a.json";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SidePref {
@@ -421,7 +423,7 @@ impl Default for AppConfig {
             default_16x9_draft_rois();
         Self {
             bracket_id: "DIVINE".to_string(),
-            snapshot_url: crate::meta_snapshot::DEFAULT_SNAPSHOT_URL.to_string(),
+            snapshot_url: DEFAULT_SNAPSHOT_URL.to_string(),
             auto_update_snapshot: true,
             primary_role: Position::Mid.pos_id(),
             side_pref: SidePref::Auto,
@@ -492,16 +494,7 @@ pub fn default_16x9_draft_rois() -> ([NormRect; 5], [NormRect; 5], [NormRect; 5]
 
 impl AppConfig {
     pub fn app_data_dir() -> PathBuf {
-        if let Some(proj) =
-            directories::ProjectDirs::from("local", "dota2rosh", "dota2-rosh-assistant")
-        {
-            let dir = proj.data_local_dir().to_path_buf();
-            let _ = fs::create_dir_all(&dir);
-            return dir;
-        }
-        let fallback = PathBuf::from("data");
-        let _ = fs::create_dir_all(&fallback);
-        fallback
+        storage::app_data_dir()
     }
 
     pub fn config_path() -> PathBuf {

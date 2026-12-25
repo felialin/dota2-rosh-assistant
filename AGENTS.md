@@ -55,3 +55,5 @@ Before searching broadly or editing a large file (>1,000 lines):
 
 - **Overlay UI Diff:** `cargo run --bin dota2-rosh-assistant -- --preview-lab render --baseline data/visual_lab/overlay_baseline` → `overlay_diff.html`
 - **Decision / Farm Map Diff:** `cargo run --release --locked -p rosh-replay-audit -- visual-snapshot benchmarks/golden_7.42a.json.gz after.json` + `visual-diff before.json after.json decision_diff.html`
+- **Minimap CV Diff:** `python tools/minimap_ml/visual_diff.py eval-diff --manifest <manifest.json> --before-det <b.onnx> --after-det <a.onnx> --out minimap_diff.html` (or `self-test --out minimap_diff.html`)
+- **Draft & Solver Diff:** `cargo run --bin dota2-rosh-assistant -- --draft-lab snapshot --out before.json --bracket DIVINE` + `diff before.json after.json draft_diff.html`

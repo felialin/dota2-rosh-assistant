@@ -4,6 +4,7 @@ mod builds;
 mod capture;
 mod config;
 mod diagnostics;
+mod draft_lab;
 #[allow(dead_code)]
 mod enemy_items;
 pub use rosh_core::farm_graph;
@@ -2684,6 +2685,16 @@ fn main() {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("preview-lab error: {err}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+    if cli_args.get(1).map(String::as_str) == Some("--draft-lab") {
+        let code = match draft_lab::run(&cli_args[2..]) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("draft-lab error: {err}");
                 1
             }
         };

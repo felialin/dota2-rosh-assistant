@@ -67,10 +67,9 @@ flowchart TD
   ml -.->|assets ONNX| vision
 ```
 
-### Tracked Production Dependency Cycles / SCCs (2 group(s) — Zero Expansion Allowed)
+### Tracked Production Dependency Cycles / SCCs (1 group(s) — Zero Expansion Allowed)
 
-1. **(5 modules)**: `src/builds.rs`, `src/config.rs`, `src/diagnostics.rs`, `src/heroes.rs`, `src/meta_snapshot.rs`
-2. **(2 modules)**: `src/ipc_handlers.rs`, `src/main.rs`
+1. **(2 modules)**: `src/ipc_handlers.rs`, `src/main.rs`
 
 ## 6 Silent Cross-Language Contracts (Compiler Cannot Catch These)
 
@@ -89,14 +88,14 @@ flowchart TD
 | :--- | :--- | ---: | ---: | ---: | :--- |
 | `L1_core_base` | `crates/rosh-core/src/types.rs` | 347 | 0 | 20 | — |
 | `L1_core_base` | `crates/rosh-core/src/map_data.rs` | 727 | 0 | 18 | `types` |
-| `L1_desktop_infra` | `src/config.rs` | 610 | 73 | 18 | `types`, `diagnostics`, `meta_snapshot`, `storage` |
+| `L1_desktop_infra` | `src/config.rs` | 603 | 73 | 18 | `types`, `diagnostics`, `storage` |
 | `L1_core_base` | `crates/rosh-core/src/vision.rs` | 315 | 79 | 10 | `map_data` |
-| `L1_desktop_infra` | `src/storage.rs` | 133 | 36 | 9 | — |
+| `L1_desktop_infra` | `src/storage.rs` | 147 | 36 | 10 | — |
 | `L1_desktop_infra` | `src/vpk.rs` | 1351 | 27 | 8 | `config`, `heroes`, `storage` |
 | `L1_core_base` | `crates/rosh-core/src/enemy_items.rs` | 517 | 0 | 7 | `types` |
 | `L1_core_base` | `crates/rosh-core/src/contracts.rs` | 360 | 0 | 7 | `map_data`, `types` |
 | `L1_desktop_infra` | `src/map_data.rs` | 2979 | 331 | 3 | `map_data`, `config`, `storage`, `vpk` |
-| `L1_desktop_infra` | `src/diagnostics.rs` | 29 | 0 | 3 | `config` |
+| `L1_desktop_infra` | `src/diagnostics.rs` | 29 | 0 | 3 | `storage` |
 | `L1_desktop_infra` | `src/gsi.rs` | 728 | 272 | 2 | `types`, `config`, `ocr`, `storage`, `vpk` |
 | `L1_desktop_infra` | `src/tray.rs` | 420 | 0 | 1 | — |
 | `L1_desktop_infra` | `src/webview_opt.rs` | 30 | 0 | 0 | — |
@@ -110,27 +109,28 @@ flowchart TD
 | `L2_core_decision` | `crates/rosh-core/src/farm_value_model.rs` | 1121 | 184 | 3 | `contracts`, `farm_graph`, `farm_state`, `fog_model`, `hero_farm_profile`, `lane_forecast` (+2) |
 | `L2_core_decision` | `crates/rosh-core/src/threat_tracker.rs` | 672 | 272 | 1 | `contracts`, `map_data` |
 | `L2_core_decision` | `crates/rosh-core/src/lib.rs` | 187 | 0 | 0 | `enemy_items`, `farm_planner`, `farm_state`, `hero_farm_profile`, `lane_forecast`, `map_data` (+3) |
-| `L3A_draft_meta` | `src/heroes.rs` | 518 | 0 | 5 | `types`, `config`, `storage` |
+| `L3A_draft_meta` | `src/heroes.rs` | 518 | 0 | 6 | `types`, `config`, `storage` |
+| `L3A_draft_meta` | `src/builds.rs` | 2036 | 208 | 3 | `config`, `storage` |
+| `L3B_vision_capture` | `src/matcher.rs` | 1017 | 21 | 3 | `config`, `storage` |
+| `L3B_vision_capture` | `src/ocr.rs` | 530 | 76 | 3 | `config` |
+| `L3A_draft_meta` | `src/solver.rs` | 297 | 79 | 3 | `config` |
 | `L3C_overlay_ui` | `src/tactical_overlay.rs` | 3464 | 0 | 2 | `farm_planner`, `lane_forecast`, `tactical_engine`, `capture`, `config`, `map_data` (+1) |
-| `L3A_draft_meta` | `src/builds.rs` | 2036 | 208 | 2 | `config`, `storage` |
-| `L3B_vision_capture` | `src/matcher.rs` | 1017 | 21 | 2 | `config`, `storage` |
-| `L3A_draft_meta` | `src/meta_snapshot.rs` | 1008 | 294 | 2 | `builds`, `config`, `diagnostics`, `heroes`, `storage` |
+| `L3B_vision_capture` | `src/grid_scanner.rs` | 1808 | 233 | 2 | `config`, `heroes`, `storage`, `vpk` |
+| `L3A_draft_meta` | `src/meta_snapshot.rs` | 1013 | 294 | 2 | `builds`, `config`, `diagnostics`, `heroes`, `storage` |
 | `L3B_vision_capture` | `src/capture.rs` | 624 | 56 | 2 | `config` |
-| `L3B_vision_capture` | `src/ocr.rs` | 530 | 76 | 2 | `config` |
-| `L3A_draft_meta` | `src/solver.rs` | 297 | 79 | 2 | `config` |
 | `L3B_vision_capture` | `src/minimap_tracker.rs` | 5650 | 0 | 1 | `vision`, `config`, `map_data`, `minimap_nn`, `vpk` |
-| `L3B_vision_capture` | `src/grid_scanner.rs` | 1808 | 233 | 1 | `config`, `heroes`, `storage`, `vpk` |
 | `L3B_vision_capture` | `src/minimap_nn.rs` | 817 | 0 | 1 | `vpk` |
 | `L3B_vision_capture` | `src/enemy_items.rs` | 439 | 171 | 1 | `enemy_items`, `config` |
 | `L3C_overlay_ui` | `src/preview_lab.rs` | 3367 | 219 | 0 | `farm_planner`, `hero_farm_profile`, `lane_forecast`, `map_data`, `tactical_engine`, `config` (+2) |
-| `L4_desktop_runtime` | `src/main.rs` | 3577 | 0 | 1 | `farm_graph`, `farm_planner`, `farm_state`, `hero_farm_profile`, `lane_forecast`, `tactical_engine` (+13) |
+| `L3A_draft_meta` | `src/draft_lab.rs` | 2345 | 146 | 0 | `builds`, `config`, `grid_scanner`, `heroes`, `matcher`, `meta_snapshot` (+2) |
+| `L4_desktop_runtime` | `src/main.rs` | 3588 | 0 | 1 | `farm_graph`, `farm_planner`, `farm_state`, `hero_farm_profile`, `lane_forecast`, `tactical_engine` (+13) |
 | `L4_desktop_runtime` | `src/tactical_runtime.rs` | 2027 | 0 | 1 | `farm_planner`, `farm_state`, `hero_farm_profile`, `lane_forecast`, `tactical_engine`, `capture` (+10) |
 | `L4_desktop_runtime` | `src/ipc_handlers.rs` | 857 | 36 | 1 | `main` |
 | `OFFLINE_audit_ml` | `tools/replay_audit/src/core_replay_eval.rs` | 1443 | 0 | 3 | `enemy_items`, `fog_model`, `lane_forecast`, `map_data`, `tactical_engine`, `types` (+1) |
-| `OFFLINE_audit_ml` | `tools/replay_audit/src/ci_gate.rs` | 1888 | 0 | 1 | `enemy_items`, `farm_planner`, `farm_state`, `hero_farm_profile`, `lane_forecast`, `map_data` (+4) |
+| `OFFLINE_audit_ml` | `tools/replay_audit/src/ci_gate.rs` | 1894 | 0 | 1 | `enemy_items`, `farm_planner`, `farm_state`, `hero_farm_profile`, `lane_forecast`, `map_data` (+4) |
 | `OFFLINE_audit_ml` | `tools/replay_audit/src/visual_diff.rs` | 3211 | 204 | 0 | `enemy_items`, `farm_graph`, `farm_planner`, `farm_state`, `farm_value_model`, `hero_farm_profile` (+7) |
 | `OFFLINE_audit_ml` | `tools/replay_audit/src/intent_eval.rs` | 2590 | 134 | 0 | — |
-| `OFFLINE_audit_ml` | `tools/replay_audit/src/farm_eval.rs` | 2429 | 0 | 0 | `enemy_items`, `farm_graph`, `farm_planner`, `farm_state`, `farm_value_model`, `hero_farm_profile` (+6) |
+| `OFFLINE_audit_ml` | `tools/replay_audit/src/farm_eval.rs` | 2435 | 0 | 0 | `enemy_items`, `farm_graph`, `farm_planner`, `farm_state`, `farm_value_model`, `hero_farm_profile` (+6) |
 | `OFFLINE_audit_ml` | `tools/replay_audit/src/main.rs` | 907 | 12 | 0 | `types` |
 | `OFFLINE_audit_ml` | `tools/replay_audit/src/forecast_eval.rs` | 540 | 61 | 0 | — |
 | `OFFLINE_audit_ml` | `tools/replay_audit/src/route_eval.rs` | 410 | 46 | 0 | — |
@@ -178,13 +178,13 @@ Use `read_file(StartLine, EndLine)` with these line ranges instead of reading wh
 - `L2782-L3309` [fn (528L)] `export_ltr_candidates`
 - `L3312-L3560` [fn (249L)] `append_timed_objectives<F>`
 
-### `src/main.rs` (3577 prod lines)
-- `L312-L762` [fn (451L)] `spawn_vision_worker`
-- `L765-L1401` [fn (637L)] `run_one_scan`
-- `L2008-L2131` [fn (124L)] `push_hud`
-- `L2193-L2342` [fn (150L)] `trigger_builds_if_ready`
-- `L2680-L3265` [fn (586L)] `main`
-- `L3453-L3574` [fn (122L)] `apply_rois_from_json`
+### `src/main.rs` (3588 prod lines)
+- `L313-L763` [fn (451L)] `spawn_vision_worker`
+- `L766-L1402` [fn (637L)] `run_one_scan`
+- `L2009-L2132` [fn (124L)] `push_hud`
+- `L2194-L2343` [fn (150L)] `trigger_builds_if_ready`
+- `L2681-L3276` [fn (596L)] `main`
+- `L3464-L3585` [fn (122L)] `apply_rois_from_json`
 
 ### `src/tactical_overlay.rs` (3464 prod lines)
 - `L205-L207` [section] `CPU Pre-Converted Premultiplied BGRA Hero Icons -> GPU VRAM Bitmaps`
@@ -239,15 +239,21 @@ Use `read_file(StartLine, EndLine)` with these line ranges instead of reading wh
 - `L1313-L1468` [fn (156L)] `build_frame_context`
 - `L1612-L1876` [fn (265L)] `step_intent3_substep`
 
-### `tools/replay_audit/src/farm_eval.rs` (2429 prod lines)
-- `L188-L308` [fn (121L)] `extract_match_telemetry`
-- `L496-L498` [section] `Subcommand 1: `export-farm-experts <audit_dir> <geom_json> <targets_json> <out_csv>``
-- `L500-L823` [fn (324L)] `run_export_farm_experts`
-- `L825-L827` [section] `Subcommand 2: `export-farm-ltr <audit_dir> <geom_json> <roles_json> <split_json> <out_csv>``
-- `L829-L1319` [fn (491L)] `run_export_farm_ltr`
-- `L1321-L1323` [section] `Subcommand 3: `eval-farm-pro <audit_dir> <geom_json> <roles_json> <split_json> [out_json]``
-- `L1485-L1977` [fn (493L)] `run_eval_farm_pro`
-- `L1981-L2429` [fn (449L)] `run_sweep_farm_val`
+### `tools/replay_audit/src/farm_eval.rs` (2435 prod lines)
+- `L194-L314` [fn (121L)] `extract_match_telemetry`
+- `L502-L504` [section] `Subcommand 1: `export-farm-experts <audit_dir> <geom_json> <targets_json> <out_csv>``
+- `L506-L829` [fn (324L)] `run_export_farm_experts`
+- `L831-L833` [section] `Subcommand 2: `export-farm-ltr <audit_dir> <geom_json> <roles_json> <split_json> <out_csv>``
+- `L835-L1325` [fn (491L)] `run_export_farm_ltr`
+- `L1327-L1329` [section] `Subcommand 3: `eval-farm-pro <audit_dir> <geom_json> <roles_json> <split_json> [out_json]``
+- `L1491-L1983` [fn (493L)] `run_eval_farm_pro`
+- `L1987-L2435` [fn (449L)] `run_sweep_farm_val`
+
+### `src/draft_lab.rs` (2345 prod lines)
+- `L642-L860` [fn (219L)] `evaluate_scenario`
+- `L968-L1198` [fn (231L)] `process_screenshots`
+- `L1675-L1794` [fn (120L)] `diff_builds`
+- `L1796-L2344` [fn (549L)] `generate_diff_html`
 
 ### `src/builds.rs` (2036 prod lines)
 - `L784-L1115` [fn (332L)] `build_matchup_tips`
@@ -257,16 +263,16 @@ Use `read_file(StartLine, EndLine)` with these line ranges instead of reading wh
 - `L118-L323` [fn (206L)] `build`
 - `L859-L2023` [fn (1165L)] `spawn_tactical_worker<F>`
 
-### `tools/replay_audit/src/ci_gate.rs` (1888 prod lines)
-- `L52-L54` [section] `Metrics Accumulators (Fog Spatiotemporal + Pre-Gank + Short-Horizon Planner)`
-- `L355-L499` [fn (145L)] `observe`
-- `L617-L619` [section] `Core Evaluation Engine (Runs Exact `rosh-core` on ReplayDataset Slice)`
-- `L629-L1315` [fn (687L)] `evaluate_datasets_with_rosh_core`
-- `L1408-L1410` [section] `Subcommand: `eval-core <v4_dir_or_file> <map_geometry_7.42a.json> [all|heldout]``
-- `L1457-L1459` [section] `Subcommand: `build-golden <v4_dir> <map_geometry_7.42a.json> <out_golden.json>``
-- `L1463-L1643` [fn (181L)] `run_build_golden`
-- `L1645-L1647` [section] `Subcommand: `ci-gate <golden_7.42a.json> <baseline_7.42a.json>``
-- `L1649-L1885` [fn (237L)] `run_ci_gate`
+### `tools/replay_audit/src/ci_gate.rs` (1894 prod lines)
+- `L58-L60` [section] `Metrics Accumulators (Fog Spatiotemporal + Pre-Gank + Short-Horizon Planner)`
+- `L361-L505` [fn (145L)] `observe`
+- `L623-L625` [section] `Core Evaluation Engine (Runs Exact `rosh-core` on ReplayDataset Slice)`
+- `L635-L1321` [fn (687L)] `evaluate_datasets_with_rosh_core`
+- `L1414-L1416` [section] `Subcommand: `eval-core <v4_dir_or_file> <map_geometry_7.42a.json> [all|heldout]``
+- `L1463-L1465` [section] `Subcommand: `build-golden <v4_dir> <map_geometry_7.42a.json> <out_golden.json>``
+- `L1469-L1649` [fn (181L)] `run_build_golden`
+- `L1651-L1653` [section] `Subcommand: `ci-gate <golden_7.42a.json> <baseline_7.42a.json>``
+- `L1655-L1891` [fn (237L)] `run_ci_gate`
 
 ### `src/grid_scanner.rs` (1808 prod lines)
 - `L555-L797` [fn (243L)] `scan_grid_crop`

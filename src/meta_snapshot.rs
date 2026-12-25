@@ -27,7 +27,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 pub const SNAPSHOT_STALE_SECS: u64 = 12 * 3600;
-pub const DEFAULT_SNAPSHOT_URL: &str = "https://github.com/felialin/dota2-rosh-assistant/releases/download/meta-snapshot-7.42a/meta_snapshot_7.42a.json";
+#[allow(unused_imports)]
+pub use crate::config::DEFAULT_SNAPSHOT_URL;
 
 /// Converts net Log-Odds delta into intuitive winrate-percentage-equivalent score points.
 /// Around p = 0.5, d(sigmoid)/dz = 0.25 -> `delta_logit * 25.0 ~= delta_winrate_pct`.
@@ -325,6 +326,11 @@ impl MetaSnapshot {
         snap.validate()?;
         snap.rebuild_index();
         Ok(snap)
+    }
+
+    /// Loads and strictly validates the compile-time bundled `7.42a` meta snapshot.
+    pub fn load_bundled() -> Result<Self, String> {
+        Self::from_json_str(BUNDLED_SNAPSHOT_JSON)
     }
 
     /// Loads the newest valid `7.42a` snapshot: prefers cached OTA snapshot over bundled
